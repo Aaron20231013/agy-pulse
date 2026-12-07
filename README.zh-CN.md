@@ -50,15 +50,19 @@
 - **英中双语实时切换（`EN / 中`）**：可在侧边栏第二行控制栏或灵动岛右键菜单一键切换英文 / 中文，侧边栏与桌面浮窗实时同步并持久化至 `~/.agy-pulse/config.json`（默认 `"auto"` 跟随系统语言）。
 - **全会话 API 费用与插件已省估算（USD）**：跨 `/compact` 与中途模型切换逐轮累计总花费（自动并入子代理消耗），并单独估算**装了 `agy-pulse` 对比没装大概省了多少美元**（拦截首轮新增输入 + 同窗口后续轮次少重传的缓存读复利，不把云端自带的缓存折扣算作插件功劳）。项目内已收录模型零网络延迟直接命中内置价目表；遇到未收录新模型时后台异步查询最新公开价目表并缓存至 `~/.agy-pulse/pricing-cache.json`（亦可在 `config.json` 用 `modelPricing` 自定义覆盖）。
 - **交互式 20 轮缓存检视谱**：点击任意轮次柱条即可固定检视步号、模型、命中率、间隔秒数、命中/新增拆分及精确失效归因（`ttl_expired`、`model_switch`、`prefix_change`、`context_reset`）。
-- **稳定多会话跟随与灵动岛快速切换**：灵动岛仅跟随人类主动动作（最新发送消息、侧边栏切换或灵动岛点选），并行后台工具循环绝不抢占焦点；同时在灵动岛悬停卡片与右键菜单内提供最近活跃会话列表，一键切换查看。
+- **稳定多会话跟随与灵动岛快速切换**：灵动岛仅跟随人类主动动作（最新发送消息、侧边栏切换或灵动岛点选），并行后台工具循环绝不抢占焦点；并在灵动岛内提供最近活跃会话一键切换（macOS 支持悬停卡片与右键菜单，Windows 支持右键菜单）。
 - **跨平台原生灵动岛**：
-  - **macOS**：精致 `278×34` 非抢焦点浮动 `NSPanel`，基于纯原生 AppKit 控件绘制（`NSVisualEffectView` + `NSBox`/`NSTextField`/`NSMenu`，零 `WKWebView` / 零 WebKit XPC 进程），通过精确圆角 `maskImage` 消除四角残影，配合原生 `NSTrackingArea` 悬停自动折叠、事件驱动的“仅在 Antigravity 内显示”与平滑拖拽位置记忆。
-  - **Windows**：半透明 WPF 悬浮药丸（`296px`），支持悬停详情抽屉、拖拽记忆与双语右键菜单。
+  - **macOS**：精致 `278×34` 非抢焦点浮动 `NSPanel`，基于纯原生 AppKit 控件绘制（`NSVisualEffectView` + `NSBox`/`NSTextField`/`NSMenu`，零 `WKWebView` / 零 WebKit XPC 进程），通过精确圆角 `maskImage` 消除四角残影，配合原生 `NSTrackingArea` 悬停自动折叠、事件驱动的“仅在 Antigravity 内显示”、进程身份校验单实例锁与平滑拖拽位置记忆。
+  - **Windows**：非抢焦点（`WS_EX_NOACTIVATE`）半透明 WPF 悬浮药丸（`296px`），具备单实例 `Mutex` 平滑交接、完整暗黑/浅色/跟随系统主题、隐藏态自动暂停轮询、多屏拖拽位置记忆、悬停详情抽屉与双语右键菜单。
 - **4 个精简批处理 MCP 工具（`pulse`）**：
-  - `batch_search` — 批量文本 / 正则 / glob / 只读 git 搜索（优先调用 `rg`，无 `rg` 自动回退纯 Node）
-  - `read_slices` — 缓存符号大纲与精确多段行切片读取
-  - `apply_edits` — 原子化多文件 hunk 修改与建文件，支持 `dryRun`、`bestEffort` 与可选 `verify` 校验命令
-  - `run_checks` — 并发短命令检查，自动压缩输出并脱敏密钥
+  - `batch_search` — 批量文本 / 正则 / glob / 加固只读 git 搜索（优先调用 `rg`，无 `rg` 自动回退纯 Node，支持 `sensitiveFileGuard` 过滤）
+  - `read_slices` — 缓存符号大纲与精确多段行切片读取，按 UTF-8 字节安全截断
+  - `apply_edits` — 原子化多文件 hunk 修改与建文件，支持写失败自动回滚、自动保持 CRLF/LF 换行、`dryRun`、`bestEffort` 与可选 `verify` 校验命令
+  - `run_checks` — 并发短命令检查，兼容 PowerShell 管道刷出、自动压缩输出并脱敏密钥
+- **本地安全与可靠性加固**：
+  - Sidecar 桥接与独立预览服务均仅监听本机回环并强制校验 `Host`/`Origin`/`Sec-Fetch-Site`、恒定时间令牌比对与 JSON `Content-Type`；桌面灵动岛仅向 loopback 桥接地址发送令牌。
+  - `batch_search(type: "git")` 强制禁用 `core.fsmonitor`/`core.hooksPath`/`diff.external` 并封禁 `--no-index`/`--git-dir`/`--config` 等高危参数；远程查价拦截私网/云元数据 IP、禁用重定向并采用流式体积上限。
+  - 内置密钥/私钥/JWT/凭据 URL 脱敏、软链与 Windows NTFS ADS 敏感文件识别、会话 ID/UNC 路径穿越防护，以及安装/卸载目录安全边界校验与 Windows 原地热更新。
 
 ## 快速安装
 
@@ -115,10 +119,10 @@ node src/cli/install.mjs uninstall --purge
 | `diagLog` | `true` | 是否输出脱敏 JSONL 排查日志（`~/.agy-pulse/logs/runtime.jsonl`，单文件 2 MB 自动轮转），记录护栏拦截/改写、CLI 压缩、MCP 工具调用、远程查价及灵动岛会话切换。 |
 | `pricingAutoFetch` | `true` | 遇到项目内未收录的新模型时，是否后台自动查询最新公开价目表并缓存到 `~/.agy-pulse/pricing-cache.json`。 |
 | `modelPricing` | `{}` | 可选的自定义单价覆盖（每百万 Token 美元，如 `{ "model-key": { "in": 3, "out": 15, "cacheRead": 0.15 } }`）。 |
-| `sensitiveFileGuard` | `"off"` | 对 `.env`、私钥与凭据路径的读保护：`"off"`、`"warn"`、`"deny"`。 |
-| `idleWakeupGuard` | `"block"` | 高上下文（`>=120k`）冷缓存状态下的孤立系统唤醒保护：`"off"`、`"warn"`、`"block"`。 |
+| `sensitiveFileGuard` | `"off"` | 对 `.env`、私钥与凭据路径的保护，覆盖 `read_file`、shell 整文件输出与 MCP 工具（兼容软链与 Windows NTFS ADS）：`"off"`、`"warn"`、`"deny"`。 |
+| `idleWakeupGuard` | `"block"` | 高上下文（`>=120k`）冷缓存状态下的孤立系统空闲提醒保护（不误拦子代理回报与后台任务完成通知）：`"off"`、`"warn"`、`"block"`。 |
 
-全部配置项均支持通过 `AGY_PULSE_*` 环境变量覆盖，详见 [`src/core/config.mjs`](./src/core/config.mjs)。
+标量配置项均支持通过 `AGY_PULSE_*` 环境变量覆盖（`modelPricing`、`exemptExtensions`、`exemptPaths` 等对象/数组配置项通过 `config.json` 设置），详见 [`src/core/config.mjs`](./src/core/config.mjs)。
 
 ## 资源占用（实测）
 

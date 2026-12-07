@@ -11,16 +11,20 @@ import {
   analyzeTranscriptCache,
   computeTranscriptCost,
   inspectTranscriptReadState,
+  isIdleSystemNotice,
   summarizeConversationBrief
 } from "../src/core/cache-analyzer.mjs";
 import { compactCliOutput, detectUnboundedFileDump, shouldFilterCommand } from "../src/core/cli-rules.mjs";
 import { getEffectiveConfig, resolveEffectiveLocale, updateConfigFile } from "../src/core/config.mjs";
 import { buildOutline } from "../src/core/outline.mjs";
 import { computeTurnCostUsd, refreshRemotePricingCache, resolveModelPricing } from "../src/core/pricing.mjs";
-import { detectSensitiveFile, redactSecrets } from "../src/core/security.mjs";
+import { clipUtf8, detectSensitiveFile, isSafeConversationId, redactSecrets } from "../src/core/security.mjs";
 import { getDatabaseSync, normalizePathKey, StateStore } from "../src/core/state-db.mjs";
 import { readConversationMeta } from "../src/core/summary-meta.mjs";
 import { buildCompactUnifiedDiff } from "../src/core/text-diff.mjs";
+import { executeApplyEdits } from "../src/mcp/apply-edits.mjs";
+import { executeBatchSearch } from "../src/mcp/batch-search.mjs";
+import { executeRunChecks } from "../src/mcp/run-checks.mjs";
 import { createDashboardController } from "../sidecars/dashboard/server.mjs";
 import { installPlugin, runDoctor, uninstallPlugin } from "../src/cli/install.mjs";
 
@@ -125,12 +129,14 @@ test("state-db tracks reads, snapshots, savings, symlink normalization, and prun
     const realFile = path.join(sb.workDir, "sample.mjs");
     fs.writeFileSync(realFile, "export const x = 1;\n", "utf8");
     const linkFile = path.join(sb.workDir, "sample-link.mjs");
+    let symlinkCreated = false;
     try {
       fs.symlinkSync(realFile, linkFile);
-      if (process.platform === "darwin") {
-        assert.equal(normalizePathKey(realFile), normalizePathKey(linkFile));
-      }
+      symlinkCreated = true;
     } catch {}
+    if (symlinkCreated && process.platform === "darwin") {
+      assert.equal(normalizePathKey(realFile), normalizePathKey(linkFile));
+    }
 
     store.upsertFileRead({
       sessionId: "conv-1",
@@ -321,11 +327,12 @@ test("cache-analyzer computes hit rate, bust causes, auto TTL, compaction slice,
 
 test("MCP stdio server serves initialize, tools/list, batch_search, read_slices, apply_edits, and run_checks", async () => {
   const sb = makeSandbox();
+  let proc = null;
   try {
     const samplePath = path.join(sb.workDir, "demo.mjs");
     fs.writeFileSync(samplePath, "export function greet(name) {\n  return `hi ${name}`;\n}\n", "utf8");
 
-    const proc = spawn(process.execPath, [path.join(REPO_ROOT, "src/mcp/server.mjs")], {
+    proc = spawn(process.execPath, [path.join(REPO_ROOT, "src/mcp/server.mjs")], {
       env: sb.env,
       stdio: ["pipe", "pipe", "pipe"]
     });
@@ -456,6 +463,18 @@ test("MCP stdio server serves initialize, tools/list, batch_search, read_slices,
     proc.stdin.end();
     await new Promise((r) => proc.on("close", r));
   } finally {
+    if (proc && proc.exitCode === null) {
+      try {
+        proc.kill();
+      } catch {}
+      await new Promise((r) => {
+        const t = setTimeout(r, 1500);
+        proc.once("close", () => {
+          clearTimeout(t);
+          r();
+        });
+      });
+    }
     sb.cleanup();
   }
 });
@@ -1163,6 +1182,209 @@ test("memory optimizations: incremental mtime cache invalidates on append, chunk
     assert.doesNotMatch(macIslandSrc, /\.CGColor\b/);
     assert.match(macIslandSrc, /NSTrackingArea/);
     assert.match(macIslandSrc, /NSWorkspaceDidActivateApplicationNotification/);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("audit regressions: security, pricing null/SSRF, idle-guard subagent safety, dedup/unlock, sidecar isolation, and Windows island", async () => {
+  const sb = makeSandbox();
+  try {
+    // 1. Security: NTFS ADS / trailing dot / expanded secret patterns / safe convId / UTF-8 clip
+    assert.equal(detectSensitiveFile(path.join(sb.workDir, ".env::$DATA")).sensitive, true);
+    assert.equal(detectSensitiveFile(path.join(sb.workDir, ".env.")).sensitive, true);
+    assert.equal(detectSensitiveFile(path.join(sb.workDir, ".envrc")).sensitive, true);
+    assert.equal(detectSensitiveFile(path.join(sb.workDir, "prod.env")).sensitive, true);
+    assert.equal(detectSensitiveFile(path.join(sb.workDir, ".env.example")).sensitive, false);
+    const jwtSample = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+    assert.match(redactSecrets(`tok=${jwtSample} aws=ASIAIOSFODNN7EXAMPLE`).text, /\[REDACTED\].*\[REDACTED\]/);
+    assert.equal(isSafeConversationId("../escape"), false);
+    assert.equal(isSafeConversationId("conv-valid_123"), true);
+    const clippedCn = clipUtf8("中文测试".repeat(300), 120, "...");
+    assert.ok(Buffer.byteLength(clippedCn, "utf8") <= 120);
+    assert.ok(!clippedCn.includes("\uFFFD"));
+
+    // 2. Pricing: null fields must not turn cacheRead into $0; SSRF private HTTPS URLs must be rejected
+    const mockNullServer = http.createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          "gemini-9-null-test": {
+            input_cost_per_token: 0.000004,
+            output_cost_per_token: 0.00002,
+            cache_read_input_token_cost: null,
+            input_cost_per_token_above_200k_tokens: null,
+            cache_read_input_token_cost_above_200k_tokens: null
+          }
+        })
+      );
+    });
+    await new Promise((r) => mockNullServer.listen(0, "127.0.0.1", r));
+    try {
+      const mPort = mockNullServer.address().port;
+      const netEnv = { ...sb.env, AGY_PULSE_NO_NETWORK: "0" };
+      const fetched = await refreshRemotePricingCache({
+        dataDir: sb.dataDir,
+        env: netEnv,
+        pricingUrl: `http://127.0.0.1:${mPort}/prices.json`
+      });
+      assert.equal(fetched.ok, true);
+      const resolved = resolveModelPricing("gemini-9-null-test", { dataDir: sb.dataDir, env: netEnv });
+      assert.equal(resolved.pricing.in, 4);
+      assert.equal(resolved.pricing.cacheRead, 0.4, "null cacheRead must fall back to 10% of input price, not $0");
+      assert.equal(resolved.pricing.in200k, undefined);
+      assert.equal(resolved.pricing.cacheRead200k, undefined);
+
+      const ssrf1 = await refreshRemotePricingCache({ dataDir: sb.dataDir, env: netEnv, pricingUrl: "https://169.254.169.254/latest" });
+      assert.equal(ssrf1.ok, false);
+      const ssrf2 = await refreshRemotePricingCache({ dataDir: sb.dataDir, env: netEnv, pricingUrl: "https://127.0.0.1/secret" });
+      assert.equal(ssrf2.ok, false);
+    } finally {
+      await new Promise((r) => mockNullServer.close(r));
+    }
+
+    // 3. Idle wake-up notice classifier must allow subagent/task completions and block system idle notices
+    assert.equal(
+      isIdleSystemNotice("[Message] timestamp=2026-12-07T10:00:00Z sender=5cb84c86-0827/task-12 priority=MESSAGE_PRIORITY_HIGH content=Task id 12 finished"),
+      false
+    );
+    assert.equal(
+      isIdleSystemNotice("[Message] timestamp=2026-12-07T10:00:00Z sender=system priority=MESSAGE_PRIORITY_LOW content=[Notice] All your subagents and background tasks have finished"),
+      true
+    );
+
+    // 4. pbtxt octal UTF-8 title decoding + Anthropic token normalization + ERROR status unlock
+    const annDir = path.join(sb.agyDir, "annotations");
+    fs.mkdirSync(annDir, { recursive: true });
+    // "\346\265\213\350\257\225" == "测试" in UTF-8 octal escapes
+    fs.writeFileSync(path.join(annDir, "conv-octal.pbtxt"), 'title:"\\346\\265\\213\\350\\257\\225标题"\n', "utf8");
+    assert.equal(readConversationMeta("conv-octal", { env: sb.env }).title, "测试标题");
+
+    const now = Date.now();
+    const editTarget = path.join(sb.workDir, "target.mjs");
+    fs.writeFileSync(editTarget, "export const a = 1;\n".repeat(400), "utf8");
+    const tAnth = writeFakeTranscript(sb.agyDir, "conv-anth", [
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: new Date(now - 5000).toISOString(),
+        model: "claude-sonnet-4-5",
+        usage: { input_tokens: 1000, cache_read_input_tokens: 9000, cache_creation_input_tokens: 500, output_tokens: 200 },
+        tool_calls: [{ name: "edit_file", args: { Path: JSON.stringify(editTarget) } }]
+      },
+      {
+        step_index: 2,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "ERROR",
+        error: "replace failed",
+        created_at: new Date(now - 4000).toISOString(),
+        content: ""
+      }
+    ]);
+    const anthAnalysis = analyzeTranscriptCache(tAnth, { conversationId: "conv-anth", dataDir: sb.dataDir, env: sb.env });
+    assert.equal(anthAnalysis.currentContextTokens, 10500);
+    assert.equal(anthAnalysis.lastTurnCachedTokens, 9000);
+    const anthState = inspectTranscriptReadState(tAnth);
+    assert.equal(anthState.failedEdits.length, 1);
+    assert.equal(anthState.failedEdits[0].path, editTarget);
+
+    // 5. read_head_cap second un-ranged read must hit State-2 Dedup; failed-edit unlock clears snapshots too
+    const medFile = path.join(sb.workDir, "medium.mjs");
+    fs.writeFileSync(medFile, Array.from({ length: 420 }, (_, i) => `export const v${i} = "${"x".repeat(60)}";`).join("\n"), "utf8");
+    const cap1 = runHookScript("src/hooks/pre-tool-use.mjs", { conversation_id: "conv-cap", cwd: sb.workDir, tool_name: "read_file", tool_input: { Path: medFile } }, sb.env);
+    assert.equal(cap1.hookSpecificOutput?.updatedInput?.EndLine, 250);
+    const cap2 = runHookScript("src/hooks/pre-tool-use.mjs", { conversation_id: "conv-cap", cwd: sb.workDir, tool_name: "read_file", tool_input: { Path: medFile } }, sb.env);
+    assert.equal(cap2.hookSpecificOutput?.permissionDecision, "deny");
+    assert.match(cap2.hookSpecificOutput?.permissionDecisionReason || "", /Read dedup/);
+
+    const stUnlock = new StateStore({ dbPath: path.join(sb.dataDir, "pulse.db") });
+    stUnlock.upsertSnapshot({ sessionId: "conv-u", absPath: editTarget, mtimeMs: 1, fileSize: 100, sha256: "abc", content: "old", fullReadSeq: 1 });
+    stUnlock.unlockFileReadForFailedEdit("conv-u", editTarget);
+    assert.equal(stUnlock.getSnapshot("conv-u", editTarget), null);
+    stUnlock.close();
+
+    // 6. batch_search blocks --no-index and hides .env under sensitiveFileGuard=deny
+    fs.writeFileSync(path.join(sb.workDir, ".env"), "SECRET_TOKEN=supersecretvalue123456\n", "utf8");
+    const prevGuard = process.env.AGY_PULSE_SENSITIVE_FILE_GUARD;
+    process.env.AGY_PULSE_SENSITIVE_FILE_GUARD = "deny";
+    try {
+      const bs = await executeBatchSearch({
+        cwd: sb.workDir,
+        queries: [
+          { type: "git", pattern: "diff --no-index a b" },
+          { type: "text", pattern: "SECRET_TOKEN" },
+          { type: "text", pattern: "SECRET_TOKEN", path: ".env" }
+        ]
+      });
+      assert.match(bs.text, /Blocked mutating git flag/);
+      assert.doesNotMatch(bs.text, /supersecretvalue123456/);
+      assert.match(bs.text, /blocked by sensitiveFileGuard/);
+    } finally {
+      if (prevGuard === undefined) delete process.env.AGY_PULSE_SENSITIVE_FILE_GUARD;
+      else process.env.AGY_PULSE_SENSITIVE_FILE_GUARD = prevGuard;
+    }
+
+    // 7. Sidecar: explicit new conversation without transcript must not bleed stale session; GET ?focused=false stays false
+    writeFakeTranscript(sb.agyDir, "conv-old-bleed", [
+      { step_index: 1, source: "USER", type: "USER_INPUT", created_at: new Date(now - 30000).toISOString(), content: "hi" },
+      { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(now - 20000).toISOString(), model: "gemini-4-neon", input_tokens: 8000, cache_read_tokens: 12000, output_tokens: 300 }
+    ]);
+    const fakeLauncher = { supported: false, platform: process.platform, dismissed: false, isRunning: () => false, launch: () => ({ ok: false }), stop: () => ({ ok: true }) };
+    const ctrl = createDashboardController({ dataDir: sb.dataDir, env: sb.env, islandLauncher: fakeLauncher });
+    try {
+      const brandNew = ctrl.getStatus({ conversationId: "conv-brand-new-no-file", focused: true, visible: true });
+      assert.equal(brandNew.empty, true);
+      assert.equal(brandNew.conversationId, "");
+      ctrl.getStatus({ conversationId: "conv-old-bleed", focused: "false", visible: "false" });
+      assert.equal(ctrl.store.getMeta("island_panel_conv", ""), "");
+    } finally {
+      await ctrl.close();
+    }
+
+    // 8. Installer safety guard rejects repo root and non-agy-pulse uninstall
+    const bogusPluginDir = path.join(sb.root, "bogus-cfg", "plugins", "agy-pulse");
+    fs.mkdirSync(bogusPluginDir, { recursive: true });
+    fs.writeFileSync(path.join(bogusPluginDir, "plugin.json"), JSON.stringify({ name: "other-plugin" }), "utf8");
+    assert.throws(() => uninstallPlugin({ env: { ...sb.env, ANTIGRAVITY_CONFIG_DIR: path.join(sb.root, "bogus-cfg") }, silent: true }), /expected "agy-pulse"/);
+
+    // 9. Windows Dynamic Island script fixes: {0:0.0}k format, loopback guard, Mutex, WS_EX_NOACTIVATE, light palette
+    const winIslandSrc = fs.readFileSync(path.join(REPO_ROOT, "sidecars/dashboard/island-win.ps1"), "utf8");
+    assert.doesNotMatch(winIslandSrc, /\{0:0\.1\}k/);
+    assert.match(winIslandSrc, /\{0:0\.0\}k/);
+    assert.match(winIslandSrc, /System\.Threading\.Mutex/);
+    assert.match(winIslandSrc, /WaitOne\(2500\)/);
+    assert.match(winIslandSrc, /0x08000000/);
+    assert.match(winIslandSrc, /AppsUseLightTheme/);
+
+    // 10. apply_edits must match LF hunks on CRLF files and preserve CRLF endings
+    const crlfFile = path.join(sb.workDir, "crlf.txt");
+    fs.writeFileSync(crlfFile, "line1\r\nline2\r\nline3\r\n", "utf8");
+    const crlfRes = await executeApplyEdits({
+      cwd: sb.workDir,
+      edits: [{ path: "crlf.txt", hunks: [{ target: "line1\nline2", replacement: "line1\nLINE2" }] }]
+    });
+    assert.equal(crlfRes.isError, false);
+    assert.equal(fs.readFileSync(crlfFile, "utf8"), "line1\r\nLINE2\r\nline3\r\n");
+
+    if (process.platform === "win32") {
+      const psOut = spawnSync(
+        "powershell",
+        ["-NoProfile", "-Command", "$inv=[System.Globalization.CultureInfo]::InvariantCulture; [string]::Format($inv,'{0:0.0}k',120000/1000.0) + '|' + [string]::Format($inv,'{0:0.0}k',34500/1000.0)"],
+        { encoding: "utf8", windowsHide: true }
+      );
+      assert.equal(psOut.status, 0);
+      assert.equal(psOut.stdout.trim(), "120.0k|34.5k");
+      // run_checks must flush PowerShell Format-Table (Select-Object) output before exiting
+      const tblRes = await executeRunChecks({
+        cwd: sb.workDir,
+        commands: [{ name: "tbl", command: "Get-ChildItem | Select-Object Name" }],
+        outputMode: "full"
+      });
+      assert.match(tblRes.text, /\[PASS\] tbl/);
+      assert.match(tblRes.text, /crlf\.txt/);
+    }
   } finally {
     sb.cleanup();
   }

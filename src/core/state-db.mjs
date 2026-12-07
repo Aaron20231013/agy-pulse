@@ -57,11 +57,57 @@ function safeInt(v, fallback = 0) {
   return Number.isFinite(n) ? Math.max(0, Math.floor(n)) : fallback;
 }
 
+const SLEEP_BUF = typeof SharedArrayBuffer === "function" ? new Int32Array(new SharedArrayBuffer(4)) : null;
+function sleepSync(ms) {
+  if (SLEEP_BUF) {
+    try {
+      Atomics.wait(SLEEP_BUF, 0, 0, ms);
+      return;
+    } catch {}
+  }
+  const end = Date.now() + ms;
+  while (Date.now() < end) {}
+}
+
+function isBusyErr(err) {
+  const msg = String(err?.message || err?.errstr || "");
+  return /SQLITE_BUSY|SQLITE_LOCKED|database is locked|database table is locked/i.test(msg);
+}
+
 export class StateStore {
   constructor(options = {}) {
     this.dbPath = options.dbPath ? path.resolve(options.dbPath) : resolveDefaultDbPath();
     this.hookMode = Boolean(options.hookMode);
     this.db = null;
+  }
+
+  _withRetry(fn) {
+    const delays = [20, 60, 120];
+    for (let i = 0; ; i++) {
+      try {
+        return fn();
+      } catch (err) {
+        if (!isBusyErr(err) || i >= delays.length) throw err;
+        sleepSync(delays[i]);
+      }
+    }
+  }
+
+  _tx(fn) {
+    this.open();
+    return this._withRetry(() => {
+      this.db.exec("BEGIN IMMEDIATE;");
+      try {
+        const res = fn();
+        this.db.exec("COMMIT;");
+        return res;
+      } catch (err) {
+        try {
+          this.db.exec("ROLLBACK;");
+        } catch {}
+        throw err;
+      }
+    });
   }
 
   open() {
@@ -193,12 +239,14 @@ export class StateStore {
   setMeta(key, value) {
     this.open();
     const now = Date.now();
-    this.db
-      .prepare(
-        `INSERT INTO meta (key, value_json, updated_at_ms) VALUES (?, ?, ?)
-         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms`
-      )
-      .run(String(key), JSON.stringify(value ?? null), now);
+    this._withRetry(() =>
+      this.db
+        .prepare(
+          `INSERT INTO meta (key, value_json, updated_at_ms) VALUES (?, ?, ?)
+           ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms`
+        )
+        .run(String(key), JSON.stringify(value ?? null), now)
+    );
     return value;
   }
 
@@ -323,18 +371,27 @@ export class StateStore {
   }
 
   unlockFileReadForFailedEdit(sessionId, absPath, failedAtMs = 0) {
-    this.open();
     const key = normalizePathKey(absPath);
     if (!key) return;
-    if (failedAtMs > 0) {
-      this.db
-        .prepare("UPDATE file_reads SET unlocked_for_edit = 1 WHERE session_id = ? AND abs_path = ? AND read_at_ms <= ?")
-        .run(String(sessionId || "default"), key, Math.floor(failedAtMs));
-    } else {
-      this.db
-        .prepare("UPDATE file_reads SET unlocked_for_edit = 1 WHERE session_id = ? AND abs_path = ?")
-        .run(String(sessionId || "default"), key);
-    }
+    const sid = String(sessionId || "default");
+    this._tx(() => {
+      if (failedAtMs > 0) {
+        const ts = Math.floor(failedAtMs);
+        this.db
+          .prepare("UPDATE file_reads SET unlocked_for_edit = 1 WHERE session_id = ? AND abs_path = ? AND read_at_ms <= ?")
+          .run(sid, key, ts);
+        this.db
+          .prepare("DELETE FROM file_snapshots WHERE session_id = ? AND abs_path = ? AND full_read_at_ms <= ?")
+          .run(sid, key, ts);
+      } else {
+        this.db
+          .prepare("UPDATE file_reads SET unlocked_for_edit = 1 WHERE session_id = ? AND abs_path = ?")
+          .run(sid, key);
+        this.db
+          .prepare("DELETE FROM file_snapshots WHERE session_id = ? AND abs_path = ?")
+          .run(sid, key);
+      }
+    });
   }
 
   invalidateSessionReads(sessionId, { clearSnapshots = true } = {}) {
@@ -457,45 +514,53 @@ export class StateStore {
       return;
     }
 
-    const windowId = safeInt(this.getMeta(`read_window_id:${sid}`, 0), 0);
-    const existing = this.db
-      .prepare(
-        `SELECT id, raw_bytes, returned_bytes, saved_bytes
-         FROM savings_events
-         WHERE session_id = ? AND path = ? AND raw_bytes = ? AND id > ?
-           AND kind IN ('read_head_cap', 'mcp_read_slices', 'read_guard_large', 'read_guard_noise')
-         ORDER BY id DESC LIMIT 1`
-      )
-      .get(sid, normPath, raw, windowId);
-
-    if (existing) {
-      const nextRet = safeInt(existing.returned_bytes) + ret;
-      const nextSaved = Math.max(0, safeInt(existing.raw_bytes) - nextRet);
-      this.db
-        .prepare("UPDATE savings_events SET returned_bytes = ?, saved_bytes = ? WHERE id = ?")
-        .run(nextRet, nextSaved, existing.id);
-      return;
-    }
-
-    const saved = Math.max(0, raw - ret);
     const effModel = String(model || "").trim() || this.getSessionModel(sid);
-    this.db
-      .prepare(
-        `INSERT INTO savings_events (ts_ms, session_id, worktree, kind, tool, path, raw_bytes, returned_bytes, saved_bytes, model)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        Date.now(),
-        sid,
-        String(worktree || ""),
-        String(kind || "mcp_read_slices"),
-        String(tool || ""),
-        normPath,
-        raw,
-        ret,
-        saved,
-        effModel
-      );
+    this._tx(() => {
+      const windowRow = this.db.prepare("SELECT value_json FROM meta WHERE key = ?").get(`read_window_id:${sid}`);
+      let windowId = 0;
+      if (windowRow) {
+        try {
+          windowId = safeInt(JSON.parse(windowRow.value_json), 0);
+        } catch {}
+      }
+      const existing = this.db
+        .prepare(
+          `SELECT id, raw_bytes, returned_bytes, saved_bytes
+           FROM savings_events
+           WHERE session_id = ? AND path = ? AND raw_bytes = ? AND id > ?
+             AND kind IN ('read_head_cap', 'mcp_read_slices', 'read_guard_large', 'read_guard_noise', 'shell_dump_guard')
+           ORDER BY id DESC LIMIT 1`
+        )
+        .get(sid, normPath, raw, windowId);
+
+      if (existing) {
+        const nextRet = safeInt(existing.returned_bytes) + ret;
+        const nextSaved = Math.max(0, safeInt(existing.raw_bytes) - nextRet);
+        this.db
+          .prepare("UPDATE savings_events SET returned_bytes = ?, saved_bytes = ? WHERE id = ?")
+          .run(nextRet, nextSaved, existing.id);
+        return;
+      }
+
+      const saved = Math.max(0, raw - ret);
+      this.db
+        .prepare(
+          `INSERT INTO savings_events (ts_ms, session_id, worktree, kind, tool, path, raw_bytes, returned_bytes, saved_bytes, model)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          Date.now(),
+          sid,
+          String(worktree || ""),
+          String(kind || "mcp_read_slices"),
+          String(tool || ""),
+          normPath,
+          raw,
+          ret,
+          saved,
+          effModel
+        );
+    });
   }
 
   getSavingsSummary(sessionId = null, { extraSessionIds = [], workspaceSessionId = "", sessionStartMs = 0 } = {}) {
@@ -622,11 +687,12 @@ export class StateStore {
     }
     return this.db
       .prepare(
-        `SELECT ts_ms, kind, saved_bytes, COALESCE(model, '') AS model
+        `SELECT session_id, ts_ms, kind, saved_bytes, COALESCE(model, '') AS model
          FROM savings_events WHERE (${clauses.join(" OR ")}) AND saved_bytes > 0 ORDER BY ts_ms ASC`
       )
       .all(...params)
       .map((r) => ({
+        sessionId: String(r.session_id || ""),
         tsMs: Number(r.ts_ms || 0),
         kind: String(r.kind || "other"),
         savedBytes: safeInt(r.saved_bytes),

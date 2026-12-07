@@ -566,7 +566,7 @@
 
         for (const s of list) {
           const isCur = s.conversationId === st.conversationId;
-          const label = s.workspaceName || s.title || s.conversationId.slice(0, 6);
+          const label = s.workspaceName || s.title || String(s.conversationId || "").slice(0, 6);
           const fullLabel = s.workspaceName && s.title ? `${s.workspaceName} / ${s.title}` : label;
 
           const chip = document.createElement("button");
@@ -667,7 +667,7 @@
         document.getElementById("hit").textContent = st.turnCount > 0 ? `${Math.round((st.weightedHitRate || 0) * 100)}%` : "--";
         document.getElementById("ttl").textContent = st.turnCount > 0 ? fmtSec(st.ttlRemainingSec) : d.idle;
 
-        const title = st.workspaceName && st.title ? `${st.workspaceName} / ${st.title}` : st.title || "agy-pulse";
+        const title = st.workspaceName && st.title ? `${st.workspaceName} / ${st.title}` : st.title || st.workspaceName || "agy-pulse";
         document.getElementById("title").textContent = title;
 
         const spentUsd = Number(st.cost?.spentUsd || 0);

@@ -1,18 +1,17 @@
-import fs from "node:fs";
-import path from "node:path";
-import { getDataDir } from "../core/config.mjs";
+import { fileURLToPath } from "node:url";
 
-export function readHookStdin(maxBytes = 2 * 1024 * 1024) {
+export function readHookStdin(maxBytes = 2 * 1024 * 1024, timeoutMs = 1500) {
   return new Promise((resolve) => {
     const chunks = [];
     let total = 0;
-    process.stdin.on("data", (buf) => {
-      if (total >= maxBytes) return;
-      const take = total + buf.length > maxBytes ? buf.subarray(0, maxBytes - total) : buf;
-      chunks.push(take);
-      total += take.length;
-    });
-    process.stdin.on("end", () => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      process.stdin.off("data", onData);
+      process.stdin.off("end", finish);
+      process.stdin.off("error", finish);
       const text = Buffer.concat(chunks).toString("utf8").trim();
       if (!text) return resolve({});
       try {
@@ -21,8 +20,24 @@ export function readHookStdin(maxBytes = 2 * 1024 * 1024) {
       } catch {
         resolve({});
       }
-    });
-    process.stdin.on("error", () => resolve({}));
+    };
+    const onData = (buf) => {
+      if (total >= maxBytes) return;
+      const take = total + buf.length > maxBytes ? buf.subarray(0, maxBytes - total) : buf;
+      chunks.push(take);
+      total += take.length;
+    };
+    const timer = setTimeout(() => {
+      try {
+        process.stdin.pause();
+        process.stdin.unref?.();
+      } catch {}
+      finish();
+    }, timeoutMs);
+    timer.unref?.();
+    process.stdin.on("data", onData);
+    process.stdin.on("end", finish);
+    process.stdin.on("error", finish);
   });
 }
 
@@ -57,6 +72,23 @@ export function resolveHookContext(payload = {}) {
       p.agent_id ||
       ""
   ).trim();
+  const parentConversationId = String(
+    p.parent_conversation_id ||
+      p.parentConversationId ||
+      common.parentConversationId ||
+      common.parent_conversation_id ||
+      process.env.ANTIGRAVITY_PARENT_CONVERSATION_ID ||
+      ""
+  ).trim();
+  const agentRole = String(p.agent_role || p.agentRole || common.agentRole || "").trim().toLowerCase();
+  const isSubagent = Boolean(
+    subagentId ||
+      parentConversationId ||
+      p.isSubagent === true ||
+      p.is_subagent === true ||
+      common.isSubagent === true ||
+      (agentRole && agentRole !== "main" && agentRole !== "default" && agentRole !== "planner")
+  );
 
   let cwd = String(
     p.cwd ||
@@ -71,6 +103,13 @@ export function resolveHookContext(payload = {}) {
     const roots = p.workspace_roots || p.workspaceRoots || common.workspaceRoots || p.workspacePaths || common.workspacePaths;
     if (Array.isArray(roots) && roots.length > 0) {
       cwd = String(roots[0] || "").trim();
+    }
+  }
+  if (/^file:\/\//i.test(cwd)) {
+    try {
+      cwd = fileURLToPath(cwd);
+    } catch {
+      cwd = cwd.replace(/^file:\/\//i, "");
     }
   }
   if (!cwd) cwd = process.cwd();
@@ -95,6 +134,8 @@ export function resolveHookContext(payload = {}) {
     sessionId,
     conversationId,
     subagentId,
+    parentConversationId,
+    isSubagent,
     cwd,
     toolName,
     toolInput,
@@ -113,14 +154,4 @@ export function maybePruneDaily(store) {
       store.setMeta("last_prune_ms", now);
     }
   } catch {}
-}
-
-export function ensureCompileCacheDir() {
-  try {
-    const dir = path.join(getDataDir(), "compile-cache");
-    fs.mkdirSync(dir, { recursive: true });
-    return dir;
-  } catch {
-    return "";
-  }
 }

@@ -5,13 +5,14 @@ import { detectSensitiveFile, normalizeUserPath } from "../core/security.mjs";
 import { executeRunChecks } from "./run-checks.mjs";
 
 function applyHunksToContent(original, hunks = []) {
-  let content = original;
+  const isCrlf = original.includes("\r\n");
+  let content = isCrlf ? original.replace(/\r\n/g, "\n") : original;
   let totalReplacements = 0;
 
   for (let i = 0; i < hunks.length; i++) {
     const h = hunks[i];
-    const target = typeof h?.target === "string" ? h.target : "";
-    const replacement = typeof h?.replacement === "string" ? h.replacement : "";
+    const target = typeof h?.target === "string" ? (isCrlf ? h.target.replace(/\r\n/g, "\n") : h.target) : "";
+    const replacement = typeof h?.replacement === "string" ? (isCrlf ? h.replacement.replace(/\r\n/g, "\n") : h.replacement) : "";
     if (!target) {
       return { ok: false, error: `hunk[${i}] target is empty` };
     }
@@ -38,7 +39,7 @@ function applyHunksToContent(original, hunks = []) {
     totalReplacements += 1;
   }
 
-  return { ok: true, content, totalReplacements };
+  return { ok: true, content: isCrlf ? content.replace(/\n/g, "\r\n") : content, totalReplacements };
 }
 
 export async function executeApplyEdits(args = {}, { store = null } = {}) {
@@ -61,7 +62,7 @@ export async function executeApplyEdits(args = {}, { store = null } = {}) {
       continue;
     }
     const abs = normalizeUserPath(edit.path, cwd);
-    const sens = detectSensitiveFile(abs, cwd);
+    const sens = detectSensitiveFile(edit.path, cwd);
     if (sens.sensitive && cfg.sensitiveFileGuard === "deny") {
       errors.push(`${edit.path}: blocked by sensitiveFileGuard (${sens.reason})`);
       continue;
@@ -132,33 +133,50 @@ export async function executeApplyEdits(args = {}, { store = null } = {}) {
   }
 
   const summary = [];
-  for (const item of staged) {
-    if (!dryRun) {
-      fs.mkdirSync(path.dirname(item.abs), { recursive: true });
-      const suffix = Math.random().toString(36).slice(2, 8);
-      const tmp = `${item.abs}.agy-tmp-${process.pid}-${Date.now()}-${suffix}`;
-      try {
-        fs.writeFileSync(tmp, item.content, "utf8");
-        if (item.fileMode !== null && process.platform !== "win32") {
+  const writtenBackups = [];
+  try {
+    for (const item of staged) {
+      if (!dryRun) {
+        const existedBefore = fs.existsSync(item.abs);
+        const origBuf = existedBefore ? fs.readFileSync(item.abs) : null;
+        fs.mkdirSync(path.dirname(item.abs), { recursive: true });
+        const suffix = Math.random().toString(36).slice(2, 8);
+        const tmp = `${item.abs}.agy-tmp-${process.pid}-${Date.now()}-${suffix}`;
+        try {
+          fs.writeFileSync(tmp, item.content, "utf8");
+          if (item.fileMode !== null && process.platform !== "win32") {
+            try {
+              fs.chmodSync(tmp, item.fileMode);
+            } catch {}
+          }
+          fs.renameSync(tmp, item.abs);
+        } catch {
           try {
-            fs.chmodSync(tmp, item.fileMode);
+            if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
           } catch {}
+          fs.writeFileSync(item.abs, item.content, "utf8");
         }
-        fs.renameSync(tmp, item.abs);
-      } catch {
-        try {
-          if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
-        } catch {}
-        fs.writeFileSync(item.abs, item.content, "utf8");
+        writtenBackups.push({ abs: item.abs, existedBefore, origBuf, fileMode: item.fileMode });
       }
-      if (store) {
-        try {
-          const activeConv = store.getMeta("last_active_conv", "");
-          if (activeConv) store.invalidateFileRead(activeConv, item.abs);
-        } catch {}
-      }
+      summary.push(`${dryRun ? "[dryRun] " : ""}${item.mode} ${item.rel} (${item.count} change${item.count === 1 ? "" : "s"})`);
     }
-    summary.push(`${dryRun ? "[dryRun] " : ""}${item.mode} ${item.rel} (${item.count} change${item.count === 1 ? "" : "s"})`);
+  } catch (writeErr) {
+    // Roll back previously committed files so multi-file apply_edits stays atomic
+    for (let i = writtenBackups.length - 1; i >= 0; i--) {
+      const bk = writtenBackups[i];
+      try {
+        if (bk.existedBefore && bk.origBuf !== null) {
+          fs.writeFileSync(bk.abs, bk.origBuf);
+          if (bk.fileMode !== null && process.platform !== "win32") fs.chmodSync(bk.abs, bk.fileMode);
+        } else {
+          fs.rmSync(bk.abs, { force: true });
+        }
+      } catch {}
+    }
+    return {
+      text: `Aborted atomic apply_edits during write (rolled back ${writtenBackups.length} file(s)): ${writeErr?.message || String(writeErr)}`,
+      isError: true
+    };
   }
 
   if (errors.length > 0) {

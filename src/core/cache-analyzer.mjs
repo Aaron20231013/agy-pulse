@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { computeTurnCostUsd, getPricingCacheStamp, resolveModelPricing } from "./pricing.mjs";
+import { isSafeConversationId } from "./security.mjs";
 import {
   getSummariesDbStampForEnv,
   listChildConversationIds,
@@ -94,9 +95,20 @@ export function resolveModelProfile(modelName = "") {
   };
 }
 
+function isInsideDirReal(dirPath, targetPath) {
+  try {
+    const rd = fs.realpathSync(dirPath);
+    const rt = fs.realpathSync(targetPath);
+    const rel = path.relative(rd, rt);
+    return Boolean(rel && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+  } catch {
+    return false;
+  }
+}
+
 export function getTranscriptPathForConv(convId, env = process.env) {
   const id = String(convId || "").trim();
-  if (!id) return "";
+  if (!isSafeConversationId(id)) return "";
   const root = resolveAntigravityRoot(env);
   return path.join(root, "brain", id, ".system_generated", "logs", "transcript.jsonl");
 }
@@ -106,9 +118,11 @@ export function findTranscriptForConversation(convId = "", { exactOnly = false, 
   const brainDir = path.join(root, "brain");
 
   if (convId && typeof convId === "string" && convId.trim()) {
-    const exact = getTranscriptPathForConv(convId.trim(), env);
-    if (fs.existsSync(exact)) {
-      return { conversationId: convId.trim(), transcriptPath: exact };
+    const trimmed = convId.trim();
+    if (!isSafeConversationId(trimmed)) return null;
+    const exact = getTranscriptPathForConv(trimmed, env);
+    if (exact && fs.existsSync(exact) && isInsideDirReal(brainDir, exact)) {
+      return { conversationId: trimmed, transcriptPath: exact };
     }
     if (exactOnly) return null;
   } else if (exactOnly) {
@@ -120,9 +134,10 @@ export function findTranscriptForConversation(convId = "", { exactOnly = false, 
   try {
     const entries = fs.readdirSync(brainDir, { withFileTypes: true });
     for (const ent of entries) {
-      if (!ent.isDirectory()) continue;
+      if (!ent.isDirectory() || !isSafeConversationId(ent.name)) continue;
       const tPath = path.join(brainDir, ent.name, ".system_generated", "logs", "transcript.jsonl");
       try {
+        if (!isInsideDirReal(brainDir, tPath)) continue;
         const st = fs.statSync(tPath);
         if (!best || st.mtimeMs > best.mtimeMs) {
           best = { conversationId: ent.name, transcriptPath: tPath, mtimeMs: st.mtimeMs };
@@ -140,14 +155,19 @@ export function readTranscriptTail(transcriptPath, maxBytes = DEFAULT_TAIL_BYTES
   const st = fs.statSync(transcriptPath);
   const start = Math.max(0, st.size - maxBytes);
   const length = st.size - start;
-  const buf = Buffer.alloc(length);
+  const buf = Buffer.allocUnsafe(length);
   const fd = fs.openSync(transcriptPath, "r");
+  let totalRead = 0;
   try {
-    fs.readSync(fd, buf, 0, length, start);
+    while (totalRead < length) {
+      const n = fs.readSync(fd, buf, totalRead, length - totalRead, start + totalRead);
+      if (n <= 0) break;
+      totalRead += n;
+    }
   } finally {
     fs.closeSync(fd);
   }
-  let text = buf.toString("utf8");
+  let text = buf.subarray(0, totalRead).toString("utf8");
   const partial = start > 0;
   if (partial) {
     const firstNl = text.indexOf("\n");
@@ -174,18 +194,81 @@ function parseTimestampMs(raw) {
   return 0;
 }
 
+function isMainPlannerEntry(e) {
+  if (e?.subagent_id || e?.subagentId) return false;
+  const agent = String(e?.agent_name || e?.agentName || "").trim().toLowerCase();
+  if (agent && agent !== "main" && agent !== "default" && agent !== "planner") return false;
+  return true;
+}
+
+function isCompactionEntry(e) {
+  if (e?.type === "CHECKPOINT") return true;
+  if (e?.type === "USER_INPUT" && typeof e?.content === "string") {
+    return /^\/compact(?:\s|$)/i.test(e.content.trim());
+  }
+  return false;
+}
+
+function decodeArgPath(raw) {
+  if (typeof raw !== "string") return "";
+  const s = raw.trim();
+  if (!s) return "";
+  if (s.startsWith('"') && s.endsWith('"') && s.length >= 2) {
+    try {
+      const parsed = JSON.parse(s);
+      if (typeof parsed === "string") return parsed.trim();
+    } catch {}
+    return s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+export function isIdleSystemNotice(content) {
+  const text = String(content || "");
+  if (!text.trim()) return false;
+  // Never misclassify subagent replies or background task completions as idle wake-ups
+  if (/\bsender=(?!system\b)[^\s\]]+/i.test(text)) return false;
+  if (/priority=MESSAGE_PRIORITY_HIGH/i.test(text)) return false;
+  if (/(?:subagent|background task)\s+(?:completed|finished|failed|exited)/i.test(text)) return false;
+  return /\[Notice\]|conversation has been idle|idle for \d+m|All your subagents and background task/i.test(text);
+}
+
+function hasPendingUndeliveredIdleNotice(transcriptPath) {
+  if (!transcriptPath) return false;
+  try {
+    const sysGenDir = path.dirname(path.dirname(transcriptPath));
+    const dir = path.join(sysGenDir, "messages", "undelivered");
+    if (!fs.existsSync(dir)) return false;
+    const files = fs.readdirSync(dir).slice(0, 8);
+    if (files.length === 0) return false;
+    let sawIdle = false;
+    for (const f of files) {
+      const text = fs.readFileSync(path.join(dir, f), "utf8").slice(0, 4096);
+      if (isIdleSystemNotice(text)) sawIdle = true;
+      else return false;
+    }
+    return sawIdle;
+  } catch {
+    return false;
+  }
+}
+
 function extractTokenCounts(entry) {
   const u = entry?.usage || entry?.usageMetadata || entry;
   const cached = Number(
-    u?.cache_read_tokens ?? u?.cached_tokens ?? u?.cachedContentTokenCount ?? 0
+    u?.cache_read_tokens ?? u?.cache_read_input_tokens ?? u?.cached_tokens ?? u?.cachedContentTokenCount ?? 0
   );
   const safeCached = Number.isFinite(cached) && cached >= 0 ? cached : 0;
+  const cacheCreate =
+    Math.max(0, Number(u?.cache_creation_input_tokens || 0) || 0) +
+    Math.max(0, Number(u?.cache_creation_5m_input_tokens || 0) || 0) +
+    Math.max(0, Number(u?.cache_creation_1h_input_tokens || 0) || 0);
 
   let safeUncached = 0;
   if (u?.input_tokens !== undefined) {
     // Antigravity / Anthropic transcript format: input_tokens is uncached input
     const raw = Number(u.input_tokens);
-    safeUncached = Number.isFinite(raw) && raw >= 0 ? raw : 0;
+    safeUncached = (Number.isFinite(raw) && raw >= 0 ? raw : 0) + cacheCreate;
   } else {
     // OpenAI / Gemini usageMetadata: prompt_tokens / promptTokenCount already includes cached tokens
     const rawTotal = Number(u?.prompt_tokens ?? u?.promptTokenCount ?? 0);
@@ -249,25 +332,36 @@ export function computeTranscriptCost(
   let rollingModel = "";
   let hasFallbackPricing = false;
   let remoteFetchPending = false;
+  let lastStepKey = null;
+  let lastStepSpent = 0;
+  let lastStepSaved = 0;
   const modelsUsed = new Set();
   const timeline = [];
 
   const processLine = (line) => {
-    if (!line || line[0] !== "{" || (!line.includes("PLANNER_RESPONSE") && !line.includes("CHECKPOINT"))) return;
+    if (!line || line[0] !== "{" || (!line.includes("PLANNER_RESPONSE") && !line.includes("CHECKPOINT") && !line.includes("/compact"))) return;
     let e;
     try {
       e = JSON.parse(line);
     } catch {
       return;
     }
-    if (e?.type === "CHECKPOINT") {
+    if (isCompactionEntry(e)) {
       const cpTs = parseTimestampMs(e.created_at);
       if (cpTs > 0) timeline.push({ type: "CP", tsMs: cpTs });
       return;
     }
-    if (e?.type !== "PLANNER_RESPONSE") return;
+    if (e?.type !== "PLANNER_RESPONSE" || !isMainPlannerEntry(e)) return;
     const counts = extractTokenCounts(e);
     if (counts.totalInput <= 0 && counts.output <= 0) return;
+
+    const stepNum = Number.isFinite(Number(e.step_index)) ? Number(e.step_index) : null;
+    if (stepNum !== null && stepNum === lastStepKey) {
+      spentUsd -= lastStepSpent;
+      cacheSavedUsd -= lastStepSaved;
+      turnCount = Math.max(0, turnCount - 1);
+      if (timeline.length > 0 && timeline[timeline.length - 1].type === "TURN") timeline.pop();
+    }
 
     const turnTs = parseTimestampMs(e.created_at);
     if (turnTs > 0) timeline.push({ type: "TURN", tsMs: turnTs });
@@ -293,6 +387,9 @@ export function computeTranscriptCost(
     spentUsd += tSpent;
     cacheSavedUsd += tSaved;
     turnCount += 1;
+    lastStepKey = stepNum;
+    lastStepSpent = tSpent;
+    lastStepSaved = tSaved;
   };
 
   try {
@@ -471,7 +568,7 @@ export function inspectTranscriptReadState(transcriptPath, { maxBytes = INSPECT_
     const type = String(e?.type || "");
     const source = String(e?.source || "");
 
-    if (type === "CHECKPOINT") {
+    if (isCompactionEntry(e)) {
       if (step >= compactionStep) {
         compactionStep = step;
         compactionAtMs = ts;
@@ -488,10 +585,14 @@ export function inspectTranscriptReadState(transcriptPath, { maxBytes = INSPECT_
     }
 
     if (type === "SYSTEM_MESSAGE" && step > latestSystemNoticeStep) {
-      latestSystemNoticeStep = step;
+      if (isIdleSystemNotice(e?.content)) {
+        latestSystemNoticeStep = step;
+      } else if (step > latestUserInputStep) {
+        latestUserInputStep = step;
+      }
     }
 
-    if (type === "PLANNER_RESPONSE") {
+    if (type === "PLANNER_RESPONSE" && isMainPlannerEntry(e)) {
       const counts = extractTokenCounts(e);
       if (counts.totalInput > 0) {
         latestContextTokens = counts.totalInput;
@@ -505,23 +606,28 @@ export function inspectTranscriptReadState(transcriptPath, { maxBytes = INSPECT_
         for (const tc of e.tool_calls) {
           const name = String(tc?.name || "");
           if (/(?:edit_file|replace_file|apply_edits|write_file)/i.test(name)) {
-            const p = tc?.args?.Path || tc?.args?.path || tc?.args?.TargetFile;
-            if (typeof p === "string" && p.trim()) {
-              prevEditTargets.push(p.replace(/^"|"$/g, "").trim());
-            }
-            if (Array.isArray(tc?.args?.edits)) {
-              for (const ed of tc.args.edits) {
-                if (typeof ed?.path === "string" && ed.path.trim()) {
-                  prevEditTargets.push(ed.path.replace(/^"|"$/g, "").trim());
-                }
+            const p = decodeArgPath(tc?.args?.Path || tc?.args?.path || tc?.args?.TargetFile);
+            if (p) prevEditTargets.push(p);
+            const rawEdits = Array.isArray(tc?.args?.edits)
+              ? tc.args.edits
+              : typeof tc?.args?.edits === "string"
+                ? (() => { try { return JSON.parse(tc.args.edits); } catch { return []; } })()
+                : [];
+            if (Array.isArray(rawEdits)) {
+              for (const ed of rawEdits) {
+                const ep = decodeArgPath(ed?.path);
+                if (ep) prevEditTargets.push(ep);
               }
             }
           }
         }
       }
-    } else if (type === "GENERIC" && prevEditTargets.length > 0) {
-      const text = String(e?.content || "");
-      if (/(?:not found|failed|no match|error:|mismatch|could not find|aborted atomic)/i.test(text)) {
+    } else if ((type === "GENERIC" || type === "TOOL_RESPONSE" || type === "TOOL_RESULT" || type === "ERROR_MESSAGE") && prevEditTargets.length > 0) {
+      const text = `${String(e?.error || "")}\n${String(e?.content || "")}`;
+      if (
+        String(e?.status || "").toUpperCase() === "ERROR" ||
+        /(?:not found|failed|no match|error:|mismatch|could not find|aborted atomic)/i.test(text)
+      ) {
         const failTs = ts || Date.now();
         for (const p of prevEditTargets) {
           const prevTs = failedEdits.get(p) || 0;
@@ -530,6 +636,11 @@ export function inspectTranscriptReadState(transcriptPath, { maxBytes = INSPECT_
       }
     }
   }
+
+  const hasPendingUserInput = latestUserInputStep > latestModelStep;
+  const hasPendingSystemNotice =
+    !hasPendingUserInput &&
+    (latestSystemNoticeStep > latestModelStep || hasPendingUndeliveredIdleNotice(transcriptPath));
 
   return {
     compactionStep,
@@ -540,8 +651,8 @@ export function inspectTranscriptReadState(transcriptPath, { maxBytes = INSPECT_
     latestModelStep,
     lastTurnAtMs,
     lastModel,
-    hasPendingUserInput: latestUserInputStep > latestModelStep,
-    hasPendingSystemNotice: latestSystemNoticeStep > latestModelStep,
+    hasPendingUserInput,
+    hasPendingSystemNotice,
     failedEdits: [...failedEdits.entries()].map(([filePath, failedAtMs]) => ({ path: filePath, failedAtMs }))
   };
 }
@@ -634,13 +745,13 @@ export function analyzeTranscriptCache(
     const e = entries[i];
     const ts = parseTimestampMs(e?.created_at);
     if (!sessionStartMs && ts > 0) sessionStartMs = ts;
-    if (e?.type === "PLANNER_RESPONSE" && e?.model) {
+    if (e?.type === "PLANNER_RESPONSE" && isMainPlannerEntry(e) && e?.model) {
       fallbackModel = String(e.model);
     }
     if (e?.type === "USER_INPUT" && e?.source !== "SYSTEM" && ts > latestUserInputAtMs) {
       latestUserInputAtMs = ts;
     }
-    if (e?.type === "CHECKPOINT") {
+    if (isCompactionEntry(e)) {
       compactionCount += 1;
       lastCheckpointIdx = i;
     }
@@ -663,7 +774,7 @@ export function analyzeTranscriptCache(
     const ts = parseTimestampMs(e?.created_at);
     const inActiveWindow = i > lastCheckpointIdx;
 
-    if (type === "CHECKPOINT") {
+    if (isCompactionEntry(e)) {
       sawCheckpointSincePrevTurn = true;
       continue;
     }
@@ -674,7 +785,7 @@ export function analyzeTranscriptCache(
         continue;
       }
 
-      if (type === "GENERIC") {
+      if (type === "GENERIC" || type === "TOOL_RESPONSE" || type === "TOOL_RESULT") {
         const len = String(e.content || "").length;
         if (pendingActiveTools.length > 0) {
           const share = len / pendingActiveTools.length;
@@ -693,9 +804,19 @@ export function analyzeTranscriptCache(
       }
     }
 
-    if (type === "PLANNER_RESPONSE") {
+    if (type === "PLANNER_RESPONSE" && isMainPlannerEntry(e)) {
       const counts = extractTokenCounts(e);
       if (counts.totalInput <= 0) continue;
+
+      const stepIdx = Number(e.step_index ?? allTurns.length + 1);
+      if (prevTurn && e.step_index !== undefined && prevTurn.stepIndex === stepIdx) {
+        allTurns.pop();
+        if (inActiveWindow && activeTurns.length > 0 && activeTurns[activeTurns.length - 1].stepIndex === stepIdx) {
+          activeTurns.pop();
+          prevActiveTurn = activeTurns[activeTurns.length - 1] || null;
+        }
+        prevTurn = allTurns[allTurns.length - 1] || null;
+      }
 
       const model = String(e.model || latestModel || "");
       if (inActiveWindow && model) latestModel = model;
@@ -861,11 +982,13 @@ export function analyzeTranscriptCache(
   const modelsUsed = new Set(mainCost.modelsUsed);
 
   let subagentBreakdown = [];
+  const childTimelines = {};
   if (childIds.length > 0) {
     for (const cid of childIds) {
       const childPath = getTranscriptPathForConv(cid, env);
-      if (!fs.existsSync(childPath)) continue;
+      if (!childPath || !fs.existsSync(childPath)) continue;
       const childCost = computeTranscriptCost(childPath, { config, dataDir, env, allowRemoteFetch });
+      childTimelines[cid] = childCost.timeline;
       subagentSpentUsd += childCost.spentUsd;
       subagentCacheSavedUsd += childCost.cacheSavedUsd;
       if (childCost.hasFallbackPricing) hasFallbackPricing = true;
@@ -935,7 +1058,8 @@ export function analyzeTranscriptCache(
       remoteFetchPending,
       modelsUsedCount: modelsUsed.size
     },
-    _costTimeline: mainCost.timeline
+    _costTimeline: mainCost.timeline,
+    _childTimelines: childTimelines
   };
 
   if (analysisKey && !remoteFetchPending) {

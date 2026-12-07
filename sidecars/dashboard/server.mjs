@@ -58,14 +58,43 @@ function buildIslandHtml(bridgeToken) {
   return html.replace("__PULSE_BRIDGE_TOKEN__", () => JSON.stringify(bridgeToken));
 }
 
-function isAllowedLoopbackHost(hostHeader) {
+function isAllowedLoopbackHost(hostHeader, expectedPort = 0) {
   if (!hostHeader || typeof hostHeader !== "string") return false;
-  return /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(hostHeader.trim());
+  const m = /^(127\.0\.0\.1|localhost|\[::1\])(?::(\d+))?$/i.exec(hostHeader.trim());
+  if (!m) return false;
+  if (expectedPort > 0 && m[2] && Number(m[2]) !== expectedPort) return false;
+  return true;
 }
 
-function isAllowedOrigin(originHeader) {
+function isAllowedOrigin(originHeader, expectedPort = 0) {
   if (!originHeader) return true;
-  return /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(originHeader.trim());
+  const m = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::(\d+))?$/i.exec(originHeader.trim());
+  if (!m) return false;
+  if (expectedPort > 0 && Number(m[2] || 0) !== expectedPort) return false;
+  return true;
+}
+
+function isAllowedSecFetchSite(headerVal) {
+  const s = String(headerVal || "").trim().toLowerCase();
+  return !s || s === "same-origin" || s === "none";
+}
+
+function constantTimeEqual(a, b) {
+  const ba = Buffer.from(String(a || ""), "utf8");
+  const bb = Buffer.from(String(b || ""), "utf8");
+  if (ba.length === 0 || ba.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
+
+function parseBoolFlag(v) {
+  if (typeof v === "boolean") return v;
+  const s = String(v ?? "").trim().toLowerCase();
+  return s === "true" || s === "1" || s === "yes" || s === "on";
+}
+
+function isJsonContentType(req) {
+  const ct = String(req.headers["content-type"] || "").toLowerCase();
+  return ct.startsWith("application/json");
 }
 
 function readJsonBody(req) {
@@ -149,28 +178,27 @@ export function createDashboardController({ dataDir = null, env = process.env, i
 
   function resolveTargetConversation(reqData = {}, recentMain = []) {
     const reqConv = typeof reqData.conversationId === "string" ? reqData.conversationId.trim() : "";
-    const isFocused = Boolean(reqData.focused);
-    const isVisible = Boolean(reqData.visible);
+    const isFocused = parseBoolFlag(reqData.focused);
+    const isVisible = parseBoolFlag(reqData.visible);
     const rawSignal = Number(reqData.signalAtMs || 0);
     const hasExplicitSignal = Number.isFinite(rawSignal) && rawSignal > 0;
-
-    // Record side-pane active signal ONLY on genuinely newer foreground/tab transitions.
-    if (reqConv && (isFocused || isVisible)) {
-      const cur = getPinnedPanelState();
-      const effectiveSignal = hasExplicitSignal ? rawSignal : isFocused ? Date.now() : 0;
-      if (!cur.convId || reqConv === cur.convId) {
-        if (effectiveSignal > cur.signalAtMs || !cur.convId) {
-          setPinnedPanelState(reqConv, Math.max(cur.signalAtMs, effectiveSignal));
-        }
-      } else if (effectiveSignal > cur.signalAtMs) {
-        setPinnedPanelState(reqConv, effectiveSignal);
-      }
-    }
 
     // 1. Explicit conversationId from side pane always reflects that pane's own conversation
     if (reqConv) {
       const exact = findTranscriptForConversation(reqConv, { exactOnly: true, env: effectiveEnv });
-      if (exact) return { found: exact };
+      if (exact && (isFocused || isVisible)) {
+        const cur = getPinnedPanelState();
+        const effectiveSignal = hasExplicitSignal ? rawSignal : isFocused ? Date.now() : 0;
+        if (!cur.convId || reqConv === cur.convId) {
+          if (effectiveSignal > cur.signalAtMs || !cur.convId) {
+            setPinnedPanelState(reqConv, Math.max(cur.signalAtMs, effectiveSignal));
+          }
+        } else if (effectiveSignal > cur.signalAtMs) {
+          setPinnedPanelState(reqConv, effectiveSignal);
+        }
+      }
+      // Never fall back to a stale/other conversation when the requested conversation has no transcript yet
+      return { found: exact || null };
     }
 
     // 2. Floating island: compete strictly among genuine human-initiated signals
@@ -246,12 +274,12 @@ export function createDashboardController({ dataDir = null, env = process.env, i
    *   avoided re-reads at cacheReadPrice (idle_wakeup_blocked avoids 1 cold prefill only).
    * Does NOT claim baseline cloud KV-Cache discounts that Antigravity gets natively.
    */
-  function computePluginSavedUsd(savingEvents, timeline, fallbackModel, cfg) {
+  function computePluginSavedUsd(savingEvents, mainTimeline, fallbackModel, cfg, { mainConvId = "", childTimelines = {} } = {}) {
     let directUsd = 0;
     let reuseUsd = 0;
     let hasFallback = false;
     let remotePending = false;
-    const tl = Array.isArray(timeline) ? timeline : [];
+    const defaultTl = Array.isArray(mainTimeline) ? mainTimeline : [];
 
     for (const ev of savingEvents) {
       const tok = Number(ev?.estSavedTokens || 0);
@@ -266,7 +294,14 @@ export function createDashboardController({ dataDir = null, env = process.env, i
       if (resolved.remoteFetchPending) remotePending = true;
 
       directUsd += computeInputTokensCostUsd(tok, resolved.pricing);
-      if (ev.kind !== "idle_wakeup_blocked" && ev.tsMs > 0 && tl.length > 0) {
+      const evSid = String(ev?.sessionId || "");
+      const tl =
+        evSid && evSid !== mainConvId && Object.prototype.hasOwnProperty.call(childTimelines, evSid)
+          ? childTimelines[evSid]
+          : evSid && evSid !== mainConvId
+            ? []
+            : defaultTl;
+      if (ev.kind !== "idle_wakeup_blocked" && ev.tsMs > 0 && Array.isArray(tl) && tl.length > 0) {
         let tailTurns = 0;
         for (const item of tl) {
           if (item.tsMs <= ev.tsMs) continue;
@@ -367,7 +402,14 @@ export function createDashboardController({ dataDir = null, env = process.env, i
       env: effectiveEnv,
       allowRemoteFetch: true
     });
-    const { _costTimeline, ...publicAnalysis } = analysis;
+    const { _costTimeline, _childTimelines, ...publicAnalysis } = analysis;
+    if (!publicAnalysis.workspaceName) {
+      const fallbackWs = store.resolveSessionWorkspace(found.conversationId);
+      if (fallbackWs) {
+        publicAnalysis.workspacePath = publicAnalysis.workspacePath || fallbackWs;
+        publicAnalysis.workspaceName = path.basename(fallbackWs);
+      }
+    }
     const childIds = listChildConversationIds(found.conversationId, { env: effectiveEnv });
     const savings = store.getSavingsSummary(found.conversationId, {
       extraSessionIds: childIds,
@@ -378,7 +420,10 @@ export function createDashboardController({ dataDir = null, env = process.env, i
       sessionStartMs: publicAnalysis.sessionStartMs
     });
 
-    const pluginCost = computePluginSavedUsd(savingEvents, _costTimeline, publicAnalysis.model, cfg);
+    const pluginCost = computePluginSavedUsd(savingEvents, _costTimeline, publicAnalysis.model, cfg, {
+      mainConvId: found.conversationId,
+      childTimelines: _childTimelines || {}
+    });
     const mergedCost = {
       ...publicAnalysis.cost,
       directSavedUsd: pluginCost.directSavedUsd,
@@ -431,7 +476,12 @@ export function createDashboardController({ dataDir = null, env = process.env, i
     }
 
     if (action === "dismiss") {
-      launcher.stop({ markDismissed: true });
+      if (parseBoolFlag(reqData.selfDismiss)) {
+        launcher.dismissed = true;
+        setTimeout(() => launcher.stop({ markDismissed: true }), 300).unref?.();
+      } else {
+        launcher.stop({ markDismissed: true });
+      }
       return { ok: true, status: getStatus(reqData) };
     }
 
@@ -488,28 +538,32 @@ export function createDashboardController({ dataDir = null, env = process.env, i
 
   function startBridgeServer(port = 0) {
     return new Promise((resolve, reject) => {
+      let boundPort = 0;
       const server = http.createServer(async (req, res) => {
         try {
-          if (!isAllowedLoopbackHost(req.headers.host)) {
+          if (!isAllowedLoopbackHost(req.headers.host, boundPort)) {
             res.writeHead(403, { "Content-Type": "application/json" });
             res.end(JSON.stringify({ error: "forbidden_host" }));
             return;
           }
-          const secFetch = String(req.headers["sec-fetch-site"] || "").toLowerCase();
-          if (secFetch === "cross-site") {
+          if (!isAllowedSecFetchSite(req.headers["sec-fetch-site"])) {
             res.writeHead(403, { "Content-Type": "application/json" });
             res.end(JSON.stringify({ error: "cross_site_blocked" }));
             return;
           }
-          if (!isAllowedOrigin(req.headers.origin)) {
+          if (!isAllowedOrigin(req.headers.origin, boundPort)) {
             res.writeHead(403, { "Content-Type": "application/json" });
             res.end(JSON.stringify({ error: "forbidden_origin" }));
             return;
           }
 
           const url = new URL(req.url || "/", `http://${req.headers.host}`);
-          const providedToken = String(req.headers["x-pulse-token"] || url.searchParams.get("token") || "");
-          if (providedToken !== bridgeToken) {
+          const isPageRoute =
+            req.method === "GET" && (url.pathname === "/" || url.pathname === "/island.html" || url.pathname === "/pane");
+          const providedToken = String(
+            req.headers["x-pulse-token"] || (isPageRoute ? url.searchParams.get("token") : "") || ""
+          );
+          if (!constantTimeEqual(providedToken, bridgeToken)) {
             res.writeHead(401, { "Content-Type": "application/json" });
             res.end(JSON.stringify({ error: "unauthorized" }));
             return;
@@ -558,6 +612,7 @@ export function createDashboardController({ dataDir = null, env = process.env, i
       server.listen(port, "127.0.0.1", () => {
         bridgeServer = server;
         const addr = server.address();
+        boundPort = addr.port;
         bridgeUrl = `http://127.0.0.1:${addr.port}`;
         resolve({ server, port: addr.port, url: bridgeUrl, token: bridgeToken });
       });
@@ -567,8 +622,10 @@ export function createDashboardController({ dataDir = null, env = process.env, i
   async function close() {
     launcher.stop({ markDismissed: false });
     if (bridgeServer) {
-      await new Promise((r) => bridgeServer.close(() => r()));
+      const srv = bridgeServer;
       bridgeServer = null;
+      srv.closeAllConnections?.();
+      await new Promise((r) => srv.close(() => r()));
     }
     store.close();
   }
@@ -604,7 +661,17 @@ async function main() {
     });
   }
 
+  let webServer = null;
+  let closing = false;
   const shutdown = async () => {
+    if (closing) return;
+    closing = true;
+    if (webServer) {
+      const ws = webServer;
+      webServer = null;
+      ws.closeAllConnections?.();
+      await new Promise((r) => ws.close(() => r()));
+    }
     await ctrl.close();
     process.exit(0);
   };
@@ -630,30 +697,66 @@ async function main() {
     }
   }
 
-  // Standalone browser preview mode
+  // Standalone browser preview mode (loopback-only with Host/Origin/Sec-Fetch-Site/Content-Type checks)
   const standalonePort = Number(process.env.AGY_PULSE_STANDALONE_PORT || 0);
-  const webServer = http.createServer(async (req, res) => {
+  let boundWebPort = 0;
+  webServer = http.createServer(async (req, res) => {
     try {
-      const url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
+      if (!isAllowedLoopbackHost(req.headers.host, boundWebPort)) {
+        res.writeHead(403, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "forbidden_host" }));
+        return;
+      }
+      if (!isAllowedSecFetchSite(req.headers["sec-fetch-site"])) {
+        res.writeHead(403, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "cross_site_blocked" }));
+        return;
+      }
+      if (!isAllowedOrigin(req.headers.origin, boundWebPort)) {
+        res.writeHead(403, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "forbidden_origin" }));
+        return;
+      }
+      const url = new URL(req.url || "/", `http://${req.headers.host}`);
       if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
         res.end(buildBundledIndexHtml());
         return;
       }
-      if (url.pathname === "/preload.js") {
+      if (req.method === "GET" && url.pathname === "/preload.js") {
         res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" });
         res.end("");
         return;
       }
       if (url.pathname === "/api/status") {
+        if (req.method !== "GET" && req.method !== "POST") {
+          res.writeHead(405, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "method_not_allowed" }));
+          return;
+        }
+        if (req.method === "POST" && !isJsonContentType(req)) {
+          res.writeHead(415, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "unsupported_media_type" }));
+          return;
+        }
         const body = req.method === "POST" ? await readJsonBody(req) : Object.fromEntries(url.searchParams.entries());
-        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
         res.end(JSON.stringify(ctrl.getStatus(body)));
         return;
       }
-      if (url.pathname === "/api/island" && req.method === "POST") {
+      if (url.pathname === "/api/island") {
+        if (req.method !== "POST") {
+          res.writeHead(405, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "method_not_allowed" }));
+          return;
+        }
+        if (!isJsonContentType(req)) {
+          res.writeHead(415, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "unsupported_media_type" }));
+          return;
+        }
         const body = await readJsonBody(req);
-        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
         res.end(JSON.stringify(ctrl.handleIslandAction(body)));
         return;
       }
@@ -666,13 +769,26 @@ async function main() {
   });
   webServer.listen(standalonePort, "127.0.0.1", () => {
     const addr = webServer.address();
+    boundWebPort = addr.port;
     console.log(`[agy-pulse] standalone dashboard on http://127.0.0.1:${addr.port} (island bridge :${bridge.port})`);
   });
 }
 
-const isEntrypoint =
-  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
-if (isEntrypoint) {
+function isMainEntrypoint() {
+  if (!process.argv[1]) return false;
+  const norm = (p) => {
+    let r;
+    try {
+      r = fs.realpathSync(p);
+    } catch {
+      r = path.resolve(p);
+    }
+    return process.platform === "win32" ? r.toLowerCase() : r;
+  };
+  return norm(process.argv[1]) === norm(fileURLToPath(import.meta.url));
+}
+
+if (isMainEntrypoint()) {
   main().catch((err) => {
     logDiagError("sidecar", "fatal", err);
     process.exit(1);

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { isSafeConversationId, isUncPath } from "./security.mjs";
 import { getDatabaseSync } from "./state-db.mjs";
 
 export function resolveAntigravityRoot(env = process.env) {
@@ -11,11 +12,11 @@ export function resolveAntigravityRoot(env = process.env) {
     env.ANTIGRAVITY_GEMINI_DIR ? path.join(env.ANTIGRAVITY_GEMINI_DIR, "antigravity") : "",
     env.GEMINI_HOME ? path.join(env.GEMINI_HOME, ".gemini", "antigravity") : "",
     env.GEMINI_HOME ? path.join(env.GEMINI_HOME, "antigravity") : ""
-  ].filter(Boolean);
+  ].filter((c) => c && !isUncPath(c));
 
   for (const c of candidates) {
     const resolved = path.resolve(c);
-    if (fs.existsSync(resolved)) return resolved;
+    if (!isUncPath(resolved) && fs.existsSync(resolved)) return resolved;
   }
 
   const home =
@@ -66,14 +67,61 @@ function decodeWorkspaceUri(raw) {
   return first;
 }
 
-function readPbtxtTitle(root, convId) {
+function decodePbtxtString(raw) {
+  const bytes = [];
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] === "\\" && i + 1 < raw.length) {
+      const next = raw[i + 1];
+      if (next >= "0" && next <= "7") {
+        let oct = next;
+        let step = 1;
+        while (step < 3 && i + 1 + step < raw.length && raw[i + 1 + step] >= "0" && raw[i + 1 + step] <= "7") {
+          oct += raw[i + 1 + step];
+          step += 1;
+        }
+        bytes.push(parseInt(oct, 8) & 0xff);
+        i += step;
+        continue;
+      }
+      if (next === "x" && /^[0-9a-fA-F]{2}/.test(raw.slice(i + 2, i + 4))) {
+        bytes.push(parseInt(raw.slice(i + 2, i + 4), 16));
+        i += 3;
+        continue;
+      }
+      const esc = { n: 0x0a, r: 0x0d, t: 0x09, '"': 0x22, "'": 0x27, "\\": 0x5c }[next];
+      if (esc !== undefined) {
+        bytes.push(esc);
+        i += 1;
+        continue;
+      }
+    }
+    const chBytes = Buffer.from(raw[i], "utf8");
+    for (const b of chBytes) bytes.push(b);
+  }
+  return Buffer.from(bytes).toString("utf8");
+}
+
+function isPathInsideDir(dirPath, targetPath) {
   try {
-    const pbPath = path.join(root, "annotations", `${convId}.pbtxt`);
-    if (!fs.existsSync(pbPath)) return "";
+    const rd = fs.realpathSync(dirPath);
+    const rt = fs.realpathSync(targetPath);
+    const rel = path.relative(rd, rt);
+    return Boolean(rel && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+  } catch {
+    return false;
+  }
+}
+
+function readPbtxtTitle(root, convId) {
+  if (!isSafeConversationId(convId)) return "";
+  try {
+    const annDir = path.join(root, "annotations");
+    const pbPath = path.join(annDir, `${convId}.pbtxt`);
+    if (!fs.existsSync(pbPath) || !isPathInsideDir(annDir, pbPath)) return "";
     const text = fs.readFileSync(pbPath, "utf8").slice(0, 4096);
     const m = /title\s*:\s*"((?:\\.|[^"\\])*)"/.exec(text);
     if (!m) return "";
-    return JSON.parse(`"${m[1]}"`);
+    return decodePbtxtString(m[1]).trim();
   } catch {
     return "";
   }
@@ -140,10 +188,10 @@ export function detectSubagentFromTranscriptHead(transcriptPath) {
           const entry = JSON.parse(firstLine);
           if (entry?.source === "SYSTEM" && entry?.type === "SYSTEM_MESSAGE") {
             const content = String(entry.content || "");
-            const m = /sender=([0-9a-f-]{8,64})/i.exec(content);
-            if (m) {
+            const m = /sender=([^\s\]]{4,128})/i.exec(content);
+            if (m && m[1].toLowerCase() !== "system") {
               result = { isSubagent: true, parentConversationId: m[1] };
-            } else if (/\[Message\]/.test(content) && /recipient=/.test(content)) {
+            } else if (/\[Message\]/.test(content) && /recipient=/.test(content) && !/sender=system\b/i.test(content)) {
               result = { isSubagent: true, parentConversationId: "" };
             }
           }
@@ -172,6 +220,21 @@ function openSummariesDb(root) {
   }
 }
 
+const schemaColsCache = new Map();
+function getSummariesCols(db, root, dbStamp) {
+  const key = `${root}|${dbStamp}`;
+  const cached = schemaColsCache.get(key);
+  if (cached) return cached;
+  const cols = new Set();
+  try {
+    for (const r of db.prepare("PRAGMA table_info(conversation_summaries)").all()) {
+      if (r?.name) cols.add(String(r.name));
+    }
+  } catch {}
+  lruSet(schemaColsCache, key, cols, 8);
+  return cols;
+}
+
 export function readConversationMeta(convId, { env = process.env, transcriptPath = "" } = {}) {
   const id = String(convId || "").trim();
   const empty = {
@@ -184,7 +247,7 @@ export function readConversationMeta(convId, { env = process.env, transcriptPath
     parentConversationId: "",
     nestingDepth: 0
   };
-  if (!id) return empty;
+  if (!isSafeConversationId(id)) return empty;
 
   const root = resolveAntigravityRoot(env);
   const dbStamp = getSummariesDbStamp(root);
@@ -199,12 +262,15 @@ export function readConversationMeta(convId, { env = process.env, transcriptPath
   const db = dbStamp ? openSummariesDb(root) : null;
   if (db) {
     try {
-      const row = db
-        .prepare(
-          `SELECT title, workspace_uris, status, parent_conversation_id, nesting_depth
-           FROM conversation_summaries WHERE conversation_id = ? LIMIT 1`
-        )
-        .get(id);
+      const cols = getSummariesCols(db, root, dbStamp);
+      const sel = [
+        cols.has("title") ? "title" : "'' AS title",
+        cols.has("workspace_uris") ? "workspace_uris" : "'' AS workspace_uris",
+        cols.has("status") ? "status" : "'' AS status",
+        cols.has("parent_conversation_id") ? "parent_conversation_id" : "'' AS parent_conversation_id",
+        cols.has("nesting_depth") ? "nesting_depth" : "0 AS nesting_depth"
+      ].join(", ");
+      const row = db.prepare(`SELECT ${sel} FROM conversation_summaries WHERE conversation_id = ? LIMIT 1`).get(id);
       if (row) {
         out.title = String(row.title || "").trim();
         out.workspacePath = decodeWorkspaceUri(String(row.workspace_uris || ""));
@@ -255,7 +321,7 @@ export function readConversationMeta(convId, { env = process.env, transcriptPath
 
 export function listChildConversationIds(parentConvId, { env = process.env } = {}) {
   const id = String(parentConvId || "").trim();
-  if (!id) return [];
+  if (!isSafeConversationId(id)) return [];
   const root = resolveAntigravityRoot(env);
   const dbStamp = getSummariesDbStamp(root);
   if (!dbStamp) return [];
@@ -311,10 +377,11 @@ export function listRecentMainConversations({ limit = 6, env = process.env } = {
   const brainDir = path.join(root, "brain");
   const maxItems = Math.max(1, Math.min(20, Number(limit) || 6));
   const dbStamp = getSummariesDbStamp(root);
+  const brainStamp = statStamp(brainDir);
   if (dbStamp) {
-    const cacheKey = `${root}|${maxItems}|${dbStamp}`;
+    const cacheKey = `${root}|${maxItems}|${dbStamp}|${brainStamp}`;
     const cached = recentMainCache.get(cacheKey);
-    if (cached) return cached;
+    if (cached) return cached.slice();
   }
 
   const items = [];
@@ -323,22 +390,31 @@ export function listRecentMainConversations({ limit = 6, env = process.env } = {
   const db = dbStamp ? openSummariesDb(root) : null;
   if (db) {
     try {
+      const cols = getSummariesCols(db, root, dbStamp);
+      const sel = [
+        "conversation_id",
+        cols.has("title") ? "title" : "'' AS title",
+        cols.has("workspace_uris") ? "workspace_uris" : "'' AS workspace_uris",
+        cols.has("status") ? "status" : "'' AS status",
+        cols.has("last_modified_time") ? "last_modified_time" : "'' AS last_modified_time",
+        cols.has("last_user_input_time") ? "last_user_input_time" : "'' AS last_user_input_time"
+      ].join(", ");
+      const whereParts = ["1=1"];
+      if (cols.has("parent_conversation_id")) whereParts.push("(parent_conversation_id IS NULL OR parent_conversation_id = '')");
+      if (cols.has("nesting_depth")) whereParts.push("COALESCE(nesting_depth, 0) = 0");
+      if (cols.has("killed")) whereParts.push("COALESCE(killed, 0) = 0");
+      const orderParts = [];
+      if (cols.has("last_user_input_time")) orderParts.push("last_user_input_time DESC");
+      if (cols.has("last_modified_time")) orderParts.push("last_modified_time DESC");
+      const orderSql = orderParts.length > 0 ? `ORDER BY ${orderParts.join(", ")}` : "";
       const rows = db
-        .prepare(
-          `SELECT conversation_id, title, workspace_uris, status, last_modified_time, last_user_input_time
-           FROM conversation_summaries
-           WHERE (parent_conversation_id IS NULL OR parent_conversation_id = '')
-             AND COALESCE(nesting_depth, 0) = 0
-             AND COALESCE(killed, 0) = 0
-           ORDER BY last_user_input_time DESC, last_modified_time DESC
-           LIMIT ?`
-        )
+        .prepare(`SELECT ${sel} FROM conversation_summaries WHERE ${whereParts.join(" AND ")} ${orderSql} LIMIT ?`)
         .all(maxItems * 4);
       for (const row of rows) {
         const id = String(row.conversation_id || "").trim();
-        if (!id || seen.has(id)) continue;
+        if (!isSafeConversationId(id) || seen.has(id)) continue;
         const tPath = path.join(brainDir, id, ".system_generated", "logs", "transcript.jsonl");
-        if (!fs.existsSync(tPath)) continue;
+        if (!fs.existsSync(tPath) || !isPathInsideDir(brainDir, tPath)) continue;
         const head = detectSubagentFromTranscriptHead(tPath);
         if (head.isSubagent) continue;
         seen.add(id);
@@ -367,9 +443,9 @@ export function listRecentMainConversations({ limit = 6, env = process.env } = {
 
   if (items.length > 0) {
     if (dbStamp) {
-      lruSet(recentMainCache, `${root}|${maxItems}|${dbStamp}`, items, RECENT_MAIN_CACHE_MAX);
+      lruSet(recentMainCache, `${root}|${maxItems}|${dbStamp}|${brainStamp}`, items, RECENT_MAIN_CACHE_MAX);
     }
-    return items;
+    return items.slice();
   }
 
   // Fallback when conversation_summaries.db is absent (e.g., isolated sandboxes)

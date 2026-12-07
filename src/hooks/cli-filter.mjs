@@ -48,7 +48,7 @@ const shellArgs = isWin
       "-NoProfile",
       "-NonInteractive",
       "-Command",
-      `try { ${cmd}; if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE } elseif (-not $?) { exit 1 } else { exit 0 } } catch { Write-Error $_; exit 1 }`
+      `$global:LASTEXITCODE = $null\n$__ok = $true\ntry {\n  & {\n${cmd}\n    if (-not $?) { $script:__ok = $false }\n  } | Out-Default\n} catch { Write-Error $_; $__ok = $false }\nif ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE } elseif (-not $__ok) { exit 1 } else { exit 0 }`
     ]
   : ["-c", cmd];
 
@@ -70,14 +70,36 @@ process.on("SIGINT", () => forwardSignal("SIGINT"));
 process.on("SIGTERM", () => forwardSignal("SIGTERM"));
 process.on("SIGHUP", () => forwardSignal("SIGHUP"));
 
-const chunks = [];
-let totalLen = 0;
-const MAX_CAPTURE = 4 * 1024 * 1024;
+const headChunks = [];
+let headLen = 0;
+const tailChunks = [];
+let tailLen = 0;
+const MAX_HEAD = 1024 * 1024;
+const MAX_TAIL = 3 * 1024 * 1024;
+let truncatedCapture = false;
 const onData = (buf) => {
-  if (totalLen >= MAX_CAPTURE) return;
-  const take = totalLen + buf.length > MAX_CAPTURE ? buf.subarray(0, MAX_CAPTURE - totalLen) : buf;
-  chunks.push(take);
-  totalLen += take.length;
+  if (headLen < MAX_HEAD) {
+    const need = MAX_HEAD - headLen;
+    if (buf.length <= need) {
+      headChunks.push(buf);
+      headLen += buf.length;
+      return;
+    }
+    headChunks.push(buf.subarray(0, need));
+    headLen += need;
+    buf = buf.subarray(need);
+  }
+  tailChunks.push(buf);
+  tailLen += buf.length;
+  while (tailLen > MAX_TAIL && tailChunks.length > 1) {
+    tailLen -= tailChunks.shift().length;
+    truncatedCapture = true;
+  }
+  if (tailLen > MAX_TAIL && tailChunks.length === 1) {
+    tailChunks[0] = tailChunks[0].subarray(tailChunks[0].length - MAX_TAIL);
+    tailLen = tailChunks[0].length;
+    truncatedCapture = true;
+  }
 };
 
 child.stdout.on("data", onData);
@@ -89,8 +111,12 @@ child.on("error", (err) => {
   process.exit(1);
 });
 
-child.on("close", (code) => {
-  const raw = Buffer.concat(chunks).toString("utf8");
+child.on("close", (code, signal) => {
+  const parts = truncatedCapture
+    ? [...headChunks, Buffer.from("\n...[middle output omitted >4MB]...\n"), ...tailChunks]
+    : [...headChunks, ...tailChunks];
+  const raw = Buffer.concat(parts).toString("utf8");
+  const exitCode = code !== null && code !== undefined ? code : signal ? 1 : 0;
   const cfg = getEffectiveConfig();
   const res = compactCliOutput(raw, { rule: args.rule, maxBytes: CLI_MAX_BYTES });
   const finalText = cfg.secretRedaction !== false ? redactSecrets(res.text).text : res.text;
@@ -111,7 +137,7 @@ child.on("close", (code) => {
       logDiag("cli-filter", "compacted", {
         rule: args.rule || "run_command",
         sessionId: args.sid || "default",
-        code: code ?? 0,
+        code: exitCode,
         rawBytes: res.rawBytes,
         returnedBytes: res.returnedBytes
       });
@@ -125,5 +151,5 @@ child.on("close", (code) => {
     }
   }
 
-  process.exit(code ?? 0);
+  process.exit(exitCode);
 });

@@ -9,11 +9,13 @@ import { logDiag, logDiagError } from "../core/diag-log.mjs";
 import { buildOutline } from "../core/outline.mjs";
 import { detectSensitiveFile, normalizeUserPath } from "../core/security.mjs";
 import { StateStore } from "../core/state-db.mjs";
+import { readConversationMeta } from "../core/summary-meta.mjs";
 import { buildCompactUnifiedDiff } from "../core/text-diff.mjs";
 import { readHookStdin, resolveHookContext, writeHookOutput } from "./runtime.mjs";
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const CLI_FILTER_SCRIPT = path.join(THIS_DIR, "cli-filter.mjs");
+const MAX_OUTLINE_BYTES = 2 * 1024 * 1024;
 
 const NOISE_EXTS = new Set([".lock", ".map", ".svg", ".csv", ".tsv", ".log", ".har", ".snap"]);
 const NOISE_NAMES = new Set(["package-lock.json", "yarn.lock", "pnpm-lock.yaml", "cargo.lock", "poetry.lock", "composer.lock"]);
@@ -62,11 +64,37 @@ function allowWithUpdate(overwrite, additionalContext = "") {
   return { decision: "allow", overwrite, additionalContext };
 }
 
-function isNoiseFile(absPath) {
+function isMinifiedHead(absPath) {
+  let fd;
+  try {
+    fd = fs.openSync(absPath, "r");
+    const buf = Buffer.allocUnsafe(4096);
+    const n = fs.readSync(fd, buf, 0, buf.length, 0);
+    if (n < 2000) return false;
+    const sample = buf.subarray(0, n).toString("utf8");
+    const lines = sample.split(/\r?\n/);
+    return lines.some((l) => l.length >= 2000);
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+  }
+}
+
+function isNoiseFile(absPath, fileSize = 0) {
   const base = path.basename(absPath).toLowerCase();
   if (NOISE_NAMES.has(base)) return true;
   if (/\.min\.(?:js|css)$/i.test(base)) return true;
-  return NOISE_EXTS.has(path.extname(base));
+  const ext = path.extname(base);
+  if (NOISE_EXTS.has(ext)) return true;
+  if ((ext === ".js" || ext === ".mjs" || ext === ".cjs" || ext === ".css") && fileSize >= 16384) {
+    return isMinifiedHead(absPath);
+  }
+  return false;
 }
 
 function isExempt(absPath, cfg) {
@@ -110,6 +138,9 @@ function measureHeadBytes(absPath, maxLines, fileSize) {
 }
 
 function getOrBuildOutline(store, absPath, st, cfg) {
+  if (st.size > MAX_OUTLINE_BYTES) {
+    return `## Outline: ${path.basename(absPath)} (${(st.size / 1024 / 1024).toFixed(1)} MB — too large for full outline; use batch_search or targeted read_slices)`;
+  }
   if (cfg.outlineDb !== false) {
     try {
       const cached = store.getCachedOutline(absPath, st.mtimeMs, st.size);
@@ -132,7 +163,8 @@ function getOrBuildOutline(store, absPath, st, cfg) {
 
 function quoteShellArg(s) {
   if (process.platform === "win32") {
-    return `"${String(s).replace(/"/g, '""')}"`;
+    // PowerShell single-quoted literals disable all $var / $(...) / backtick expansion
+    return `'${String(s).replace(/'/g, "''")}'`;
   }
   return `'${String(s).replace(/'/g, "'\\''")}'`;
 }
@@ -143,22 +175,44 @@ function handleRunCommand(ctx, cfg, store) {
   if (!rawCmd) return {};
   const cmdCwd = String(ctx.toolInput.Cwd || ctx.toolInput.cwd || ctx.toolInput.workdir || ctx.cwd || process.cwd()).trim();
 
-  // 1. Unbounded shell file dump guard (cat / type / Get-Content)
-  if (cfg.readGuard !== false) {
-    const dump = detectUnboundedFileDump(rawCmd, cmdCwd);
-    if (dump && fs.existsSync(dump.resolvedPath)) {
+  // 1. Unbounded shell file dump guard (cat / type / Get-Content) + sensitive file check
+  const dump = detectUnboundedFileDump(rawCmd, cmdCwd);
+  if (dump) {
+    if (cfg.sensitiveFileGuard !== "off") {
+      const sens = detectSensitiveFile(dump.resolvedPath, cmdCwd);
+      if (sens.sensitive) {
+        logDiag(
+          "hook",
+          "pre_tool_action",
+          {
+            action: cfg.sensitiveFileGuard === "deny" ? "deny" : "warn",
+            kind: "sensitive_file_guard",
+            tool: "run_command",
+            sessionId: ctx.sessionId,
+            target: path.basename(dump.resolvedPath),
+            reason: sens.reason
+          },
+          { level: "warn" }
+        );
+        if (cfg.sensitiveFileGuard === "deny") {
+          return deny(`[agy-pulse] Blocked \`${dump.tool}\` on ${sens.reason}: ${path.basename(dump.resolvedPath)} (sensitiveFileGuard=deny).`);
+        }
+      }
+    }
+    if (cfg.readGuard !== false && fs.existsSync(dump.resolvedPath)) {
       try {
         const st = fs.statSync(dump.resolvedPath);
-        if (st.isFile() && st.size > cfg.shellDumpMaxBytes) {
+        const dumpExt = path.extname(dump.resolvedPath).toLowerCase();
+        if (st.isFile() && st.size > cfg.shellDumpMaxBytes && !BINARY_MEDIA_EXTS.has(dumpExt) && !isExempt(dump.resolvedPath, cfg)) {
           const outline = getOrBuildOutline(store, dump.resolvedPath, st, cfg);
           const outBytes = Buffer.byteLength(outline, "utf8");
-          store.recordSaving({
+          store.recordFileReadSaving({
             sessionId: ctx.sessionId,
             worktree: cmdCwd,
             kind: "shell_dump_guard",
             tool: "run_command",
             filePath: dump.resolvedPath,
-            rawBytes: st.size,
+            fileSize: st.size,
             returnedBytes: outBytes
           });
           logDiag("hook", "pre_tool_action", {
@@ -253,24 +307,24 @@ function handleReadFile(ctx, cfg, store) {
     return {};
   }
 
-  // Sensitive file guard
+  // Sensitive file guard (check both raw lexical path and realpath via detectSensitiveFile)
   if (cfg.sensitiveFileGuard !== "off") {
-    const sens = detectSensitiveFile(absPath, ctx.cwd);
+    const sens = detectSensitiveFile(rawPath, ctx.cwd);
     if (sens.sensitive) {
+      logDiag(
+        "hook",
+        "pre_tool_action",
+        {
+          action: cfg.sensitiveFileGuard === "deny" ? "deny" : "warn",
+          kind: "sensitive_file_guard",
+          tool: ctx.toolName,
+          sessionId: ctx.sessionId,
+          target: path.basename(absPath),
+          reason: sens.reason
+        },
+        { level: "warn" }
+      );
       if (cfg.sensitiveFileGuard === "deny") {
-        logDiag(
-          "hook",
-          "pre_tool_action",
-          {
-            action: "deny",
-            kind: "sensitive_file_guard",
-            tool: ctx.toolName,
-            sessionId: ctx.sessionId,
-            target: path.basename(absPath),
-            reason: sens.reason
-          },
-          { level: "warn" }
-        );
         return deny(`[agy-pulse] Blocked reading ${sens.reason}: ${path.basename(absPath)} (sensitiveFileGuard=deny).`);
       }
     }
@@ -278,11 +332,16 @@ function handleReadFile(ctx, cfg, store) {
 
   const ext = path.extname(absPath).toLowerCase();
   const { latestContextTokens } = syncTranscriptState(ctx, store);
+  let isSubagent = Boolean(ctx.isSubagent);
+  if (!isSubagent && ctx.conversationId && IMAGE_EXTS.has(ext) && latestContextTokens >= cfg.imageGuardMinContextTokens) {
+    const found = findTranscriptForConversation(ctx.conversationId, { exactOnly: true });
+    isSubagent = readConversationMeta(ctx.conversationId, { transcriptPath: found?.transcriptPath || "" }).isSubagent;
+  }
 
   // Multimodal image cache hygiene guard in main high-context sessions
   if (
     IMAGE_EXTS.has(ext) &&
-    !ctx.subagentId &&
+    !isSubagent &&
     cfg.imageGuardMinContextTokens > 0 &&
     latestContextTokens >= cfg.imageGuardMinContextTokens
   ) {
@@ -340,8 +399,16 @@ function handleReadFile(ctx, cfg, store) {
       latestContextTokens > 0 && Number(prevRead.context_tokens || 0) > 0
         ? Math.max(0, latestContextTokens - Number(prevRead.context_tokens))
         : 0;
+    const headCapCovered =
+      !hasExplicitRange &&
+      cfg.readHeadOverwrite !== false &&
+      st.size >= cfg.readHeadMinBytes &&
+      st.size <= cfg.maxReadBytes &&
+      Number(prevRead.start_line) <= 1 &&
+      Number(prevRead.end_line) >= (cfg.readHeadMaxLines || 250);
     const covers =
       Boolean(prevRead.is_full) ||
+      headCapCovered ||
       (hasExplicitRange && Number(prevRead.start_line) <= reqStart && Number(prevRead.end_line) >= reqEnd);
     const withinDelta = cfg.readDedupMaxTokenDelta === 0 || tokenDelta <= cfg.readDedupMaxTokenDelta;
 
@@ -371,7 +438,14 @@ function handleReadFile(ctx, cfg, store) {
   }
 
   // State-3 Compact Diff-Read (when file changed after a full snapshot in this session)
-  if (cfg.diffRead !== false && !hasExplicitRange && !ctx.subagentId && st.size >= cfg.diffReadMinBytes && st.size <= cfg.reviewMaxReadBytes) {
+  if (
+    cfg.diffRead !== false &&
+    !hasExplicitRange &&
+    !isSubagent &&
+    !prevRead?.unlocked_for_edit &&
+    st.size >= cfg.diffReadMinBytes &&
+    st.size <= cfg.reviewMaxReadBytes
+  ) {
     const snap = store.getSnapshot(ctx.sessionId, absPath);
     if (
       snap &&
@@ -463,7 +537,7 @@ function handleReadFile(ctx, cfg, store) {
   const isBlindRead = !hasExplicitRange || rangeSpan > 400;
 
   if (cfg.readGuard !== false && isBlindRead) {
-    if (isNoiseFile(absPath) && st.size > cfg.noiseMaxReadBytes) {
+    if (isNoiseFile(absPath, st.size) && st.size > cfg.noiseMaxReadBytes) {
       const outline = getOrBuildOutline(store, absPath, st, cfg);
       const outBytes = Buffer.byteLength(outline, "utf8");
       store.recordFileReadSaving({
@@ -562,11 +636,11 @@ function handleReadFile(ctx, cfg, store) {
   }
 
   // Record allowed read and snapshot for future dedup / diff-read
-  // Note: built-in read_file caps responses at 800 lines, so files >800 lines are NOT full reads.
-  let isFull = !hasExplicitRange;
+  // Note: built-in read_file caps responses at 800 lines / 45 KiB, so larger files are NOT full reads.
+  let isFull = !hasExplicitRange && st.size <= 46080;
   let recordedEnd = reqEnd;
   let fullContentForSnap = null;
-  if (isFull && st.size <= cfg.reviewMaxReadBytes) {
+  if (isFull) {
     try {
       const content = fs.readFileSync(absPath, "utf8");
       const lineCount = content.split(/\r?\n/).length;
@@ -593,7 +667,7 @@ function handleReadFile(ctx, cfg, store) {
     contextTokens: latestContextTokens
   });
 
-  if (isFull && !ctx.subagentId && cfg.diffRead !== false && st.size >= cfg.diffReadMinBytes && st.size <= cfg.reviewMaxReadBytes) {
+  if (isFull && !isSubagent && cfg.diffRead !== false && st.size >= cfg.diffReadMinBytes && st.size <= cfg.reviewMaxReadBytes) {
     try {
       const content = fullContentForSnap !== null ? fullContentForSnap : fs.readFileSync(absPath, "utf8");
       const sha256 = crypto.createHash("sha256").update(content).digest("hex");

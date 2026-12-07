@@ -339,9 +339,14 @@ function drainBuffer() {
     if (start > 0) rxBuf = rxBuf.subarray(start);
     if (rxBuf.length === 0) break;
 
-    if (rxBuf[0] !== 0x7b) {
+    if (rxBuf[0] !== 0x7b && rxBuf[0] !== 0x5b) {
       // Header-framed LSP/MCP message (Content-Length / Content-Type in any order)
-      const headerEnd = rxBuf.indexOf("\r\n\r\n");
+      let headerEnd = rxBuf.indexOf("\r\n\r\n");
+      let sepLen = 4;
+      if (headerEnd === -1) {
+        headerEnd = rxBuf.indexOf("\n\n");
+        sepLen = 2;
+      }
       if (headerEnd === -1) {
         if (rxBuf.length > 65536) rxBuf = Buffer.alloc(0);
         break;
@@ -349,7 +354,7 @@ function drainBuffer() {
       const header = rxBuf.subarray(0, headerEnd).toString("ascii");
       const m = /content-length:\s*(\d+)/i.exec(header);
       if (!m) {
-        rxBuf = rxBuf.subarray(headerEnd + 4);
+        rxBuf = rxBuf.subarray(headerEnd + sepLen);
         continue;
       }
       useContentLengthFraming = true;
@@ -358,9 +363,9 @@ function drainBuffer() {
         rxBuf = Buffer.alloc(0);
         break;
       }
-      if (rxBuf.length < headerEnd + 4 + bodyLen) break;
-      const body = rxBuf.subarray(headerEnd + 4, headerEnd + 4 + bodyLen).toString("utf8");
-      rxBuf = rxBuf.subarray(headerEnd + 4 + bodyLen);
+      if (rxBuf.length < headerEnd + sepLen + bodyLen) break;
+      const body = rxBuf.subarray(headerEnd + sepLen, headerEnd + sepLen + bodyLen).toString("utf8");
+      rxBuf = rxBuf.subarray(headerEnd + sepLen + bodyLen);
       dispatchMessage(body);
     } else {
       const nl = rxBuf.indexOf(0x0a);
@@ -388,6 +393,11 @@ process.stdin.on("data", (chunk) => {
 });
 
 process.stdin.on("end", () => {
+  const trailing = rxBuf.toString("utf8").trim();
+  if (trailing && (trailing[0] === "{" || trailing[0] === "[")) {
+    rxBuf = Buffer.alloc(0);
+    dispatchMessage(trailing);
+  }
   stdinEnded = true;
   maybeExitAfterDrain();
 });

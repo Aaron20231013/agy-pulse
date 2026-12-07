@@ -1,4 +1,6 @@
+import dns from "node:dns/promises";
 import fs from "node:fs";
+import net from "node:net";
 import path from "node:path";
 import { getDataDir } from "./config.mjs";
 import { logDiag, logDiagError } from "./diag-log.mjs";
@@ -68,17 +70,23 @@ export const BUILTIN_PRICING = Object.freeze({
 const VARIANT_SUFFIX_RE =
   /(?:-(?:xhigh|high|medium|low|minimal|tiered|thinking|extended-thinking|preview|customtools|latest|cyber-permissive|cyber|chat|20\d{6}|v\d+:\d+))+$/i;
 
+function parseOptionalNumber(raw) {
+  if (raw === null || raw === undefined || raw === "" || typeof raw === "boolean") return NaN;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : NaN;
+}
+
 function sanitizeEntry(raw) {
   if (!raw || typeof raw !== "object") return null;
-  const inp = Number(raw.in ?? raw.input);
-  const out = Number(raw.out ?? raw.output);
+  const inp = parseOptionalNumber(raw.in ?? raw.input);
+  const out = parseOptionalNumber(raw.out ?? raw.output);
   if (!Number.isFinite(inp) || inp < 0 || !Number.isFinite(out) || out < 0) return null;
-  const crRaw = raw.cacheRead ?? raw.cache_read;
-  const cr = Number.isFinite(Number(crRaw)) && Number(crRaw) >= 0 ? Number(crRaw) : Number((inp * 0.1).toFixed(4));
+  const crRaw = parseOptionalNumber(raw.cacheRead ?? raw.cache_read);
+  const cr = Number.isFinite(crRaw) && crRaw >= 0 ? crRaw : Number((inp * 0.1).toFixed(4));
   const entry = { in: inp, out, cacheRead: cr };
-  const in200k = Number(raw.in200k);
-  const out200k = Number(raw.out200k);
-  const cr200k = Number(raw.cacheRead200k);
+  const in200k = parseOptionalNumber(raw.in200k);
+  const out200k = parseOptionalNumber(raw.out200k);
+  const cr200k = parseOptionalNumber(raw.cacheRead200k);
   if (Number.isFinite(in200k) && in200k > 0) entry.in200k = in200k;
   if (Number.isFinite(out200k) && out200k > 0) entry.out200k = out200k;
   if (Number.isFinite(cr200k) && cr200k >= 0) entry.cacheRead200k = cr200k;
@@ -162,9 +170,18 @@ function readRemoteCache(cachePath) {
 function writeRemoteCache(cachePath, payload) {
   fs.mkdirSync(path.dirname(cachePath), { recursive: true });
   const tmpPath = `${cachePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const body = `${JSON.stringify(payload, null, 2)}\n`;
   try {
-    fs.writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
-    fs.renameSync(tmpPath, cachePath);
+    fs.writeFileSync(tmpPath, body, "utf8");
+    try {
+      fs.renameSync(tmpPath, cachePath);
+    } catch (err) {
+      if (process.platform === "win32" && err && (err.code === "EPERM" || err.code === "EBUSY" || err.code === "EACCES")) {
+        fs.writeFileSync(cachePath, body, "utf8");
+      } else {
+        throw err;
+      }
+    }
     memCacheByPath.delete(cachePath);
   } finally {
     try {
@@ -173,15 +190,94 @@ function writeRemoteCache(cachePath, payload) {
   }
 }
 
-function isAllowedPricingUrl(rawUrl) {
+function isPrivateOrReservedIp(ip) {
+  const s = String(ip || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!s) return true;
+  if (s.startsWith("::ffff:")) return isPrivateOrReservedIp(s.slice(7));
+  const v = net.isIP(s);
+  if (v === 4) {
+    const p = s.split(".").map(Number);
+    if (p[0] === 0 || p[0] === 10 || p[0] === 127) return true;
+    if (p[0] === 169 && p[1] === 254) return true;
+    if (p[0] === 172 && p[1] >= 16 && p[1] <= 31) return true;
+    if (p[0] === 192 && p[1] === 168) return true;
+    if (p[0] === 100 && p[1] >= 64 && p[1] <= 127) return true;
+    if (p[0] >= 224) return true;
+    return false;
+  }
+  if (v === 6) {
+    if (s === "::" || s === "::1") return true;
+    if (/^(?:fc|fd|fe[89ab]|ff|64:ff9b:|2001:0?:|2002:)/i.test(s)) return true;
+    return false;
+  }
+  return true;
+}
+
+function isLoopbackHost(hostname) {
+  return /^(?:127\.0\.0\.1|localhost|\[::1\]|::1)$/i.test(String(hostname || "").trim());
+}
+
+function sanitizeUrlForLog(rawUrl) {
   try {
     const u = new URL(rawUrl);
-    if (u.protocol === "https:") return true;
-    if (u.protocol === "http:" && /^(?:127\.0\.0\.1|localhost|\[::1\])$/i.test(u.hostname)) return true;
-    return false;
+    u.username = "";
+    u.password = "";
+    u.search = "";
+    u.hash = "";
+    return u.toString();
+  } catch {
+    return "invalid_url";
+  }
+}
+
+async function validatePricingUrl(rawUrl) {
+  let u;
+  try {
+    u = new URL(rawUrl);
   } catch {
     return false;
   }
+  if (u.username || u.password) return false;
+  if (u.protocol === "http:") return isLoopbackHost(u.hostname);
+  if (u.protocol !== "https:") return false;
+  const host = u.hostname.replace(/^\[|\]$/g, "");
+  if (isLoopbackHost(host)) return false;
+  if (net.isIP(host)) return !isPrivateOrReservedIp(host);
+  try {
+    const addrs = await dns.lookup(host, { all: true });
+    if (!Array.isArray(addrs) || addrs.length === 0) return false;
+    return addrs.every((a) => !isPrivateOrReservedIp(a.address));
+  } catch {
+    return false;
+  }
+}
+
+async function readResponseTextBounded(res, maxBytes) {
+  const cl = Number(res.headers.get("content-length") || 0);
+  if (Number.isFinite(cl) && cl > maxBytes) throw new Error("pricing_payload_too_large");
+  if (!res.body || typeof res.body.getReader !== "function") {
+    const txt = await res.text();
+    if (Buffer.byteLength(txt, "utf8") > maxBytes) throw new Error("pricing_payload_too_large");
+    return txt;
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error("pricing_payload_too_large");
+      }
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, total).toString("utf8");
 }
 
 function parseLiteLlmPricingTable(rawObj) {
@@ -215,22 +311,18 @@ function parseLiteLlmPricingTable(rawObj) {
     if (/(?:batch|audio|tts|image|embedding|moderation|realtime|transcribe)/.test(baseKey)) continue;
 
     const toPerM = (x) => Number((x * 1e6).toFixed(4));
+    const crPerTok = parseOptionalNumber(v.cache_read_input_token_cost);
     const entry = {
       in: toPerM(inPerTok),
       out: toPerM(outPerTok),
-      cacheRead: Number.isFinite(Number(v.cache_read_input_token_cost))
-        ? toPerM(Number(v.cache_read_input_token_cost))
-        : toPerM(inPerTok * 0.1)
+      cacheRead: Number.isFinite(crPerTok) && crPerTok >= 0 ? toPerM(crPerTok) : toPerM(inPerTok * 0.1)
     };
-    if (Number.isFinite(Number(v.input_cost_per_token_above_200k_tokens))) {
-      entry.in200k = toPerM(Number(v.input_cost_per_token_above_200k_tokens));
-    }
-    if (Number.isFinite(Number(v.output_cost_per_token_above_200k_tokens))) {
-      entry.out200k = toPerM(Number(v.output_cost_per_token_above_200k_tokens));
-    }
-    if (Number.isFinite(Number(v.cache_read_input_token_cost_above_200k_tokens))) {
-      entry.cacheRead200k = toPerM(Number(v.cache_read_input_token_cost_above_200k_tokens));
-    }
+    const in200k = parseOptionalNumber(v.input_cost_per_token_above_200k_tokens);
+    if (Number.isFinite(in200k) && in200k > 0) entry.in200k = toPerM(in200k);
+    const out200k = parseOptionalNumber(v.output_cost_per_token_above_200k_tokens);
+    if (Number.isFinite(out200k) && out200k > 0) entry.out200k = toPerM(out200k);
+    const cr200k = parseOptionalNumber(v.cache_read_input_token_cost_above_200k_tokens);
+    if (Number.isFinite(cr200k) && cr200k >= 0) entry.cacheRead200k = toPerM(cr200k);
 
     const keysToStore = [baseKey];
     const stripped = baseKey.replace(VARIANT_SUFFIX_RE, "");
@@ -254,7 +346,8 @@ export async function refreshRemotePricingCache({
   pricingUrl = DEFAULT_PRICING_URL
 } = {}) {
   const url = String(pricingUrl || DEFAULT_PRICING_URL).trim();
-  if (!isAllowedPricingUrl(url)) {
+  const safeUrl = sanitizeUrlForLog(url);
+  if (!(await validatePricingUrl(url))) {
     return { ok: false, error: "invalid_pricing_url" };
   }
   const cachePath = getCachePath(dataDir, env);
@@ -268,16 +361,14 @@ export async function refreshRemotePricingCache({
     try {
       const res = await fetch(url, {
         method: "GET",
+        redirect: "error",
         headers: { Accept: "application/json", "User-Agent": "agy-pulse/0.1" },
         signal: controller.signal
       });
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);
       }
-      const text = await res.text();
-      if (Buffer.byteLength(text, "utf8") > MAX_REMOTE_BYTES) {
-        throw new Error("pricing_payload_too_large");
-      }
+      const text = await readResponseTextBounded(res, MAX_REMOTE_BYTES);
       const parsed = JSON.parse(text);
       const models = parseLiteLlmPricingTable(parsed);
       const count = Object.keys(models).length;
@@ -286,15 +377,15 @@ export async function refreshRemotePricingCache({
       }
       writeRemoteCache(cachePath, {
         fetchedAtMs: Date.now(),
-        sourceUrl: url,
+        sourceUrl: safeUrl,
         models
       });
       state.lastFailMs = 0;
-      logDiag("pricing", "remote_cache_updated", { count, url }, { dataDir: dataDir || getDataDir(env) });
+      logDiag("pricing", "remote_cache_updated", { count, url: safeUrl }, { dataDir: dataDir || getDataDir(env) });
       return { ok: true, count };
     } catch (err) {
       state.lastFailMs = Date.now();
-      logDiagError("pricing", "remote_fetch_failed", err, { url }, { dataDir: dataDir || getDataDir(env) });
+      logDiagError("pricing", "remote_fetch_failed", err, { url: safeUrl }, { dataDir: dataDir || getDataDir(env) });
       return { ok: false, error: err?.message || "fetch_failed" };
     } finally {
       clearTimeout(timer);
@@ -317,7 +408,7 @@ function maybeTriggerRemoteRefresh({ dataDir, env, config, cache }) {
   if (cache && cache.fetchedAtMs > 0 && now - cache.fetchedAtMs < CACHE_TTL_MS) return false;
 
   const url = String(config?.pricingUrl || DEFAULT_PRICING_URL).trim();
-  logDiag("pricing", "remote_fetch_start", { url }, { dataDir: dataDir || getDataDir(env), config });
+  logDiag("pricing", "remote_fetch_start", { url: sanitizeUrlForLog(url) }, { dataDir: dataDir || getDataDir(env), config });
   refreshRemotePricingCache({ dataDir, env, pricingUrl: url }).catch(() => {});
   return true;
 }
