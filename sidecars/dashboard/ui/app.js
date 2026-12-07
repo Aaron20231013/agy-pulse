@@ -228,7 +228,7 @@
   }
 
   function setTone(el, tone) {
-    el.classList.remove("jade", "amber", "coral", "warn", "critical");
+    el.classList.remove("jade", "amber", "coral", "warn", "critical", "muted");
     if (tone) el.classList.add(tone);
   }
 
@@ -471,9 +471,18 @@
     applyTheme(st.themeMode || "dark");
 
     const dot = document.getElementById("pop-dot");
-    const isCritical = st.watermark === "critical" || st.ttlStatus === "expired";
-    const isWarn = !isCritical && (st.watermark === "warn" || st.ttlStatus === "expiring");
-    setTone(dot, isCritical ? "critical" : isWarn ? "warn" : "");
+    const isCold = st.turnCount <= 0 || st.ttlStatus === "expired" || st.ttlStatus === "cold";
+    const dotTone =
+      st.watermark === "critical"
+        ? "critical"
+        : st.watermark === "warn"
+          ? "warn"
+          : isCold
+            ? "muted"
+            : st.ttlStatus === "expiring"
+              ? "warn"
+              : "";
+    setTone(dot, dotTone);
 
     const modelText = st.model && st.model !== "waiting" && st.model !== "unknown" ? st.model : dict.waitingModel;
     document.getElementById("pop-model").textContent = modelText;
@@ -511,7 +520,7 @@
     const ttlBar = document.getElementById("pop-ttl-bar");
     const ttlPct = st.cacheTtlSec > 0 ? Math.min(100, Math.round((Number(st.ttlRemainingSec || 0) / st.cacheTtlSec) * 100)) : 0;
     ttlBar.style.width = `${ttlPct}%`;
-    setTone(ttlBar, st.ttlStatus === "expired" ? "critical" : st.ttlStatus === "expiring" ? "warn" : "");
+    setTone(ttlBar, isCold ? "muted" : st.ttlStatus === "expiring" ? "warn" : "");
 
     const ttlPrefix =
       st.ttlStatus === "warm"
