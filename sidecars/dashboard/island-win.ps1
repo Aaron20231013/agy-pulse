@@ -54,11 +54,8 @@ $xaml = @"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         WindowStyle="None" AllowsTransparency="True" Background="Transparent"
         Topmost="True" ShowInTaskbar="False" ShowActivated="False" ResizeMode="NoResize"
-        Width="296" SizeToContent="Height">
-  <Border x:Name="Card" Margin="6" CornerRadius="17" Background="#D9141720" BorderBrush="#30FFFFFF" BorderThickness="1">
-    <Border.Effect>
-      <DropShadowEffect BlurRadius="14" ShadowDepth="4" Opacity="0.45" Color="#000000"/>
-    </Border.Effect>
+        Width="286" SizeToContent="Height">
+  <Border x:Name="Card" Margin="1" CornerRadius="17" Background="#D9141720" BorderBrush="#30FFFFFF" BorderThickness="1">
     <StackPanel>
       <Grid Margin="11,7,11,7">
         <Grid.ColumnDefinitions>
