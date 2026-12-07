@@ -1,0 +1,531 @@
+import fs from "node:fs";
+import { createRequire } from "node:module";
+import path from "node:path";
+import { resolveDefaultDbPath } from "./config.mjs";
+
+let cachedDatabaseSync = null;
+let warningSilenced = false;
+
+export function getDatabaseSync() {
+  if (cachedDatabaseSync) return cachedDatabaseSync;
+  if (!warningSilenced) {
+    warningSilenced = true;
+    try {
+      const orig = process.emitWarning;
+      process.emitWarning = function filterSqliteWarn(warning, ...args) {
+        const msg = typeof warning === "string" ? warning : warning?.message || "";
+        if (/SQLite is an experimental feature/i.test(msg)) return;
+        return orig.call(this, warning, ...args);
+      };
+    } catch {}
+  }
+  const req = createRequire(import.meta.url);
+  cachedDatabaseSync = req("node:sqlite").DatabaseSync;
+  return cachedDatabaseSync;
+}
+
+function resolveDarwinRealPath(resolved) {
+  try {
+    return fs.realpathSync.native(resolved);
+  } catch {}
+  const tail = [];
+  let cur = resolved;
+  while (true) {
+    const parent = path.dirname(cur);
+    if (parent === cur) return resolved;
+    tail.unshift(path.basename(cur));
+    cur = parent;
+    try {
+      return path.join(fs.realpathSync.native(cur), ...tail);
+    } catch {}
+  }
+}
+
+export function normalizePathKey(rawPath) {
+  if (typeof rawPath !== "string") return "";
+  const trimmed = rawPath.trim();
+  if (!trimmed) return "";
+  let resolved = path.resolve(trimmed);
+  if (process.platform === "darwin") {
+    resolved = resolveDarwinRealPath(resolved);
+  }
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function safeInt(v, fallback = 0) {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.max(0, Math.floor(n)) : fallback;
+}
+
+export class StateStore {
+  constructor(options = {}) {
+    this.dbPath = options.dbPath ? path.resolve(options.dbPath) : resolveDefaultDbPath();
+    this.hookMode = Boolean(options.hookMode);
+    this.db = null;
+  }
+
+  open() {
+    if (this.db) return this.db;
+    fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
+    const DatabaseSync = getDatabaseSync();
+    const timeoutMs = this.hookMode ? 1500 : 3000;
+    const db = new DatabaseSync(this.dbPath, { timeout: timeoutMs });
+    try {
+      db.exec(`PRAGMA busy_timeout = ${timeoutMs};`);
+      const modeRow = db.prepare("PRAGMA journal_mode").get();
+      if (String(modeRow?.journal_mode || "").toLowerCase() !== "wal") {
+        try {
+          db.exec("PRAGMA journal_mode = WAL;");
+        } catch {}
+      }
+      db.exec("PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY;");
+      const hasMeta = db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta' LIMIT 1")
+        .get();
+      if (!hasMeta) {
+        db.exec(`
+        CREATE TABLE IF NOT EXISTS file_reads (
+          session_id TEXT NOT NULL,
+          subagent_id TEXT NOT NULL DEFAULT '',
+          abs_path TEXT NOT NULL,
+          mtime_ms REAL NOT NULL,
+          file_size INTEGER NOT NULL,
+          start_line INTEGER NOT NULL DEFAULT 1,
+          end_line INTEGER NOT NULL DEFAULT 0,
+          is_full INTEGER NOT NULL DEFAULT 0,
+          read_bytes INTEGER NOT NULL DEFAULT 0,
+          read_at_ms INTEGER NOT NULL,
+          turn_seq INTEGER NOT NULL DEFAULT 0,
+          context_tokens INTEGER NOT NULL DEFAULT 0,
+          unlocked_for_edit INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (session_id, subagent_id, abs_path)
+        );
+
+        CREATE TABLE IF NOT EXISTS file_snapshots (
+          session_id TEXT NOT NULL,
+          abs_path TEXT NOT NULL,
+          mtime_ms REAL NOT NULL,
+          file_size INTEGER NOT NULL,
+          sha256 TEXT NOT NULL,
+          content TEXT NOT NULL,
+          full_read_at_ms INTEGER NOT NULL,
+          full_read_seq INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (session_id, abs_path)
+        );
+
+        CREATE TABLE IF NOT EXISTS savings_events (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          ts_ms INTEGER NOT NULL,
+          session_id TEXT NOT NULL,
+          worktree TEXT NOT NULL DEFAULT '',
+          kind TEXT NOT NULL,
+          tool TEXT NOT NULL DEFAULT '',
+          path TEXT NOT NULL DEFAULT '',
+          raw_bytes INTEGER NOT NULL DEFAULT 0,
+          returned_bytes INTEGER NOT NULL DEFAULT 0,
+          saved_bytes INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_savings_session_ts ON savings_events(session_id, ts_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_savings_ts ON savings_events(ts_ms DESC);
+
+        CREATE TABLE IF NOT EXISTS outline_cache (
+          cache_key TEXT PRIMARY KEY,
+          value_json TEXT NOT NULL,
+          updated_at_ms INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS meta (
+          key TEXT PRIMARY KEY,
+          value_json TEXT NOT NULL,
+          updated_at_ms INTEGER NOT NULL
+        );
+      `);
+      }
+      this.db = db;
+      return this.db;
+    } catch (err) {
+      try {
+        db.close();
+      } catch {}
+      throw err;
+    }
+  }
+
+  close() {
+    if (!this.db) return;
+    try {
+      this.db.close();
+    } catch {}
+    this.db = null;
+  }
+
+  getMeta(key, fallback = null) {
+    this.open();
+    const row = this.db.prepare("SELECT value_json FROM meta WHERE key = ?").get(String(key));
+    if (!row) return fallback;
+    try {
+      return JSON.parse(row.value_json);
+    } catch {
+      return fallback;
+    }
+  }
+
+  getTimedMeta(key) {
+    this.open();
+    const row = this.db.prepare("SELECT value_json, updated_at_ms FROM meta WHERE key = ?").get(String(key));
+    if (!row) return null;
+    try {
+      return { value: JSON.parse(row.value_json), updatedAtMs: Number(row.updated_at_ms || 0) };
+    } catch {
+      return null;
+    }
+  }
+
+  setMeta(key, value) {
+    this.open();
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO meta (key, value_json, updated_at_ms) VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms`
+      )
+      .run(String(key), JSON.stringify(value ?? null), now);
+    return value;
+  }
+
+  bumpSessionTurnSeq(sessionId) {
+    this.open();
+    const key = `turn_seq:${sessionId || "default"}`;
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO meta (key, value_json, updated_at_ms) VALUES (?, '1', ?)
+         ON CONFLICT(key) DO UPDATE SET
+           value_json = CAST(CAST(meta.value_json AS INTEGER) + 1 AS TEXT),
+           updated_at_ms = excluded.updated_at_ms`
+      )
+      .run(key, now);
+    return Number(this.getMeta(key, 1) || 1);
+  }
+
+  getSessionTurnSeq(sessionId) {
+    return Number(this.getMeta(`turn_seq:${sessionId || "default"}`, 0) || 0);
+  }
+
+  setSessionContextTokens(sessionId, tokens) {
+    const n = safeInt(tokens, 0);
+    if (n > 0) this.setMeta(`ctx_tokens:${sessionId || "default"}`, n);
+  }
+
+  getSessionContextTokens(sessionId) {
+    return safeInt(this.getMeta(`ctx_tokens:${sessionId || "default"}`, 0), 0);
+  }
+
+  rememberSessionWorkspace(sessionId, cwd) {
+    if (!sessionId || !cwd) return;
+    this.setMeta(`workspace:${sessionId}`, path.resolve(cwd));
+  }
+
+  resolveSessionWorkspace(sessionId) {
+    if (!sessionId) return "";
+    const v = this.getMeta(`workspace:${sessionId}`, "");
+    return typeof v === "string" ? v : "";
+  }
+
+  getFileRead(sessionId, absPath, subagentId = "") {
+    this.open();
+    const key = normalizePathKey(absPath);
+    if (!key) return null;
+    return (
+      this.db
+        .prepare("SELECT * FROM file_reads WHERE session_id = ? AND subagent_id = ? AND abs_path = ?")
+        .get(String(sessionId || "default"), String(subagentId || ""), key) || null
+    );
+  }
+
+  upsertFileRead({
+    sessionId,
+    subagentId = "",
+    absPath,
+    mtimeMs,
+    fileSize,
+    startLine = 1,
+    endLine = 0,
+    isFull = false,
+    readBytes = 0,
+    turnSeq = 0,
+    contextTokens = 0
+  }) {
+    this.open();
+    const key = normalizePathKey(absPath);
+    if (!key) return;
+    this.db
+      .prepare(
+        `INSERT INTO file_reads (
+           session_id, subagent_id, abs_path, mtime_ms, file_size,
+           start_line, end_line, is_full, read_bytes, read_at_ms,
+           turn_seq, context_tokens, unlocked_for_edit
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+         ON CONFLICT(session_id, subagent_id, abs_path) DO UPDATE SET
+           mtime_ms = excluded.mtime_ms,
+           file_size = excluded.file_size,
+           start_line = excluded.start_line,
+           end_line = excluded.end_line,
+           is_full = excluded.is_full,
+           read_bytes = excluded.read_bytes,
+           read_at_ms = excluded.read_at_ms,
+           turn_seq = excluded.turn_seq,
+           context_tokens = excluded.context_tokens,
+           unlocked_for_edit = 0`
+      )
+      .run(
+        String(sessionId || "default"),
+        String(subagentId || ""),
+        key,
+        Number(mtimeMs || 0),
+        safeInt(fileSize),
+        safeInt(startLine, 1),
+        safeInt(endLine, 0),
+        isFull ? 1 : 0,
+        safeInt(readBytes),
+        Date.now(),
+        safeInt(turnSeq),
+        safeInt(contextTokens)
+      );
+  }
+
+  invalidateFileRead(sessionId, absPath) {
+    this.open();
+    const key = normalizePathKey(absPath);
+    if (!key) return;
+    this.db
+      .prepare("DELETE FROM file_reads WHERE session_id = ? AND abs_path = ?")
+      .run(String(sessionId || "default"), key);
+  }
+
+  unlockFileReadForFailedEdit(sessionId, absPath, failedAtMs = 0) {
+    this.open();
+    const key = normalizePathKey(absPath);
+    if (!key) return;
+    if (failedAtMs > 0) {
+      this.db
+        .prepare("UPDATE file_reads SET unlocked_for_edit = 1 WHERE session_id = ? AND abs_path = ? AND read_at_ms <= ?")
+        .run(String(sessionId || "default"), key, Math.floor(failedAtMs));
+    } else {
+      this.db
+        .prepare("UPDATE file_reads SET unlocked_for_edit = 1 WHERE session_id = ? AND abs_path = ?")
+        .run(String(sessionId || "default"), key);
+    }
+  }
+
+  invalidateSessionReads(sessionId, { clearSnapshots = true } = {}) {
+    this.open();
+    const sid = String(sessionId || "default");
+    this.db.prepare("DELETE FROM file_reads WHERE session_id = ?").run(sid);
+    if (clearSnapshots) {
+      this.db.prepare("DELETE FROM file_snapshots WHERE session_id = ?").run(sid);
+    }
+  }
+
+  upsertSnapshot({ sessionId, absPath, mtimeMs, fileSize, sha256, content, fullReadSeq = 0 }) {
+    this.open();
+    const key = normalizePathKey(absPath);
+    if (!key || typeof content !== "string") return;
+    this.db
+      .prepare(
+        `INSERT INTO file_snapshots (session_id, abs_path, mtime_ms, file_size, sha256, content, full_read_at_ms, full_read_seq)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(session_id, abs_path) DO UPDATE SET
+           mtime_ms = excluded.mtime_ms,
+           file_size = excluded.file_size,
+           sha256 = excluded.sha256,
+           content = excluded.content,
+           full_read_at_ms = excluded.full_read_at_ms,
+           full_read_seq = excluded.full_read_seq`
+      )
+      .run(
+        String(sessionId || "default"),
+        key,
+        Number(mtimeMs || 0),
+        safeInt(fileSize),
+        String(sha256 || ""),
+        content,
+        Date.now(),
+        safeInt(fullReadSeq)
+      );
+  }
+
+  getSnapshot(sessionId, absPath) {
+    this.open();
+    const key = normalizePathKey(absPath);
+    if (!key) return null;
+    return (
+      this.db
+        .prepare("SELECT * FROM file_snapshots WHERE session_id = ? AND abs_path = ?")
+        .get(String(sessionId || "default"), key) || null
+    );
+  }
+
+  getCachedOutline(absPath, mtimeMs, fileSize) {
+    this.open();
+    const key = normalizePathKey(absPath);
+    if (!key) return null;
+    const row = this.db.prepare("SELECT value_json FROM outline_cache WHERE cache_key = ?").get(key);
+    if (!row) return null;
+    try {
+      const parsed = JSON.parse(row.value_json);
+      if (parsed && parsed.mtimeMs === mtimeMs && parsed.fileSize === fileSize && typeof parsed.outline === "string") {
+        return parsed.outline;
+      }
+    } catch {}
+    return null;
+  }
+
+  setCachedOutline(absPath, mtimeMs, fileSize, outline) {
+    this.open();
+    const key = normalizePathKey(absPath);
+    if (!key || typeof outline !== "string") return;
+    this.db
+      .prepare(
+        `INSERT INTO outline_cache (cache_key, value_json, updated_at_ms) VALUES (?, ?, ?)
+         ON CONFLICT(cache_key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms`
+      )
+      .run(key, JSON.stringify({ mtimeMs, fileSize, outline }), Date.now());
+  }
+
+  recordSaving({ sessionId = "default", worktree = "", kind, tool = "", filePath = "", rawBytes = 0, returnedBytes = 0 }) {
+    this.open();
+    const raw = safeInt(rawBytes);
+    const ret = safeInt(returnedBytes);
+    const saved = Math.max(0, raw - ret);
+    if (saved <= 0) return;
+    this.db
+      .prepare(
+        `INSERT INTO savings_events (ts_ms, session_id, worktree, kind, tool, path, raw_bytes, returned_bytes, saved_bytes)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        Date.now(),
+        String(sessionId || "default"),
+        String(worktree || ""),
+        String(kind || "other"),
+        String(tool || ""),
+        String(filePath || ""),
+        raw,
+        ret,
+        saved
+      );
+  }
+
+  getSavingsSummary(sessionId = null, { extraSessionIds = [], workspaceSessionId = "", sessionStartMs = 0 } = {}) {
+    this.open();
+    const aggregateRows = (rows) => {
+      let rawBytes = 0;
+      let returnedBytes = 0;
+      let savedBytes = 0;
+      let eventCount = 0;
+      const byKind = {};
+      for (const r of rows) {
+        const rb = safeInt(r.raw_bytes);
+        const retb = safeInt(r.returned_bytes);
+        const sb = safeInt(r.saved_bytes);
+        const cnt = safeInt(r.cnt, 1);
+        rawBytes += rb;
+        returnedBytes += retb;
+        savedBytes += sb;
+        eventCount += cnt;
+        const k = String(r.kind || "other");
+        if (!byKind[k]) byKind[k] = { savedBytes: 0, estSavedTokens: 0, count: 0 };
+        byKind[k].savedBytes += sb;
+        byKind[k].estSavedTokens = Math.round(byKind[k].savedBytes / 4);
+        byKind[k].count += cnt;
+      }
+      return {
+        rawBytes,
+        returnedBytes,
+        savedBytes,
+        estSavedTokens: Math.round(savedBytes / 4),
+        reductionPct: rawBytes > 0 ? Number(((savedBytes / rawBytes) * 100).toFixed(1)) : 0,
+        eventCount,
+        byKind
+      };
+    };
+
+    const lifeRows = this.db
+      .prepare(
+        "SELECT kind, SUM(raw_bytes) AS raw_bytes, SUM(returned_bytes) AS returned_bytes, SUM(saved_bytes) AS saved_bytes, COUNT(*) AS cnt FROM savings_events GROUP BY kind"
+      )
+      .all();
+
+    const sids = [];
+    if (sessionId) sids.push(String(sessionId));
+    for (const extra of extraSessionIds) {
+      if (extra && !sids.includes(String(extra))) sids.push(String(extra));
+    }
+
+    let sessRows = [];
+    if (sids.length > 0 || workspaceSessionId) {
+      const clauses = [];
+      const params = [];
+      if (sids.length > 0) {
+        clauses.push(`session_id IN (${sids.map(() => "?").join(",")})`);
+        params.push(...sids);
+      }
+      if (workspaceSessionId) {
+        if (sessionStartMs > 0) {
+          clauses.push("(session_id = ? AND ts_ms >= ?)");
+          params.push(workspaceSessionId, Math.floor(sessionStartMs));
+        } else {
+          clauses.push("session_id = ?");
+          params.push(workspaceSessionId);
+        }
+      }
+      sessRows = this.db
+        .prepare(
+          `SELECT kind, SUM(raw_bytes) AS raw_bytes, SUM(returned_bytes) AS returned_bytes, SUM(saved_bytes) AS saved_bytes, COUNT(*) AS cnt
+           FROM savings_events WHERE ${clauses.join(" OR ")} GROUP BY kind`
+        )
+        .all(...params);
+    }
+
+    return {
+      session: aggregateRows(sessRows),
+      lifetime: aggregateRows(lifeRows)
+    };
+  }
+
+  recordIdleWakeupAction(sessionId, mode, { cooldownSec = 180, tokens = 0 } = {}) {
+    const key = `idle_wakeup:${sessionId || "default"}`;
+    const prev = this.getMeta(key, { lastAtMs: 0, count: 0 });
+    const now = Date.now();
+    if (now - Number(prev?.lastAtMs || 0) < cooldownSec * 1000) {
+      return "allow_cooldown";
+    }
+    this.setMeta(key, { lastAtMs: now, count: Number(prev?.count || 0) + 1 });
+    if (mode === "block" && tokens > 0) {
+      this.recordSaving({
+        sessionId,
+        kind: "idle_wakeup_blocked",
+        tool: "PreInvocation",
+        rawBytes: Math.round(tokens * 4),
+        returnedBytes: 0
+      });
+    }
+    return mode;
+  }
+
+  pruneStale(days = 7, savingsDays = 180) {
+    this.open();
+    const cutoffMs = Date.now() - Math.max(1, days) * 86400000;
+    const savingsCutoffMs = Date.now() - Math.max(7, savingsDays) * 86400000;
+    this.db.prepare("DELETE FROM file_reads WHERE read_at_ms < ?").run(cutoffMs);
+    this.db.prepare("DELETE FROM file_snapshots WHERE full_read_at_ms < ?").run(cutoffMs);
+    this.db.prepare("DELETE FROM outline_cache WHERE updated_at_ms < ?").run(cutoffMs);
+    this.db.prepare("DELETE FROM savings_events WHERE ts_ms < ?").run(savingsCutoffMs);
+    this.db
+      .prepare(
+        "DELETE FROM meta WHERE updated_at_ms < ? AND key NOT IN ('last_active_conv','last_active_user_at_ms','last_prune_ms','locked_conv','island_panel_conv','island_panel_signal_ms')"
+      )
+      .run(cutoffMs);
+  }
+}

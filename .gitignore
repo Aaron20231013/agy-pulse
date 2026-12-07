@@ -1,0 +1,13 @@
+node_modules/
+.DS_Store
+.idea/
+*.log
+*.db
+*.db-shm
+*.db-wal
+design-demos/
+refs/
+directions.md
+direction-approved.md
+polish-log.md
+.agy-pulse/

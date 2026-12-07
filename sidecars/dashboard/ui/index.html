@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>agy-pulse</title>
+  <script src="/preload.js"></script>
+  <!-- INLINE_STYLES -->
+</head>
+<body>
+  <main class="pulse-shell" id="pulse-shell" aria-label="agy-pulse context and cache monitor">
+    <header class="pop-head">
+      <div class="pop-identity">
+        <span class="glow-dot" id="pop-dot" aria-hidden="true"></span>
+        <div class="pop-title-wrap">
+          <div class="pop-brand">
+            <span class="brand-name">agy-pulse</span>
+            <span class="model-tag mono" id="pop-model">waiting</span>
+          </div>
+          <div class="pop-conv" id="pop-conv">Waiting for Antigravity session…</div>
+        </div>
+      </div>
+
+      <div class="pop-toolbar" id="pop-toolbar" role="toolbar" focusgroup="toolbar wrap" aria-label="Monitor controls">
+        <div class="toolbar-group" id="tb-group-session" role="group" aria-label="Session and overlay">
+          <button type="button" class="pop-btn" id="btn-lock" aria-pressed="false" title="Lock current session">Auto Follow</button>
+          <button type="button" class="pop-btn" id="btn-island" aria-pressed="false" title="Toggle Dynamic Island">Island</button>
+        </div>
+
+        <div class="toolbar-group toolbar-group-end" id="tb-group-prefs" role="group" aria-label="Appearance and language">
+          <button type="button" class="pop-btn" id="btn-theme" aria-pressed="false" title="Switch dark/light frosted glass">Dark</button>
+          <span class="tb-sep" role="separator" aria-orientation="vertical"></span>
+          <div class="lang-seg" id="tb-group-lang" role="group" aria-label="Language">
+            <button type="button" class="lang-opt" id="btn-lang-en" data-lang="en" aria-pressed="true" title="Switch to English">EN</button>
+            <button type="button" class="lang-opt" id="btn-lang-zh" data-lang="zh" aria-pressed="false" title="切换为中文">中</button>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <section class="dual-strip" id="sec-metrics" aria-label="Core metrics">
+      <div class="dual-cell">
+        <span class="dual-k" id="lbl-ctx">Context Window</span>
+        <span class="dual-v mono" id="pop-ctx">0</span>
+        <div class="thin-bar"><div class="thin-fill" id="pop-ctx-bar" style="width: 0%;"></div></div>
+        <span class="dual-sub mono" id="pop-ctx-sub">0% / 200k Normal</span>
+      </div>
+      <div class="dual-cell">
+        <span class="dual-k" id="lbl-hit">Cache Hit Rate</span>
+        <span class="dual-v mono" id="pop-hit">--</span>
+        <div class="thin-bar"><div class="thin-fill" id="pop-ttl-bar" style="width: 0%;"></div></div>
+        <span class="dual-sub mono" id="pop-ttl">Idle · Auto TTL</span>
+      </div>
+    </section>
+
+    <section class="inspector" id="sec-inspector" aria-label="12-turn cache spectrum">
+      <div class="insp-head">
+        <h2 id="lbl-spectrum">12-Turn Cache Spectrum</h2>
+        <span class="mono" id="insp-summary">0 busts</span>
+      </div>
+      <div class="spectrum" id="spectrum" role="listbox" aria-label="Recent 12 turns cache hit bars"></div>
+      <div class="spec-axis mono" id="spec-axis">
+        <span>Older</span>
+        <span>Mid</span>
+        <span>Latest</span>
+      </div>
+      <div class="insp-readout mono" id="insp-readout">
+        <span id="insp-step">No turns yet</span>
+        <span id="insp-rate">--</span>
+        <span class="insp-cause" id="insp-cause">Start a conversation, then click any bar to inspect step index, idle gap, and bust cause.</span>
+      </div>
+    </section>
+
+    <section class="table-sec" id="sec-details" aria-label="Breakdown and savings details">
+      <div class="seg-tabs" role="tablist">
+        <button type="button" class="seg-tab active" id="tab-bloat-label" data-panel="bloat" role="tab" aria-selected="true">Breakdown &amp; Top 3 Bloat</button>
+        <button type="button" class="seg-tab" id="tab-savings-label" data-panel="savings" role="tab" aria-selected="false">Saved 0</button>
+      </div>
+
+      <div id="panel-bloat" class="tab-panel">
+        <div class="comp-strip" id="comp-strip"></div>
+        <div class="comp-legend mono" id="comp-legend"></div>
+        <div class="tbl-list" id="bloat-list"></div>
+        <div class="subagent-wrap hidden" id="subagent-wrap">
+          <div class="sub-label" id="lbl-subagents">Subagent Sessions</div>
+          <div class="tbl-list" id="subagent-list"></div>
+        </div>
+      </div>
+
+      <div id="panel-savings" class="tab-panel hidden">
+        <div class="savings-kpi mono">
+          <div>
+            <span class="dual-k" id="lbl-sav-session">This Session</span>
+            <strong id="sav-session">0 tok</strong>
+          </div>
+          <div>
+            <span class="dual-k" id="lbl-sav-lifetime">Lifetime Saved</span>
+            <strong id="sav-lifetime">0 tok</strong>
+          </div>
+        </div>
+        <div class="tbl-list" id="savings-list"></div>
+      </div>
+    </section>
+
+    <footer class="pop-foot mono">
+      <span id="foot-meta">0 turns · 0 compactions</span>
+      <span id="foot-island-status">Island stopped</span>
+    </footer>
+  </main>
+  <!-- INLINE_SCRIPT -->
+</body>
+</html>

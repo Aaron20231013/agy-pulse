@@ -1,0 +1,115 @@
+# agy-pulse
+
+[English](./README.md) | **简体中文**
+
+**面向 Google Antigravity 的零依赖 KV-Cache 护栏、精简批处理 MCP 工具与原生毛玻璃灵动岛上下文监控面板。**
+
+`agy-pulse` 从零独立编写，零第三方 npm 依赖，聚焦三件事：
+
+1. **守住 Prompt / KV-Cache 命中率**：保持会话前缀稳定，在高上下文空闲超时后拦截孤立的系统后台唤醒，并在长主会话中避免非必要的多模态图片读破坏缓存。
+2. **在进入上下文前拦截膨胀**：自动压缩冗长终端输出（`git diff`、测试与构建日志），拦截大文件/锁文件盲读并免费返回符号大纲，支持同会话未改文件读去重（State-2）与修改后紧凑差异读（State-3）。
+3. **让缓存健康度一眼可见**：侧边栏采用原生系统浮层风格，配备双行顶栏、一键 **英/中（EN / 中）切换** 与可点击的 **近 12 轮缓存检视谱**；桌面悬浮条在 macOS 下基于原生 `NSVisualEffectView` 呈现毛玻璃药丸灵动岛，在 Windows 下提供半透明 WPF 悬浮药丸。
+
+## 核心特性
+
+- **零第三方依赖**：纯 ESM + Node.js 内置 `node:sqlite`（支持 `^22.16.0 || >=24.0.0`）。
+- **英中双语实时切换（`EN / 中`）**：可在侧边栏第二行控制栏或灵动岛右键菜单一键切换英文 / 中文，侧边栏与桌面浮窗实时同步并持久化至 `~/.agy-pulse/config.json`（默认 `"auto"` 跟随系统语言）。
+- **交互式 12 轮缓存检视谱**：点击任意轮次柱条即可固定检视步号、命中率、间隔秒数、命中/新增拆分及精确失效归因（`ttl_expired`、`model_switch`、`prefix_change`、`context_reset`）。
+- **侧边栏与灵动岛联动会话锁**：一键锁定当前关注的主会话，并行运行多任务时后台工具循环不会抢占监控焦点。
+- **跨平台原生灵动岛**：
+  - **macOS**：精致 `278×34` 非抢焦点浮动 `NSPanel` + 原生 `NSVisualEffectView` 实时毛玻璃（`HUDWindow` 暗黑 / `Popover` 浅色），通过精确圆角 `maskImage` 消除四角残影，支持平滑拖拽记忆位置、原生指针防粘连自动折叠及“仅在 Antigravity 内显示”。
+  - **Windows**：半透明 WPF 悬浮药丸（`296px`），支持悬停详情抽屉、拖拽记忆与双语右键菜单。
+- **4 个精简批处理 MCP 工具（`pulse`）**：
+  - `batch_search` — 批量文本 / 正则 / glob / 只读 git 搜索（优先调用 `rg`，无 `rg` 自动回退纯 Node）
+  - `read_slices` — 缓存符号大纲与精确多段行切片读取
+  - `apply_edits` — 原子化多文件 hunk 修改与建文件，支持 `dryRun`、`bestEffort` 与可选 `verify` 校验命令
+  - `run_checks` — 并发短命令检查，自动压缩输出并脱敏密钥
+
+## 快速安装
+
+### 环境要求
+
+- Google Antigravity
+- Node.js `^22.16.0 || >=24.0.0`（推荐 `24.x`）
+- 可选：`ripgrep`（`rg`，未安装时自动回退到纯 Node 搜索）
+
+### 安装到本地插件目录
+
+```bash
+git clone https://github.com/Aaron20231013/agy-pulse.git
+cd agy-pulse
+npm run install:plugin
+npm run doctor
+```
+
+安装完成后重启 Google Antigravity，即可在辅助侧边栏打开 **agy-pulse** 面板，桌面同步浮出毛玻璃灵动岛。
+
+### 卸载
+
+```bash
+npm run uninstall:plugin
+# 如需一并清理 ~/.agy-pulse 下的配置与 SQLite 数据库：
+node src/cli/install.mjs uninstall --purge
+```
+
+## 配置说明
+
+配置文件（`config.json`）、SQLite 状态库（`pulse.db`）和脱敏运行日志（`logs/runtime.jsonl`）统一存放在 `~/.agy-pulse/`。
+
+`~/.agy-pulse/config.json` 示例：
+
+```json
+{
+  "locale": "auto",
+  "themeMode": "dark",
+  "islandAutoLaunch": true,
+  "islandHostOnly": true,
+  "cacheTtlSec": null,
+  "sensitiveFileGuard": "off",
+  "idleWakeupGuard": "block"
+}
+```
+
+| 配置项 | 默认值 | 说明 |
+| --- | --- | --- |
+| `locale` | `"auto"` | 侧边栏与灵动岛界面语言：`"auto"`（跟随系统）、`"en"`、`"zh"`。 |
+| `themeMode` | `"dark"` | 毛玻璃主题：`"dark"`（暗黑）、`"light"`（浅色）、`"auto"`。 |
+| `islandAutoLaunch` | `true` | 是否随侧边栏自动启动桌面灵动岛。 |
+| `islandHostOnly` | `true` | 是否仅在 Google Antigravity 处于前台时显示灵动岛。 |
+| `cacheTtlSec` | `null` | 固定 TTL 秒数（`>=30`），或设为 `null` 按模型档案与真实命中样本自动估算。 |
+| `sensitiveFileGuard` | `"off"` | 对 `.env`、私钥与凭据路径的读保护：`"off"`、`"warn"`、`"deny"`。 |
+| `idleWakeupGuard` | `"block"` | 高上下文（`>=120k`）冷缓存状态下的孤立系统唤醒保护：`"off"`、`"warn"`、`"block"`。 |
+
+全部配置项均支持通过 `AGY_PULSE_*` 环境变量覆盖，详见 [`src/core/config.mjs`](./src/core/config.mjs)。
+
+## 项目结构
+
+```text
+agy-pulse/
+├── plugin.json / hooks.json / mcp_config.json   # Antigravity 插件清单
+├── rules/AGENTS.md                              # 精简工具路由与缓存卫生规则
+├── src/
+│   ├── cli/install.mjs                          # 本地安装、卸载与 doctor 体检命令
+│   ├── core/                                    # 配置、SQLite 状态库、缓存分析、符号大纲、差异读、CLI 压缩、安全脱敏
+│   ├── hooks/                                   # SessionStart、PreToolUse、PostToolUse、PreInvocation、CLI 过滤包装器
+│   └── mcp/                                     # 零依赖 stdio MCP 服务与 4 个批处理工具
+├── sidecars/dashboard/                          # 侧边栏控制器、英中双语界面、macOS JXA 与 Windows WPF 灵动岛
+└── tests/agy-pulse.test.mjs                     # 隔离沙盒单元与集成测试
+```
+
+## 开发与验证
+
+```bash
+npm test
+npm run doctor
+```
+
+单独启动浏览器预览（不依赖 Antigravity 宿主）：
+
+```bash
+node sidecars/dashboard/server.mjs --standalone --no-island
+```
+
+## 开源协议
+
+[MIT](./LICENSE)
