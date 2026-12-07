@@ -17,6 +17,8 @@
       --amber-soft: oklch(0.78 0.14 74 / 0.18);
       --coral: oklch(0.69 0.18 24);
       --coral-soft: oklch(0.69 0.18 24 / 0.20);
+      --muted: oklch(0.70 0.012 255);
+      --muted-soft: oklch(1 0 0 / 0.10);
       --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
       --font-mono: "JetBrains Mono", "SFMono-Regular", ui-monospace, Menlo, monospace;
     }
@@ -33,6 +35,8 @@
       --amber-soft: oklch(0.58 0.14 70 / 0.15);
       --coral: oklch(0.55 0.18 24);
       --coral-soft: oklch(0.55 0.18 24 / 0.15);
+      --muted: oklch(0.50 0.014 255);
+      --muted-soft: oklch(0.20 0.015 255 / 0.08);
     }
 
     * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -106,6 +110,11 @@
       box-shadow: 0 0 8px var(--coral);
     }
 
+    .glow-dot.muted {
+      background: var(--muted);
+      box-shadow: none;
+    }
+
     .ctx-val {
       font-size: 12px;
       font-weight: 600;
@@ -140,6 +149,7 @@
 
     .hit-val.warn { color: var(--amber); }
     .hit-val.critical { color: var(--coral); }
+    .hit-val.muted { color: var(--muted); }
 
     .ttl-pill {
       font-size: 10.5px;
@@ -159,6 +169,11 @@
     .ttl-pill.critical {
       background: var(--coral-soft);
       color: var(--coral);
+    }
+
+    .ttl-pill.muted {
+      background: var(--muted-soft);
+      color: var(--muted);
     }
 
     .detail {
@@ -621,15 +636,29 @@
         }
         lastNativeHostOnly = curHostOnly;
 
-        const isCrit = st.watermark === "critical" || st.ttlStatus === "expired";
-        const isWarn = !isCrit && (st.watermark === "warn" || st.ttlStatus === "expiring");
-        const tone = isCrit ? "critical" : isWarn ? "warn" : "";
-
-        for (const id of ["dot", "hit", "ttl", "bar"]) {
+        const setElTone = (id, tone) => {
           const el = document.getElementById(id);
-          el.classList.remove("warn", "critical");
+          el.classList.remove("warn", "critical", "muted");
           if (tone) el.classList.add(tone);
-        }
+        };
+
+        const isCold = st.turnCount <= 0 || st.ttlStatus === "expired" || st.ttlStatus === "cold";
+        const wmTone = st.watermark === "critical" ? "critical" : st.watermark === "warn" ? "warn" : "";
+        const dotTone = wmTone || (isCold ? "muted" : st.ttlStatus === "expiring" ? "warn" : "");
+        const hitTone =
+          st.turnCount <= 0
+            ? "muted"
+            : Number(st.weightedHitRate || 0) < 0.7
+              ? "critical"
+              : Number(st.weightedHitRate || 0) < 0.85
+                ? "warn"
+                : "";
+        const ttlTone = isCold ? "muted" : st.ttlStatus === "expiring" ? "warn" : "";
+
+        setElTone("dot", dotTone);
+        setElTone("bar", wmTone);
+        setElTone("hit", hitTone);
+        setElTone("ttl", ttlTone);
 
         document.getElementById("ctx").textContent = fmtTok(st.currentContextTokens);
         document.getElementById("pct").textContent = `${Math.round(st.usagePct || 0)}%`;

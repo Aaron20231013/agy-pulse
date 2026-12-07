@@ -205,6 +205,11 @@ $bc = [System.Windows.Media.BrushConverter]::new()
 $brushJade = $bc.ConvertFromString("#34D399")
 $brushAmber = $bc.ConvertFromString("#FBBF24")
 $brushCoral = $bc.ConvertFromString("#F87171")
+$brushMuted = $bc.ConvertFromString("#9CA3AF")
+$brushMutedLight = $bc.ConvertFromString("#64748B")
+$brushJadeSoft = $bc.ConvertFromString("#2434D399")
+$brushAmberSoft = $bc.ConvertFromString("#24FBBF24")
+$brushMutedSoft = $bc.ConvertFromString("#1F9CA3AF")
 $brushDarkBg = $bc.ConvertFromString("#D9141720")
 $brushDarkBorder = $bc.ConvertFromString("#30FFFFFF")
 $brushDarkText = $bc.ConvertFromString("#F3F4F6")
@@ -292,13 +297,22 @@ $refreshBlock = {
     $savedText = if ($savedUsd -gt 0) { Format-Usd $savedUsd } else { Format-Tok ([double]$st.savings.session.estSavedTokens) }
     $txtSaved.Text = if ($zh) { "省 $savedText" } else { "Saved $savedText" }
 
-    $accent = $brushJade
-    if ($st.watermark -eq "critical" -or $st.ttlStatus -eq "expired") { $accent = $brushCoral }
-    elseif ($st.watermark -eq "warn" -or $st.ttlStatus -eq "expiring") { $accent = $brushAmber }
-    $dot.Fill = $accent
-    $txtHit.Foreground = $accent
-    $txtTtl.Foreground = $accent
-    $barFill.Background = $accent
+    $mutedInk = if ($isLight) { $brushMutedLight } else { $brushMuted }
+    $isCold = ([int]$st.turnCount -le 0) -or ($st.ttlStatus -eq "expired") -or ($st.ttlStatus -eq "cold")
+    $wmBrush = if ($st.watermark -eq "critical") { $brushCoral } elseif ($st.watermark -eq "warn") { $brushAmber } else { $brushJade }
+    $dot.Fill = if ($st.watermark -eq "critical") { $brushCoral } elseif ($st.watermark -eq "warn" -or $st.ttlStatus -eq "expiring") { $brushAmber } elseif ($isCold) { $mutedInk } else { $brushJade }
+    $barFill.Background = $wmBrush
+    $txtHit.Foreground = if ([int]$st.turnCount -le 0) { $mutedInk } elseif ([double]$st.weightedHitRate -lt 0.7) { $brushCoral } elseif ([double]$st.weightedHitRate -lt 0.85) { $brushAmber } else { $brushJade }
+    if ($isCold) {
+      $txtTtl.Foreground = $mutedInk
+      $ttlPill.Background = $brushMutedSoft
+    } elseif ($st.ttlStatus -eq "expiring") {
+      $txtTtl.Foreground = $brushAmber
+      $ttlPill.Background = $brushAmberSoft
+    } else {
+      $txtTtl.Foreground = $brushJade
+      $ttlPill.Background = $brushJadeSoft
+    }
   } catch {}
 }
 

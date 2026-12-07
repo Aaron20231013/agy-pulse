@@ -124,6 +124,11 @@ button:focus-visible {
   box-shadow: 0 0 11px var(--coral);
 }
 
+.glow-dot.muted {
+  background: var(--slate);
+  box-shadow: none;
+}
+
 .pop-title-wrap {
   min-width: 0;
   flex: 1;
@@ -347,6 +352,7 @@ button:focus-visible {
 
 .thin-fill.warn { background: var(--amber); }
 .thin-fill.critical { background: var(--coral); }
+.thin-fill.muted { background: var(--slate); }
 
 /* API Cost & Savings Strip */
 .cost-strip {
