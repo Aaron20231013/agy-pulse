@@ -714,6 +714,8 @@ test("dashboard sidecar enforces loopback token, CSRF, 413, human-driven multi-s
     assert.match(paneHtml, /id="btn-lang-en"/);
     assert.match(paneHtml, /id="btn-lang-zh"/);
     assert.doesNotMatch(paneHtml, /id="btn-lock"/);
+    // Ensure String.prototype.replace did not swallow `$$` in fmtUsd template literals
+    assert.match(paneHtml, /return `\$\$\{v\.toFixed\(2\)\}`/);
     const islandHtml = await (await fetch(`${bridge.url}/island.html?token=${bridge.token}`)).text();
     assert.match(islandHtml, /id="m-lang"/);
     assert.match(islandHtml, /id="session-switcher"/);

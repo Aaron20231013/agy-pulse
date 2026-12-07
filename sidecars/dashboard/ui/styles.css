@@ -371,6 +371,10 @@ button:focus-visible {
   min-width: 0;
 }
 
+.cost-cell .dual-sub {
+  font-size: 11px;
+}
+
 .cost-cell:last-child {
   border-right: none;
 }

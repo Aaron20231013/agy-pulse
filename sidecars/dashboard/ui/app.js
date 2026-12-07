@@ -182,6 +182,8 @@
 
   let latestStatus = null;
   let selectedStepIndex = null;
+  let lastRenderedConvId = "";
+  let lastRenderedLatestStep = null;
   let activeTab = "bloat";
   let currentLocale = /^zh/i.test(navigator.language || "") ? "zh" : "en";
   let panelSignalAtMs = Date.now();
@@ -224,7 +226,7 @@
     if (s <= 0) return t().expired;
     const m = Math.floor(s / 60);
     const r = s % 60;
-    return m > 0 ? `${m}m ${String(r).padStart(2, "0")}s` : `${r}s`;
+    return m > 0 ? `${m}m${String(r).padStart(2, "0")}s` : `${r}s`;
   }
 
   function setTone(el, tone) {
@@ -312,7 +314,7 @@
     causeEl.textContent = parts.join(" · ");
   }
 
-  function renderSpectrum(turns) {
+  function renderSpectrum(turns, convId = lastRenderedConvId) {
     const dict = t();
     const container = document.getElementById("spectrum");
     container.textContent = "";
@@ -320,6 +322,9 @@
     const list = Array.isArray(turns) ? turns.slice(-SLOTS) : [];
 
     if (list.length === 0) {
+      selectedStepIndex = null;
+      lastRenderedConvId = convId || "";
+      lastRenderedLatestStep = null;
       for (let i = 0; i < SLOTS; i++) {
         const btn = document.createElement("button");
         btn.type = "button";
@@ -341,10 +346,18 @@
       return;
     }
 
-    const existsSelected = list.some((tItem) => tItem.stepIndex === selectedStepIndex);
-    if (!existsSelected) {
-      selectedStepIndex = list[list.length - 1].stepIndex;
+    const newestStep = list[list.length - 1].stepIndex;
+    // Automatically move highlight to the newest bar on any new turn or conversation switch
+    if ((convId && convId !== lastRenderedConvId) || (lastRenderedLatestStep !== null && newestStep !== lastRenderedLatestStep)) {
+      selectedStepIndex = null;
     }
+    lastRenderedConvId = convId || "";
+    lastRenderedLatestStep = newestStep;
+
+    const effectiveStep =
+      selectedStepIndex !== null && list.some((tItem) => tItem.stepIndex === selectedStepIndex)
+        ? selectedStepIndex
+        : newestStep;
 
     const padCount = Math.max(0, SLOTS - list.length);
     for (let p = 0; p < padCount; p++) {
@@ -365,7 +378,7 @@
       btn.type = "button";
       btn.className = "spec-col";
       btn.setAttribute("role", "option");
-      const isSelected = turn.stepIndex === selectedStepIndex;
+      const isSelected = turn.stepIndex === effectiveStep;
       btn.setAttribute("aria-selected", isSelected ? "true" : "false");
       if (isSelected) {
         btn.classList.add("selected");
@@ -380,8 +393,8 @@
       bar.style.height = `${Math.max(12, Math.min(100, pct))}%`;
       btn.appendChild(bar);
       btn.addEventListener("click", () => {
-        selectedStepIndex = turn.stepIndex;
-        renderSpectrum(list);
+        selectedStepIndex = turn.stepIndex === newestStep || selectedStepIndex === turn.stepIndex ? null : turn.stepIndex;
+        renderSpectrum(list, lastRenderedConvId);
       });
       container.appendChild(btn);
     });
@@ -558,7 +571,7 @@
 
     // Spectrum
     document.getElementById("insp-summary").textContent = dict.bustSummary(st.bustCount || 0);
-    renderSpectrum(st.recentTurns || []);
+    renderSpectrum(st.recentTurns || [], st.conversationId || "");
 
     // Composition & Top 3 Bloat
     renderComposition(st.contextComposition);
