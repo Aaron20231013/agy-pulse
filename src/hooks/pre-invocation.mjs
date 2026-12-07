@@ -30,9 +30,21 @@ async function main() {
     if (ctx.cwd) store.rememberSessionWorkspace(ctx.conversationId, ctx.cwd);
 
     if (!found) {
-      if (!store.getMeta("last_active_conv", "")) {
+      const prevActive = String(store.getMeta("last_active_conv", "") || "");
+      const prevUserAtMs = Number(store.getMeta("last_active_user_at_ms", 0) || 0);
+      const nowMs = Date.now();
+      const nextTs = Math.max(nowMs, prevUserAtMs + 1);
+      if (prevActive !== ctx.conversationId) {
         store.setMeta("last_active_conv", ctx.conversationId);
-        store.setMeta("last_active_user_at_ms", Date.now());
+        store.setMeta("last_active_user_at_ms", nextTs);
+        logDiag("hook", "active_conv_switched", {
+          from: prevActive,
+          to: ctx.conversationId,
+          userAtMs: nextTs,
+          reason: "new_conversation"
+        });
+      } else if (nowMs > prevUserAtMs) {
+        store.setMeta("last_active_user_at_ms", nowMs);
       }
       writeHookOutput({ decision: "allow" });
       return;

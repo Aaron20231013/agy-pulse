@@ -589,6 +589,13 @@ test("hooks enforce dedup, diff-read, failed-edit unlock, large-file guard, and 
     assert.equal(store.getMeta("last_active_conv"), "conv-A");
     store.close();
 
+    // Brand-new main conversation (transcript not written yet) must immediately become last_active_conv
+    const brandNewPre = runHookScript("src/hooks/pre-invocation.mjs", { conversation_id: "conv-brand-new", cwd: sb.workDir }, sb.env);
+    assert.equal(brandNewPre.decision, "allow");
+    const storeAfterNew = new StateStore({ dbPath: path.join(sb.dataDir, "pulse.db") });
+    assert.equal(storeAfterNew.getMeta("last_active_conv"), "conv-brand-new");
+    storeAfterNew.close();
+
     // Idle wake-up guard: default TTL is 900s (15 min) — allow at 600s idle, block isolated SYSTEM_MESSAGE at >900s idle
     const withinTtlTs = Date.now() - 600000;
     writeFakeTranscript(sb.agyDir, "conv-idle-within", [
@@ -1372,6 +1379,12 @@ test("audit regressions: security, pricing null/SSRF, idle-guard subagent safety
     assert.doesNotMatch(winIslandSrc, /ShowDialog\(/);
     assert.match(winIslandSrc, /OnExplicitShutdown/);
     assert.match(winIslandSrc, /JavaScriptSerializer/);
+    assert.match(winIslandSrc, /x:Name="SessRow"/);
+    assert.match(winIslandSrc, /x:Name="Chip0"/);
+    assert.match(winIslandSrc, /\$e\.Handled = \$true/);
+    const sidecarAppSrc = fs.readFileSync(path.join(REPO_ROOT, "sidecars/dashboard/ui/app.js"), "utf8");
+    assert.match(sidecarAppSrc, /isPanelLayoutVisible/);
+    assert.match(sidecarAppSrc, /ResizeObserver/);
 
     // 10. apply_edits must match LF hunks on CRLF files and preserve CRLF endings
     const crlfFile = path.join(sb.workDir, "crlf.txt");
