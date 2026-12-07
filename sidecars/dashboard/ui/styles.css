@@ -624,6 +624,8 @@ button:focus-visible {
   display: flex;
   flex-direction: column;
   gap: 3px;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .savings-kpi strong {
