@@ -57,6 +57,9 @@ async function main() {
     if (state.latestContextTokens > 0) {
       store.setSessionContextTokens(ctx.sessionId, state.latestContextTokens);
     }
+    if (state.lastModel) {
+      store.setSessionModel(ctx.sessionId, state.lastModel);
+    }
 
     if (state.compactionStep >= 0) {
       const seenKey = `compaction_step:${ctx.sessionId}`;

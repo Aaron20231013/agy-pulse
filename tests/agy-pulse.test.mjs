@@ -1,15 +1,17 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { analyzeTranscriptCache, inspectTranscriptReadState } from "../src/core/cache-analyzer.mjs";
+import { analyzeTranscriptCache, computeTranscriptCost, inspectTranscriptReadState } from "../src/core/cache-analyzer.mjs";
 import { compactCliOutput, detectUnboundedFileDump, shouldFilterCommand } from "../src/core/cli-rules.mjs";
 import { getEffectiveConfig, resolveEffectiveLocale, updateConfigFile } from "../src/core/config.mjs";
 import { buildOutline } from "../src/core/outline.mjs";
+import { computeTurnCostUsd, refreshRemotePricingCache, resolveModelPricing } from "../src/core/pricing.mjs";
 import { detectSensitiveFile, redactSecrets } from "../src/core/security.mjs";
 import { getDatabaseSync, normalizePathKey, StateStore } from "../src/core/state-db.mjs";
 import { readConversationMeta } from "../src/core/summary-meta.mjs";
@@ -33,6 +35,7 @@ function makeSandbox(prefix = "agy-pulse-test-") {
   const env = {
     ...process.env,
     AGY_PULSE_DATA_DIR: dataDir,
+    AGY_PULSE_NO_NETWORK: "1",
     ANTIGRAVITY_APP_DATA_DIR: agyDir,
     ANTIGRAVITY_CONFIG_DIR: cfgDir
   };
@@ -149,9 +152,9 @@ test("state-db tracks reads, snapshots, savings, symlink normalization, and prun
     assert.equal(sav.session.estSavedTokens, 9000);
     assert.equal(sav.session.byKind.cli_filter.count, 1);
 
-    store.setMeta("locked_conv", "conv-1");
+    store.setMeta("island_manual_conv", "conv-1");
     store.pruneStale(1, 7);
-    assert.equal(store.getMeta("locked_conv"), "conv-1");
+    assert.equal(store.getMeta("island_manual_conv"), "conv-1");
     store.close();
   } finally {
     sb.cleanup();
@@ -583,16 +586,16 @@ test("hooks enforce dedup, diff-read, failed-edit unlock, large-file guard, and 
   }
 });
 
-test("dashboard sidecar enforces loopback token, CSRF, 413, and synced session lock", async () => {
+test("dashboard sidecar enforces loopback token, CSRF, 413, human-driven multi-session switching, and cost", async () => {
   const sb = makeSandbox();
   const now = Date.now();
   writeFakeTranscript(sb.agyDir, "conv-1", [
     { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(now - 30000).toISOString(), content: "one" },
-    { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(now - 20000).toISOString(), model: "gemini-4-neon", input_tokens: 5000, cache_read_tokens: 45000 }
+    { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(now - 20000).toISOString(), model: "gemini-4-neon-xhigh", input_tokens: 100000, cache_read_tokens: 900000, output_tokens: 10000 }
   ]);
   writeFakeTranscript(sb.agyDir, "conv-2", [
     { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(now - 10000).toISOString(), content: "two" },
-    { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(now - 5000).toISOString(), model: "gemini-4-neon", input_tokens: 8000, cache_read_tokens: 92000 }
+    { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(now - 5000).toISOString(), model: "claude-sonnet-5-5-high", input_tokens: 50000, cache_read_tokens: 450000, output_tokens: 5000 }
   ]);
 
   const fakeLauncher = {
@@ -625,70 +628,47 @@ test("dashboard sidecar enforces loopback token, CSRF, 413, and synced session l
     });
     assert.equal(big.status, 413);
 
-    // Lock conv-1 -> requesting conv-2 still returns conv-1 while locked
-    const lockRes = await fetch(`${bridge.url}/api/island`, {
-      method: "POST",
-      headers: { "X-Pulse-Token": bridge.token, "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "setLock", conversationId: "conv-1" })
-    });
-    const lockJson = await lockRes.json();
-    assert.equal(lockJson.status.sessionLocked, true);
-    assert.equal(lockJson.status.conversationId, "conv-1");
+    // Side pane explicitly queries conv-1 -> returns conv-1 with estimated API cost & cache savings
+    const sig1 = now + 1000;
+    const stPane1 = await (
+      await fetch(`${bridge.url}/api/status`, {
+        method: "POST",
+        headers: { "X-Pulse-Token": bridge.token, "Content-Type": "application/json" },
+        body: JSON.stringify({ conversationId: "conv-1", focused: true, visible: true, signalAtMs: sig1 })
+      })
+    ).json();
+    assert.equal(stPane1.conversationId, "conv-1");
+    // gemini-4-neon: in=3, cacheRead=0.15, out=15 -> spent = 0.30 + 0.135 + 0.15 = 0.585; cacheSaved = 0.9*(3-0.15) = 2.565
+    assert.ok(Math.abs(stPane1.cost.spentUsd - 0.585) < 0.002, `unexpected spentUsd: ${stPane1.cost.spentUsd}`);
+    assert.ok(Math.abs(stPane1.cost.cacheSavedUsd - 2.565) < 0.002, `unexpected cacheSavedUsd: ${stPane1.cost.cacheSavedUsd}`);
+    assert.ok(Array.isArray(stPane1.recentSessions) && stPane1.recentSessions.length >= 2);
 
-    const stWhileLocked = await fetch(`${bridge.url}/api/status`, {
-      method: "POST",
-      headers: { "X-Pulse-Token": bridge.token, "Content-Type": "application/json" },
-      body: JSON.stringify({ conversationId: "conv-2", focused: true, visible: true })
-    });
-    const lockedBody = await stWhileLocked.json();
-    assert.equal(lockedBody.conversationId, "conv-1");
-    assert.equal(lockedBody.sessionLocked, true);
-
-    // Unlock -> follows conv-2
-    await fetch(`${bridge.url}/api/island`, {
-      method: "POST",
-      headers: { "X-Pulse-Token": bridge.token, "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "setLock", conversationId: "" })
-    });
-    const stUnlocked = await fetch(`${bridge.url}/api/status`, {
-      method: "POST",
-      headers: { "X-Pulse-Token": bridge.token, "Content-Type": "application/json" },
-      body: JSON.stringify({ conversationId: "conv-2", focused: true, visible: true })
-    });
-    const unlockedBody = await stUnlocked.json();
-    assert.equal(unlockedBody.conversationId, "conv-2");
-    assert.equal(unlockedBody.sessionLocked, false);
-
-    // Floating island anti-jump: stays bound to the active side-pane conversation even when background tasks update last_active_conv
-    const sig1 = Date.now() + 1000;
-    await fetch(`${bridge.url}/api/status`, {
-      method: "POST",
-      headers: { "X-Pulse-Token": bridge.token, "Content-Type": "application/json" },
-      body: JSON.stringify({ conversationId: "conv-1", focused: false, visible: true, signalAtMs: sig1 })
-    });
-    // Background hook overwrites last_active_conv -> conv-2, and an older unfocused pane polls conv-2
+    // Background tool loop updating conv-2 without newer user message MUST NOT hijack floating island
     ctrl.store.setMeta("last_active_conv", "conv-2");
-    await fetch(`${bridge.url}/api/status`, {
-      method: "POST",
-      headers: { "X-Pulse-Token": bridge.token, "Content-Type": "application/json" },
-      body: JSON.stringify({ conversationId: "conv-2", focused: false, visible: true, signalAtMs: sig1 - 500 })
-    });
-    // Island query (no conversationId) MUST stay on conv-1 without jumping to conv-2
+    ctrl.store.setMeta("last_active_user_at_ms", sig1 - 500);
     const islandStable = await (
       await fetch(`${bridge.url}/api/status`, { headers: { "X-Pulse-Token": bridge.token } })
     ).json();
     assert.equal(islandStable.conversationId, "conv-1");
 
-    // Actively switching side pane to conv-2 (newer signalAtMs) smoothly moves island to conv-2
-    await fetch(`${bridge.url}/api/status`, {
-      method: "POST",
-      headers: { "X-Pulse-Token": bridge.token, "Content-Type": "application/json" },
-      body: JSON.stringify({ conversationId: "conv-2", focused: true, visible: true, signalAtMs: sig1 + 2000 })
-    });
-    const islandSwitched = await (
+    // Genuine newer human message in conv-2 smoothly switches floating island to conv-2 (even without conv-2 side pane open)
+    ctrl.store.setMeta("last_active_conv", "conv-2");
+    ctrl.store.setMeta("last_active_user_at_ms", sig1 + 2000);
+    const islandByUserMsg = await (
       await fetch(`${bridge.url}/api/status`, { headers: { "X-Pulse-Token": bridge.token } })
     ).json();
-    assert.equal(islandSwitched.conversationId, "conv-2");
+    assert.equal(islandByUserMsg.conversationId, "conv-2");
+
+    // Manual selection from floating island switches back to conv-1 immediately
+    const selRes = await (
+      await fetch(`${bridge.url}/api/island`, {
+        method: "POST",
+        headers: { "X-Pulse-Token": bridge.token, "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "selectConversation", conversationId: "conv-1" })
+      })
+    ).json();
+    assert.equal(selRes.ok, true);
+    assert.equal(selRes.status.conversationId, "conv-1");
 
     // Locale switch syncs and persists across pane & island
     const locEn = await fetch(`${bridge.url}/api/island`, {
@@ -709,15 +689,161 @@ test("dashboard sidecar enforces loopback token, CSRF, 413, and synced session l
     assert.equal(locZhJson.locale, "zh");
     assert.equal(locZhJson.status.locale, "zh");
 
-    // Verify bundled HTML includes dedicated toolbar & EN/ZH switcher
+    // Verify bundled HTML includes dedicated toolbar, cost strip, 20-turn spectrum, EN/ZH switcher, and no lock button
     const paneHtml = await (await fetch(`${bridge.url}/pane?token=${bridge.token}`)).text();
     assert.match(paneHtml, /role="toolbar"/);
+    assert.match(paneHtml, /id="pop-cost-spent"/);
+    assert.match(paneHtml, /id="pop-cost-saved"/);
     assert.match(paneHtml, /id="btn-lang-en"/);
     assert.match(paneHtml, /id="btn-lang-zh"/);
+    assert.doesNotMatch(paneHtml, /id="btn-lock"/);
     const islandHtml = await (await fetch(`${bridge.url}/island.html?token=${bridge.token}`)).text();
     assert.match(islandHtml, /id="m-lang"/);
+    assert.match(islandHtml, /id="session-switcher"/);
+    assert.match(islandHtml, /id="cost-spent"/);
+    assert.doesNotMatch(islandHtml, /id="m-lock"/);
   } finally {
     await ctrl.close();
+    sb.cleanup();
+  }
+});
+
+test("hybrid pricing uses builtin without network, fetches unknown models remotely, and sums multi-model + subagent costs across compactions", async () => {
+  const sb = makeSandbox();
+  let remoteHits = 0;
+  const mockServer = http.createServer((_req, res) => {
+    remoteHits += 1;
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        "gemini/gemini-9-future": {
+          input_cost_per_token: 6e-6,
+          output_cost_per_token: 30e-6,
+          cache_read_input_token_cost: 0.3e-6
+        }
+      })
+    );
+  });
+  await new Promise((r) => mockServer.listen(0, "127.0.0.1", r));
+  const mockUrl = `http://127.0.0.1:${mockServer.address().port}/prices.json`;
+  const netEnv = { ...sb.env, AGY_PULSE_NO_NETWORK: "0" };
+
+  try {
+    // 1. Built-in model resolves immediately with ZERO network requests
+    const builtinRes = resolveModelPricing("gemini-4-neon-xhigh", {
+      config: { pricingAutoFetch: true, pricingUrl: mockUrl },
+      dataDir: sb.dataDir,
+      env: netEnv,
+      allowRemoteFetch: true
+    });
+    assert.equal(builtinRes.source, "builtin");
+    assert.equal(builtinRes.pricing.in, 3);
+    assert.equal(remoteHits, 0);
+
+    // 2. User config override beats builtin
+    const cfgRes = resolveModelPricing("gemini-4-neon-xhigh", {
+      config: { modelPricing: { "gemini-4-neon": { in: 9, out: 45, cacheRead: 0.9 } } },
+      dataDir: sb.dataDir,
+      env: netEnv
+    });
+    assert.equal(cfgRes.source, "config");
+    assert.equal(cfgRes.pricing.in, 9);
+
+    // 3. Tiered >200k pricing on gemini-3.1-pro
+    const g31 = resolveModelPricing("gemini-3.1-pro-preview", { dataDir: sb.dataDir, env: sb.env });
+    const cOver200k = computeTurnCostUsd(
+      { totalInput: 250000, uncachedTokens: 50000, cachedTokens: 200000, outputTokens: 10000 },
+      g31.pricing
+    );
+    // >200k: in=4, cacheRead=0.4, out=18 -> 0.2 + 0.08 + 0.18 = 0.46
+    assert.ok(Math.abs(cOver200k.spentUsd - 0.46) < 0.001);
+
+    // 4. Unknown future model triggers remote fetch and caches into pricing-cache.json
+    const fetchResult = await refreshRemotePricingCache({ dataDir: sb.dataDir, env: netEnv, pricingUrl: mockUrl });
+    assert.equal(fetchResult.ok, true);
+    assert.equal(remoteHits, 1);
+    const futureRes = resolveModelPricing("gemini-9-future-xhigh", {
+      config: { pricingAutoFetch: true, pricingUrl: mockUrl },
+      dataDir: sb.dataDir,
+      env: netEnv,
+      allowRemoteFetch: true
+    });
+    assert.equal(futureRes.source, "remote_cache");
+    assert.equal(futureRes.pricing.in, 6);
+    assert.equal(futureRes.pricing.out, 30);
+    assert.equal(futureRes.pricing.cacheRead, 0.3);
+
+    // 5. Multi-model switch + compaction checkpoint + 25 turns -> full cost summed, recentTurns capped at 20
+    const base = Date.now() - 300000;
+    const lines = [
+      { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(base).toISOString(), content: "start" },
+      // Pre-compaction turn with gemini-4-neon (spent = 100k*3 + 0 + 10k*15 = $0.45)
+      { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(base + 1000).toISOString(), model: "gemini-4-neon-xhigh", input_tokens: 100000, cache_read_tokens: 0, output_tokens: 10000 },
+      { step_index: 3, source: "SYSTEM", type: "CHECKPOINT", created_at: new Date(base + 2000).toISOString(), content: "compact" }
+    ];
+    // 24 post-compaction turns on claude-sonnet-5-5-high (each: 10k uncached * $2 + 90k cached * $0.1 + 1k out * $10 = 0.02 + 0.009 + 0.01 = $0.039)
+    for (let i = 0; i < 24; i++) {
+      lines.push({
+        step_index: 4 + i,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: new Date(base + 5000 + i * 2000).toISOString(),
+        model: "claude-sonnet-5-5-high",
+        input_tokens: 10000,
+        cache_read_tokens: 90000,
+        output_tokens: 1000
+      });
+    }
+    const mainPath = writeFakeTranscript(sb.agyDir, "conv-multi-model", lines);
+
+    // Add a subagent via conversation_summaries.db (spent on gemini-4-hydrogen: 100k*$1.5 + 0 + 10k*$7.5 = $0.225)
+    writeFakeTranscript(sb.agyDir, "conv-sub-1", [
+      { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(base + 10000).toISOString(), model: "gemini-4-hydrogen-high", input_tokens: 100000, cache_read_tokens: 0, output_tokens: 10000 }
+    ]);
+    const DatabaseSync = getDatabaseSync();
+    const sdb = new DatabaseSync(path.join(sb.agyDir, "conversation_summaries.db"));
+    sdb.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT '',
+        workspace_uris TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT '',
+        parent_conversation_id TEXT NOT NULL DEFAULT '',
+        nesting_depth INTEGER NOT NULL DEFAULT 0,
+        killed INTEGER NOT NULL DEFAULT 0,
+        last_modified_time TEXT NOT NULL DEFAULT '',
+        last_user_input_time TEXT NOT NULL DEFAULT ''
+      );
+      CREATE TABLE conversation_parents (conversation_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL);
+    `);
+    sdb.prepare("INSERT INTO conversation_summaries (conversation_id, title, workspace_uris, parent_conversation_id) VALUES (?, ?, ?, ?)").run(
+      "conv-multi-model",
+      "Main Multi",
+      '["file:///tmp/demo"]',
+      ""
+    );
+    sdb.prepare("INSERT INTO conversation_summaries (conversation_id, title, workspace_uris, parent_conversation_id, nesting_depth) VALUES (?, ?, ?, ?, 1)").run(
+      "conv-sub-1",
+      "Sub Research",
+      '["file:///tmp/demo"]',
+      "conv-multi-model"
+    );
+    sdb.close();
+
+    const analysis = analyzeTranscriptCache(mainPath, {
+      conversationId: "conv-multi-model",
+      dataDir: sb.dataDir,
+      env: sb.env
+    });
+    assert.equal(analysis.recentTurns.length, 20);
+    // Main = 0.45 + 24 * 0.039 = 1.386; Sub = 0.225; Total = 1.611
+    assert.ok(Math.abs(analysis.cost.mainSpentUsd - 1.386) < 0.002, `mainSpentUsd=${analysis.cost.mainSpentUsd}`);
+    assert.ok(Math.abs(analysis.cost.subagentSpentUsd - 0.225) < 0.002, `subSpentUsd=${analysis.cost.subagentSpentUsd}`);
+    assert.ok(Math.abs(analysis.cost.spentUsd - 1.611) < 0.002, `spentUsd=${analysis.cost.spentUsd}`);
+    assert.equal(analysis.cost.modelsUsedCount, 3);
+    assert.ok(Math.abs(computeTranscriptCost(mainPath, { dataDir: sb.dataDir, env: sb.env }).spentUsd - 1.386) < 0.002);
+  } finally {
+    await new Promise((r) => mockServer.close(() => r()));
     sb.cleanup();
   }
 });

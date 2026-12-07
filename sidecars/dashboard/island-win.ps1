@@ -62,7 +62,7 @@ $xaml = @"
             <ColumnDefinition Width="Auto"/>
           </Grid.ColumnDefinitions>
           <TextBlock x:Name="TxtTitle" Text="agy-pulse" Foreground="#E5E7EB" FontSize="11.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
-          <TextBlock x:Name="TxtLock" Grid.Column="1" Text="Auto" Foreground="#9CA3AF" FontSize="10" Margin="6,0,0,0"/>
+          <TextBlock x:Name="TxtCost" Grid.Column="1" Text="≈ $0.00" Foreground="#9CA3AF" FontFamily="Consolas" FontSize="10" Margin="6,0,0,0"/>
         </Grid>
         <Grid Height="3" Margin="0,0,0,5">
           <Border CornerRadius="1.5" Background="#1AFFFFFF"/>
@@ -94,7 +94,7 @@ $txtTtl = $win.FindName("TxtTtl")
 $ttlPill = $win.FindName("TtlPill")
 $detail = $win.FindName("DetailPanel")
 $txtTitle = $win.FindName("TxtTitle")
-$txtLock = $win.FindName("TxtLock")
+$txtCost = $win.FindName("TxtCost")
 $barFill = $win.FindName("BarFill")
 $txtTurn = $win.FindName("TxtTurn")
 $txtSaved = $win.FindName("TxtSaved")
@@ -110,6 +110,13 @@ function Format-Tok([double]$n) {
   if ($n -ge 1000000) { return ("{0:0.0}M" -f ($n / 1000000.0)) }
   if ($n -ge 1000) { return ("{0:0.1}k" -f ($n / 1000.0)) }
   return [string][int]$n
+}
+
+function Format-Usd([double]$n) {
+  if ($n -le 0) { return '$0.00' }
+  if ($n -lt 0.01) { return ('$' + ("{0:0.000}" -f $n)) }
+  if ($n -lt 100) { return ('$' + ("{0:0.00}" -f $n)) }
+  return ('$' + ("{0:0.0}" -f $n))
 }
 
 function Format-Sec([int]$s) {
@@ -163,14 +170,9 @@ $win.Add_MouseLeave({
 
 # Context menu
 $menu = New-Object System.Windows.Controls.ContextMenu
-$miLock = New-Object System.Windows.Controls.MenuItem
-$miLock.Header = "Lock current session"
-$miLock.Add_Click({
-  if ($script:lastStatus) {
-    $nextId = if ($script:lastStatus.sessionLocked) { "" } else { [string]$script:lastStatus.conversationId }
-    Invoke-IslandAction "setLock" @{ conversationId = $nextId }
-  }
-})
+$miSessions = New-Object System.Windows.Controls.MenuItem
+$miSessions.Header = "Switch session"
+$miSessions.Visibility = "Collapsed"
 $miHost = New-Object System.Windows.Controls.MenuItem
 $miHost.Header = "Antigravity only"
 $miHost.IsCheckable = $true
@@ -192,7 +194,7 @@ $miClose.Add_Click({
   Invoke-IslandAction "dismiss"
   $win.Close()
 })
-[void]$menu.Items.Add($miLock)
+[void]$menu.Items.Add($miSessions)
 [void]$menu.Items.Add($miHost)
 [void]$menu.Items.Add($miLang)
 [void]$menu.Items.Add((New-Object System.Windows.Controls.Separator))
@@ -248,7 +250,7 @@ $refreshBlock = {
     $txtCtx.Foreground = if ($isLight) { $brushLightText } else { $brushDarkText }
     $txtTitle.Foreground = if ($isLight) { $brushLightText } else { $brushDarkText }
     $txtTurn.Foreground = if ($isLight) { $brushLightSub } else { $brushDarkSub }
-    $txtLock.Foreground = if ($isLight) { $brushLightSub } else { $brushDarkSub }
+    $txtCost.Foreground = if ($isLight) { $brushLightSub } else { $brushDarkSub }
     $zh = Is-Zh
 
     $txtCtx.Text = Format-Tok ([double]$st.currentContextTokens)
@@ -258,8 +260,25 @@ $refreshBlock = {
     $txtHit.Text = if ([int]$st.turnCount -gt 0) { "$hitPct%" } else { "--" }
     $txtTtl.Text = if ([int]$st.turnCount -le 0) { if ($zh) { "待机" } else { "Idle" } } else { Format-Sec ([int]$st.ttlRemainingSec) }
     $txtTitle.Text = if ($st.workspaceName -and $st.title) { "$($st.workspaceName) / $($st.title)" } elseif ($st.title) { [string]$st.title } else { "agy-pulse" }
-    $txtLock.Text = if ($st.sessionLocked) { if ($zh) { "已锁定" } else { "Locked" } } else { if ($zh) { "自动跟随" } else { "Auto" } }
-    $miLock.Header = if ($st.sessionLocked) { if ($zh) { "解除会话锁定" } else { "Unlock session" } } else { if ($zh) { "锁定当前会话" } else { "Lock current session" } }
+    $spentUsd = if ($st.cost) { [double]$st.cost.spentUsd } else { 0.0 }
+    $savedUsd = if ($st.cost) { [double]$st.cost.savedTotalUsd } else { 0.0 }
+    $txtCost.Text = "≈ $(Format-Usd $spentUsd)"
+    $miSessions.Header = if ($zh) { "切换活跃会话" } else { "Switch session" }
+    $miSessions.Items.Clear()
+    if ($st.recentSessions -and $st.recentSessions.Count -ge 2) {
+      $miSessions.Visibility = "Visible"
+      foreach ($rs in ($st.recentSessions | Select-Object -First 3)) {
+        $subItem = New-Object System.Windows.Controls.MenuItem
+        $isCur = ([string]$rs.conversationId -eq [string]$st.conversationId)
+        $rLabel = if ($rs.workspaceName -and $rs.title) { "$($rs.workspaceName) / $($rs.title)" } elseif ($rs.title) { [string]$rs.title } else { [string]$rs.conversationId }
+        $subItem.Header = "$(if ($isCur) { '✓ ' } else { '' })$rLabel ($([math]::Round([double]$rs.usagePct))%)"
+        $targetCid = [string]$rs.conversationId
+        $subItem.Add_Click({ Invoke-IslandAction "selectConversation" @{ conversationId = $targetCid } }.GetNewClosure())
+        [void]$miSessions.Items.Add($subItem)
+      }
+    } else {
+      $miSessions.Visibility = "Collapsed"
+    }
     $miHost.Header = if ($zh) { "仅在 Antigravity 内显示" } else { "Antigravity only" }
     $miLang.Header = if ($zh) { "语言：English" } else { "Language: 中文" }
     $miClose.Header = if ($zh) { "关闭本次悬浮条" } else { "Close floating island" }
@@ -270,7 +289,8 @@ $refreshBlock = {
     } else {
       if ($zh) { "等待对话数据" } else { "Waiting for turns" }
     }
-    $txtSaved.Text = if ($zh) { "省 $(Format-Tok ([double]$st.savings.session.estSavedTokens))" } else { "Saved $(Format-Tok ([double]$st.savings.session.estSavedTokens))" }
+    $savedText = if ($savedUsd -gt 0) { Format-Usd $savedUsd } else { Format-Tok ([double]$st.savings.session.estSavedTokens) }
+    $txtSaved.Text = if ($zh) { "省 $savedText" } else { "Saved $savedText" }
 
     $accent = $brushJade
     if ($st.watermark -eq "critical" -or $st.ttlStatus -eq "expired") { $accent = $brushCoral }

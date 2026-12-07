@@ -1,9 +1,18 @@
 import fs from "node:fs";
 import path from "node:path";
+import { computeTurnCostUsd, getPricingCacheStamp, resolveModelPricing } from "./pricing.mjs";
 import { listChildConversationIds, readConversationMeta, resolveAntigravityRoot } from "./summary-meta.mjs";
 
 const DEFAULT_TAIL_BYTES = 1536 * 1024;
 const INSPECT_TAIL_BYTES = 384 * 1024;
+const MAX_FULL_COST_BYTES = 64 * 1024 * 1024;
+const COST_CACHE_MAX = 64;
+const costCache = new Map();
+
+function roundUsd(n) {
+  const v = Number(n || 0);
+  return Number.isFinite(v) && v > 0 ? Number(v.toFixed(4)) : 0;
+}
 
 export function resolveModelProfile(modelName = "") {
   const m = String(modelName || "").trim().toLowerCase();
@@ -162,6 +171,154 @@ function extractTokenCounts(entry) {
     cached: safeCached,
     totalInput: safeUncached + safeCached,
     output: safeOutput
+  };
+}
+
+/**
+ * Computes full-session API cost & cache-hit savings across all turns in transcript.jsonl
+ * (including turns before /compact checkpoints and mid-session model switches).
+ */
+export function computeTranscriptCost(
+  transcriptPath,
+  { config = {}, dataDir = null, env = process.env, allowRemoteFetch = false } = {}
+) {
+  const empty = {
+    spentUsd: 0,
+    cacheSavedUsd: 0,
+    turnCount: 0,
+    latestModel: "",
+    modelsUsed: [],
+    hasFallbackPricing: false,
+    remoteFetchPending: false
+  };
+  if (!transcriptPath || !fs.existsSync(transcriptPath)) return empty;
+
+  let st;
+  try {
+    st = fs.statSync(transcriptPath);
+  } catch {
+    return empty;
+  }
+
+  const stamp = getPricingCacheStamp(dataDir, env);
+  const customKey =
+    config?.modelPricing && Object.keys(config.modelPricing).length > 0
+      ? JSON.stringify(config.modelPricing)
+      : "";
+  const cacheKey = `${transcriptPath}|${st.mtimeMs}|${st.size}|${stamp}|${customKey}|${allowRemoteFetch ? 1 : 0}`;
+  const cached = costCache.get(cacheKey);
+  if (cached && !cached.remoteFetchPending) {
+    return cached;
+  }
+
+  let text = "";
+  try {
+    const start = Math.max(0, st.size - MAX_FULL_COST_BYTES);
+    const length = st.size - start;
+    const buf = Buffer.alloc(length);
+    const fd = fs.openSync(transcriptPath, "r");
+    try {
+      fs.readSync(fd, buf, 0, length, start);
+    } finally {
+      fs.closeSync(fd);
+    }
+    text = buf.toString("utf8");
+    if (start > 0) {
+      const nl = text.indexOf("\n");
+      text = nl >= 0 ? text.slice(nl + 1) : "";
+    }
+  } catch {
+    return empty;
+  }
+
+  let spentUsd = 0;
+  let cacheSavedUsd = 0;
+  let turnCount = 0;
+  let rollingModel = "";
+  let hasFallbackPricing = false;
+  let remoteFetchPending = false;
+  const modelsUsed = new Set();
+
+  for (const line of text.split(/\r?\n/)) {
+    if (!line || line[0] !== "{" || !line.includes("PLANNER_RESPONSE")) continue;
+    let e;
+    try {
+      e = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (e?.type !== "PLANNER_RESPONSE") continue;
+    const counts = extractTokenCounts(e);
+    if (counts.totalInput <= 0 && counts.output <= 0) continue;
+
+    const model = String(e.model || rollingModel || "").trim();
+    if (model) {
+      rollingModel = model;
+      modelsUsed.add(model);
+    }
+    const resolved = resolveModelPricing(model, { config, dataDir, env, allowRemoteFetch });
+    if (!resolved.known) hasFallbackPricing = true;
+    if (resolved.remoteFetchPending) remoteFetchPending = true;
+
+    const { spentUsd: tSpent, cacheSavedUsd: tSaved } = computeTurnCostUsd(
+      {
+        totalInput: counts.totalInput,
+        cachedTokens: counts.cached,
+        uncachedTokens: counts.uncached,
+        outputTokens: counts.output
+      },
+      resolved.pricing
+    );
+    spentUsd += tSpent;
+    cacheSavedUsd += tSaved;
+    turnCount += 1;
+  }
+
+  const res = {
+    spentUsd: roundUsd(spentUsd),
+    cacheSavedUsd: roundUsd(cacheSavedUsd),
+    turnCount,
+    latestModel: rollingModel,
+    modelsUsed: [...modelsUsed],
+    hasFallbackPricing,
+    remoteFetchPending
+  };
+
+  if (costCache.size >= COST_CACHE_MAX) {
+    const firstKey = costCache.keys().next().value;
+    if (firstKey !== undefined) costCache.delete(firstKey);
+  }
+  costCache.set(cacheKey, res);
+  return res;
+}
+
+export function summarizeConversationBrief(convItem, { env = process.env } = {}) {
+  const tPath = convItem?.transcriptPath || getTranscriptPathForConv(convItem?.conversationId || "", env);
+  if (!tPath || !fs.existsSync(tPath)) {
+    return {
+      conversationId: convItem?.conversationId || "",
+      title: convItem?.title || "",
+      workspaceName: convItem?.workspaceName || "",
+      currentContextTokens: 0,
+      usagePct: 0,
+      lastUserInputAtMs: Number(convItem?.lastUserInputAtMs || 0),
+      status: convItem?.status || ""
+    };
+  }
+  const st = inspectTranscriptReadState(tPath, { maxBytes: 96 * 1024 });
+  const profile = resolveModelProfile(st.lastModel);
+  const usagePct =
+    profile.windowTokens > 0
+      ? Math.min(100, Number(((st.latestContextTokens / profile.windowTokens) * 100).toFixed(1)))
+      : 0;
+  return {
+    conversationId: convItem?.conversationId || "",
+    title: convItem?.title || "",
+    workspaceName: convItem?.workspaceName || "",
+    currentContextTokens: st.latestContextTokens,
+    usagePct,
+    lastUserInputAtMs: Math.max(Number(convItem?.lastUserInputAtMs || 0), Number(st.latestUserInputAtMs || 0)),
+    status: convItem?.status || ""
   };
 }
 
@@ -331,7 +488,7 @@ function estimateAutoTtl(turns, defaultTtlSec) {
 
 export function analyzeTranscriptCache(
   transcriptPath,
-  { config = {}, conversationId = "", env = process.env, includeSubagents = true } = {}
+  { config = {}, conversationId = "", env = process.env, dataDir = null, includeSubagents = true, allowRemoteFetch = false } = {}
 ) {
   const { entries, mtimeMs } = readTranscriptTail(transcriptPath, DEFAULT_TAIL_BYTES);
   const meta = conversationId ? readConversationMeta(conversationId, { env, transcriptPath }) : null;
@@ -534,9 +691,10 @@ export function analyzeTranscriptCache(
     .sort((a, b) => b.deltaTokens - a.deltaTokens)
     .slice(0, 3);
 
-  const recentTurns = rawTurns.slice(-12).map((t) => ({
+  const recentTurns = rawTurns.slice(-20).map((t) => ({
     stepIndex: t.stepIndex,
     tsMs: t.tsMs,
+    model: t.model,
     totalInput: t.totalInput,
     cachedTokens: t.cachedTokens,
     uncachedTokens: t.uncachedTokens,
@@ -547,22 +705,42 @@ export function analyzeTranscriptCache(
     toolSummary: t.toolSummary
   }));
 
+  const mainCost = computeTranscriptCost(transcriptPath, { config, dataDir, env, allowRemoteFetch });
+  let subagentSpentUsd = 0;
+  let subagentCacheSavedUsd = 0;
+  let hasFallbackPricing = mainCost.hasFallbackPricing;
+  let remoteFetchPending = mainCost.remoteFetchPending;
+  const modelsUsed = new Set(mainCost.modelsUsed);
+
   let subagentBreakdown = [];
   if (includeSubagents && conversationId) {
-    const childIds = listChildConversationIds(conversationId, { env }).slice(0, 8);
+    const childIds = listChildConversationIds(conversationId, { env });
     for (const cid of childIds) {
       const childPath = getTranscriptPathForConv(cid, env);
       if (!fs.existsSync(childPath)) continue;
-      const childMeta = readConversationMeta(cid, { env, transcriptPath: childPath });
-      const childState = inspectTranscriptReadState(childPath, { maxBytes: 128 * 1024 });
-      subagentBreakdown.push({
-        conversationId: cid,
-        title: childMeta.title || cid.slice(0, 8),
-        latestContextTokens: childState.latestContextTokens,
-        status: childMeta.status || ""
-      });
+      const childCost = computeTranscriptCost(childPath, { config, dataDir, env, allowRemoteFetch });
+      subagentSpentUsd += childCost.spentUsd;
+      subagentCacheSavedUsd += childCost.cacheSavedUsd;
+      if (childCost.hasFallbackPricing) hasFallbackPricing = true;
+      if (childCost.remoteFetchPending) remoteFetchPending = true;
+      for (const m of childCost.modelsUsed) modelsUsed.add(m);
+
+      if (subagentBreakdown.length < 8) {
+        const childMeta = readConversationMeta(cid, { env, transcriptPath: childPath });
+        const childState = inspectTranscriptReadState(childPath, { maxBytes: 128 * 1024 });
+        subagentBreakdown.push({
+          conversationId: cid,
+          title: childMeta.title || cid.slice(0, 8),
+          latestContextTokens: childState.latestContextTokens,
+          spentUsd: childCost.spentUsd,
+          status: childMeta.status || ""
+        });
+      }
     }
   }
+
+  const totalSpentUsd = roundUsd(mainCost.spentUsd + subagentSpentUsd);
+  const totalCacheSavedUsd = roundUsd(mainCost.cacheSavedUsd + subagentCacheSavedUsd);
 
   return {
     conversationId: conversationId || "",
@@ -571,7 +749,7 @@ export function analyzeTranscriptCache(
     workspaceName: meta?.workspaceName || "",
     isSubagent: Boolean(meta?.isSubagent),
     parentConversationId: meta?.parentConversationId || "",
-    model: latestModel || profile.model,
+    model: latestModel || mainCost.latestModel || profile.model,
     modelProfile: profile,
     turnCount: rawTurns.length,
     compactionCount,
@@ -596,6 +774,19 @@ export function analyzeTranscriptCache(
     contextComposition,
     topContextDeltas,
     recentTurns,
-    subagentBreakdown
+    subagentBreakdown,
+    cost: {
+      spentUsd: totalSpentUsd,
+      mainSpentUsd: mainCost.spentUsd,
+      subagentSpentUsd: roundUsd(subagentSpentUsd),
+      cacheSavedUsd: totalCacheSavedUsd,
+      mainCacheSavedUsd: mainCost.cacheSavedUsd,
+      subagentCacheSavedUsd: roundUsd(subagentCacheSavedUsd),
+      guardrailSavedUsd: 0,
+      savedTotalUsd: totalCacheSavedUsd,
+      hasFallbackPricing,
+      remoteFetchPending,
+      modelsUsedCount: modelsUsed.size
+    }
   };
 }

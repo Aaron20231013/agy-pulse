@@ -8,14 +8,15 @@
 
 1. **Preserve Prompt / KV-Cache Hit Rates** — keeps session prefixes deterministic, blocks isolated cold-cache idle wake-ups at high context, and warns against multimodal cache busting in long main sessions.
 2. **Stop Context Bloat Before It Enters the Window** — compacts verbose CLI output (`git diff`, test runners, builds), blocks blind reads on huge or generated files while returning free symbol outlines, deduplicates unchanged re-reads, and serves compact unified diffs when a previously read file changes.
-3. **Make Cache Health Visible at a Glance** — pairs a dark/light native popover side pane (with a two-row header toolbar, instant `EN / 中` language switch, and interactive 12-turn cache hit spectrum) with a native macOS frosted-glass Dynamic Island (`NSVisualEffectView`) and Windows WPF floating bar.
+3. **Make Cache Health & API Cost Visible at a Glance** — pairs a dark/light native popover side pane (with a two-row header toolbar, instant `EN / 中` language switch, live session API spend & savings in USD, and an interactive 20-turn cache hit spectrum) with a native macOS frosted-glass Dynamic Island (`NSVisualEffectView`) and Windows WPF floating bar.
 
 ## Highlights
 
 - **Zero Third-Party Dependencies**: pure ESM running on Node.js built-in `node:sqlite` (`^22.16.0 || >=24.0.0`).
 - **Bilingual UI (`EN / 中`)**: instant English / Chinese switching from the side pane toolbar or the floating island context menu, synced across both windows and persisted in `~/.agy-pulse/config.json` (defaults to `"auto"` based on system locale).
-- **Interactive 12-Turn Cache Spectrum**: click any bar in the side pane to inspect step index, hit rate, idle gap, cached/uncached split, and exact bust attribution (`ttl_expired`, `model_switch`, `prefix_change`, `context_reset`).
-- **Synced Session Lock**: lock the active conversation from either the side pane toolbar or the floating island right-click menu so parallel background sessions never hijack the monitor.
+- **Estimated API Spend & Total Savings (USD)**: sums per-turn cost across the full session (including turns before `/compact`, mid-session model switches, and child subagents) plus combined savings from KV-Cache hits and guardrail compaction. Known models resolve from the built-in pricing table with zero network delay; unrecognized new models trigger a non-blocking remote pricing lookup cached in `~/.agy-pulse/pricing-cache.json` (or override via `modelPricing` in `config.json`).
+- **Interactive 20-Turn Cache Spectrum**: click any bar in the side pane to inspect step index, model, hit rate, idle gap, cached/uncached split, and exact bust attribution (`ttl_expired`, `model_switch`, `prefix_change`, `context_reset`).
+- **Stable Multi-Session Following & Quick Switcher**: the floating island follows only genuine human-initiated activity (latest user message, side-pane activation, or manual selection) so parallel background tool loops never hijack the pill, and surfaces recent active sessions directly inside the hover card and context menu for one-click switching.
 - **Native Cross-Platform Dynamic Island**:
   - **macOS**: sleek `278×34` non-activating floating `NSPanel` backed by native `NSVisualEffectView` (`HUDWindow` dark glass & `Popover` light glass) with an exact rounded `maskImage` (zero corner artifacts), pointer-capture dragging, native hover auto-collapse, and optional Antigravity-only visibility.
   - **Windows**: translucent WPF pill bar (`296px`) with hover detail drawer, drag persistence, and bilingual right-click controls.
@@ -77,6 +78,8 @@ Example `~/.agy-pulse/config.json`:
 | `islandAutoLaunch` | `true` | Auto-launch native floating Dynamic Island with the sidecar. |
 | `islandHostOnly` | `true` | Show the floating island only while Google Antigravity is frontmost. |
 | `cacheTtlSec` | `null` | Fixed TTL in seconds (`>=30`), or `null` for automatic estimation from model profile & observed hits. |
+| `pricingAutoFetch` | `true` | Auto-fetch latest official/LiteLLM pricing JSON in the background when encountering an unrecognized model (`~/.agy-pulse/pricing-cache.json`). |
+| `modelPricing` | `{}` | Optional per-model USD/1M token overrides (`{ "model-key": { "in": 3, "out": 15, "cacheRead": 0.15 } }`). |
 | `sensitiveFileGuard` | `"off"` | Protection on `.env` / private keys / credential paths: `"off"`, `"warn"`, or `"deny"`. |
 | `idleWakeupGuard` | `"block"` | Guard against isolated cold-cache system wake-ups at `>=120k` tokens: `"off"`, `"warn"`, or `"block"`. |
 

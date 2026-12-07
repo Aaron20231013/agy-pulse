@@ -193,8 +193,9 @@
       white-space: nowrap;
     }
 
-    .lock-tag {
-      font-size: 10px;
+    .cost-tag {
+      font-size: 10.5px;
+      font-weight: 600;
       padding: 1px 6px;
       border-radius: 999px;
       background: oklch(1 0 0 / 0.09);
@@ -202,9 +203,74 @@
       flex-shrink: 0;
     }
 
-    .lock-tag.locked {
+    html[data-theme="light"] .cost-tag {
+      background: oklch(0.2 0.015 255 / 0.08);
+    }
+
+    .session-switcher {
+      display: flex;
+      gap: 4px;
+      padding-top: 4px;
+      border-top: 1px solid var(--border);
+    }
+
+    .session-switcher.hidden,
+    .menu-sessions.hidden {
+      display: none;
+    }
+
+    .sess-chip {
+      flex: 1;
+      min-width: 0;
+      height: 22px;
+      padding: 0 6px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: oklch(1 0 0 / 0.05);
+      color: var(--text-sub);
+      font-family: var(--font-sans);
+      font-size: 10px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 4px;
+      cursor: pointer;
+    }
+
+    html[data-theme="light"] .sess-chip {
+      background: oklch(0.2 0.015 255 / 0.05);
+    }
+
+    .sess-chip.active {
+      border-color: var(--jade);
       background: var(--jade-soft);
       color: var(--jade);
+      font-weight: 600;
+    }
+
+    .sess-chip-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .sess-chip-pct {
+      flex-shrink: 0;
+      opacity: 0.85;
+    }
+
+    .menu-sessions {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      padding-bottom: 4px;
+      margin-bottom: 4px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .menu button.active-sess {
+      color: var(--jade);
+      font-weight: 600;
     }
 
     .bar-track {
@@ -291,17 +357,18 @@
     <div class="detail">
       <div class="row">
         <span class="title" id="title">agy-pulse</span>
-        <span class="lock-tag" id="lock-tag">Auto</span>
+        <span class="cost-tag mono" id="cost-spent">≈ $0.00</span>
       </div>
       <div class="bar-track"><div class="bar-fill" id="bar"></div></div>
       <div class="row mono">
         <span class="sub-txt" id="turn">Waiting for turns</span>
-        <span class="sav-txt" id="saved">Saved 0</span>
+        <span class="sav-txt" id="saved">Saved $0.00</span>
       </div>
+      <div class="session-switcher hidden" id="session-switcher"></div>
     </div>
 
     <div class="menu" id="menu" role="menu">
-      <button type="button" id="m-lock">Lock current session</button>
+      <div class="menu-sessions hidden" id="menu-sessions"></div>
       <button type="button" id="m-host">Antigravity only: On</button>
       <button type="button" id="m-auto">Auto-launch: On</button>
       <button type="button" id="m-theme">Switch to light glass</button>
@@ -318,13 +385,9 @@
           htmlLang: "en",
           idle: "Idle",
           cold: "Cold",
-          auto: "Auto",
-          locked: "Locked",
           waiting: "Waiting for turns",
           turnFmt: (c, u) => `Hit ${c} / +${u}`,
           savedFmt: (s) => `Saved ${s}`,
-          mLock: "Lock current session",
-          mUnlock: "Unlock session",
           mHost: (on) => `Antigravity only: ${on ? "On" : "Off"}`,
           mAuto: (on) => `Auto-launch: ${on ? "On" : "Off"}`,
           mThemeLight: "Switch to light glass",
@@ -336,13 +399,9 @@
           htmlLang: "zh-CN",
           idle: "待机",
           cold: "已冷",
-          auto: "自动跟随",
-          locked: "已锁定",
           waiting: "等待对话数据",
           turnFmt: (c, u) => `命中 ${c} / +${u}`,
           savedFmt: (s) => `省 ${s}`,
-          mLock: "锁定当前会话",
-          mUnlock: "解除会话锁定",
           mHost: (on) => `仅在 Antigravity 内显示：${on ? "开" : "关"}`,
           mAuto: (on) => `随 Antigravity 自动启动：${on ? "开" : "关"}`,
           mThemeLight: "切换浅色毛玻璃",
@@ -361,6 +420,7 @@
       let menuOpen = false;
       let dragging = false;
       let activePointerId = null;
+      let visibleSessionCount = 0;
 
       function dict() {
         return I18N[locale] || I18N.en;
@@ -377,7 +437,16 @@
       function syncLayout() {
         islandEl.classList.toggle("expanded", hovered && !menuOpen);
         islandEl.classList.toggle("menu-open", menuOpen);
-        postNative({ type: "setHoverState", expanded: hovered && !menuOpen, menuOpen });
+        const expandedH = visibleSessionCount >= 2 ? 142 : 112;
+        const menuSessionsH = visibleSessionCount >= 2 ? visibleSessionCount * 29 + 9 : 0;
+        const menuH = 192 + menuSessionsH;
+        postNative({
+          type: "setHoverState",
+          expanded: hovered && !menuOpen,
+          menuOpen,
+          expandedH,
+          menuH
+        });
       }
 
       window.__pulseIslandHover = function (isIn) {
@@ -409,7 +478,7 @@
 
       islandEl.addEventListener("pointerdown", (e) => {
         if (e.button !== 0) return;
-        if (e.target && e.target.closest("#menu")) return;
+        if (e.target && (e.target.closest("#menu") || e.target.closest("#session-switcher"))) return;
         if (menuOpen) {
           menuOpen = false;
           syncLayout();
@@ -446,6 +515,74 @@
         if (v >= 1000000) return `${(v / 1000000).toFixed(1)}M`;
         if (v >= 1000) return `${(v / 1000).toFixed(1)}k`;
         return String(Math.round(v));
+      }
+
+      function fmtUsd(n) {
+        const v = Number(n || 0);
+        if (!Number.isFinite(v) || v <= 0) return "$0.00";
+        if (v < 0.01) return `$${v.toFixed(3)}`;
+        if (v < 100) return `$${v.toFixed(2)}`;
+        return `$${v.toFixed(1)}`;
+      }
+
+      function renderSessionSwitchers(st) {
+        const list = Array.isArray(st.recentSessions) ? st.recentSessions.slice(0, 3) : [];
+        const switcher = document.getElementById("session-switcher");
+        const menuSess = document.getElementById("menu-sessions");
+        const prevCount = visibleSessionCount;
+        visibleSessionCount = list.length >= 2 ? list.length : 0;
+
+        if (list.length < 2) {
+          switcher.classList.add("hidden");
+          switcher.textContent = "";
+          menuSess.classList.add("hidden");
+          menuSess.textContent = "";
+          if (prevCount !== visibleSessionCount && (hovered || menuOpen)) syncLayout();
+          return;
+        }
+
+        switcher.classList.remove("hidden");
+        switcher.textContent = "";
+        menuSess.classList.remove("hidden");
+        menuSess.textContent = "";
+
+        for (const s of list) {
+          const isCur = s.conversationId === st.conversationId;
+          const label = s.workspaceName || s.title || s.conversationId.slice(0, 6);
+          const fullLabel = s.workspaceName && s.title ? `${s.workspaceName} / ${s.title}` : label;
+
+          const chip = document.createElement("button");
+          chip.type = "button";
+          chip.className = `sess-chip${isCur ? " active" : ""}`;
+          chip.title = fullLabel;
+          const nameSpan = document.createElement("span");
+          nameSpan.className = "sess-chip-name";
+          nameSpan.textContent = label;
+          const pctSpan = document.createElement("span");
+          pctSpan.className = "sess-chip-pct mono";
+          pctSpan.textContent = `${Math.round(s.usagePct || 0)}%`;
+          chip.appendChild(nameSpan);
+          chip.appendChild(pctSpan);
+          chip.addEventListener("click", (e) => {
+            e.stopPropagation();
+            if (!isCur) sendAction({ action: "selectConversation", conversationId: s.conversationId });
+          });
+          switcher.appendChild(chip);
+
+          const mBtn = document.createElement("button");
+          mBtn.type = "button";
+          mBtn.className = isCur ? "active-sess" : "";
+          mBtn.title = fullLabel;
+          mBtn.textContent = `${isCur ? "✓ " : ""}${fullLabel} (${Math.round(s.usagePct || 0)}%)`;
+          mBtn.addEventListener("click", () => {
+            menuOpen = false;
+            syncLayout();
+            if (!isCur) sendAction({ action: "selectConversation", conversationId: s.conversationId });
+          });
+          menuSess.appendChild(mBtn);
+        }
+
+        if (prevCount !== visibleSessionCount && (hovered || menuOpen)) syncLayout();
       }
 
       function fmtSec(sec) {
@@ -502,18 +639,21 @@
         const title = st.workspaceName && st.title ? `${st.workspaceName} / ${st.title}` : st.title || "agy-pulse";
         document.getElementById("title").textContent = title;
 
-        const lockTag = document.getElementById("lock-tag");
-        lockTag.textContent = st.sessionLocked ? d.locked : d.auto;
-        lockTag.classList.toggle("locked", Boolean(st.sessionLocked));
+        const spentUsd = Number(st.cost?.spentUsd || 0);
+        const savedUsd = Number(st.cost?.savedTotalUsd || 0);
+        document.getElementById("cost-spent").textContent = `≈ ${fmtUsd(spentUsd)}`;
 
         document.getElementById("bar").style.width = `${Math.min(100, Math.max(0, Number(st.usagePct || 0)))}%`;
         document.getElementById("turn").textContent =
           st.turnCount > 0
             ? d.turnFmt(fmtTok(st.lastTurnCachedTokens), fmtTok(st.lastTurnUncachedTokens))
             : d.waiting;
-        document.getElementById("saved").textContent = d.savedFmt(fmtTok(st.savings?.session?.estSavedTokens || 0));
+        document.getElementById("saved").textContent = d.savedFmt(
+          savedUsd > 0 ? fmtUsd(savedUsd) : fmtTok(st.savings?.session?.estSavedTokens || 0)
+        );
 
-        document.getElementById("m-lock").textContent = st.sessionLocked ? d.mUnlock : d.mLock;
+        renderSessionSwitchers(st);
+
         document.getElementById("m-host").textContent = d.mHost(Boolean(st.island?.hostOnly));
         document.getElementById("m-auto").textContent = d.mAuto(Boolean(st.island?.autoLaunch));
         document.getElementById("m-theme").textContent = theme === "dark" ? d.mThemeLight : d.mThemeDark;
@@ -534,14 +674,6 @@
           }
         } catch {}
       }
-
-      document.getElementById("m-lock").addEventListener("click", () => {
-        if (!latest) return;
-        const nextId = latest.sessionLocked ? "" : latest.conversationId || "";
-        menuOpen = false;
-        syncLayout();
-        sendAction({ action: "setLock", conversationId: nextId });
-      });
 
       document.getElementById("m-host").addEventListener("click", () => {
         if (!latest) return;

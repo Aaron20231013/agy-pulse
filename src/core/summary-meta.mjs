@@ -221,3 +221,99 @@ export function listChildConversationIds(parentConvId, { env = process.env } = {
   }
   return [...children];
 }
+
+function parseSqlDateMs(raw) {
+  if (!raw || typeof raw !== "string") return 0;
+  const s = raw.trim();
+  if (!s || s.startsWith("0001-01-01")) return 0;
+  const iso = s.includes("T") ? s : s.replace(" ", "T");
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) && ms > 0 ? ms : 0;
+}
+
+/**
+ * Lists recent main (non-subagent) conversations that have a local transcript.jsonl,
+ * ordered by latest genuine user input time (falling back to last modified time).
+ */
+export function listRecentMainConversations({ limit = 6, env = process.env } = {}) {
+  const root = resolveAntigravityRoot(env);
+  const brainDir = path.join(root, "brain");
+  const maxItems = Math.max(1, Math.min(20, Number(limit) || 6));
+  const items = [];
+  const seen = new Set();
+
+  const db = openSummariesDb(root);
+  if (db) {
+    try {
+      const rows = db
+        .prepare(
+          `SELECT conversation_id, title, workspace_uris, status, last_modified_time, last_user_input_time
+           FROM conversation_summaries
+           WHERE (parent_conversation_id IS NULL OR parent_conversation_id = '')
+             AND COALESCE(nesting_depth, 0) = 0
+             AND COALESCE(killed, 0) = 0
+           ORDER BY last_user_input_time DESC, last_modified_time DESC
+           LIMIT ?`
+        )
+        .all(maxItems * 4);
+      for (const row of rows) {
+        const id = String(row.conversation_id || "").trim();
+        if (!id || seen.has(id)) continue;
+        const tPath = path.join(brainDir, id, ".system_generated", "logs", "transcript.jsonl");
+        if (!fs.existsSync(tPath)) continue;
+        const head = detectSubagentFromTranscriptHead(tPath);
+        if (head.isSubagent) continue;
+        seen.add(id);
+        const wsPath = decodeWorkspaceUri(String(row.workspace_uris || ""));
+        let title = String(row.title || "").trim();
+        if (!title) title = readPbtxtTitle(root, id);
+        items.push({
+          conversationId: id,
+          title,
+          workspacePath: wsPath,
+          workspaceName: wsPath ? path.basename(wsPath) : "",
+          status: String(row.status || ""),
+          lastUserInputAtMs: parseSqlDateMs(String(row.last_user_input_time || "")),
+          lastModifiedAtMs: parseSqlDateMs(String(row.last_modified_time || "")),
+          transcriptPath: tPath
+        });
+        if (items.length >= maxItems) break;
+      }
+    } catch {
+    } finally {
+      try {
+        db.close();
+      } catch {}
+    }
+  }
+
+  if (items.length > 0) return items;
+
+  // Fallback when conversation_summaries.db is absent (e.g., isolated sandboxes)
+  if (!fs.existsSync(brainDir)) return [];
+  const scanned = [];
+  try {
+    const entries = fs.readdirSync(brainDir, { withFileTypes: true });
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue;
+      const tPath = path.join(brainDir, ent.name, ".system_generated", "logs", "transcript.jsonl");
+      try {
+        const st = fs.statSync(tPath);
+        const head = detectSubagentFromTranscriptHead(tPath);
+        if (head.isSubagent) continue;
+        scanned.push({
+          conversationId: ent.name,
+          title: readPbtxtTitle(root, ent.name),
+          workspacePath: "",
+          workspaceName: "",
+          status: "",
+          lastUserInputAtMs: 0,
+          lastModifiedAtMs: st.mtimeMs,
+          transcriptPath: tPath
+        });
+      } catch {}
+    }
+  } catch {}
+  scanned.sort((a, b) => b.lastModifiedAtMs - a.lastModifiedAtMs);
+  return scanned.slice(0, maxItems);
+}

@@ -8,14 +8,15 @@
 
 1. **守住 Prompt / KV-Cache 命中率**：保持会话前缀稳定，在高上下文空闲超时后拦截孤立的系统后台唤醒，并在长主会话中避免非必要的多模态图片读破坏缓存。
 2. **在进入上下文前拦截膨胀**：自动压缩冗长终端输出（`git diff`、测试与构建日志），拦截大文件/锁文件盲读并免费返回符号大纲，支持同会话未改文件读去重（State-2）与修改后紧凑差异读（State-3）。
-3. **让缓存健康度一眼可见**：侧边栏采用原生系统浮层风格，配备双行顶栏、一键 **英/中（EN / 中）切换** 与可点击的 **近 12 轮缓存检视谱**；桌面悬浮条在 macOS 下基于原生 `NSVisualEffectView` 呈现毛玻璃药丸灵动岛，在 Windows 下提供半透明 WPF 悬浮药丸。
+3. **让缓存健康度与 API 成本一眼可见**：侧边栏采用原生系统浮层风格，配备双行顶栏、一键 **英/中（EN / 中）切换**、**API 已用与已省金额估算（美元）** 与可点击的 **近 20 轮缓存检视谱**；桌面悬浮条在 macOS 下基于原生 `NSVisualEffectView` 呈现毛玻璃药丸灵动岛，在 Windows 下提供半透明 WPF 悬浮药丸。
 
 ## 核心特性
 
 - **零第三方依赖**：纯 ESM + Node.js 内置 `node:sqlite`（支持 `^22.16.0 || >=24.0.0`）。
 - **英中双语实时切换（`EN / 中`）**：可在侧边栏第二行控制栏或灵动岛右键菜单一键切换英文 / 中文，侧边栏与桌面浮窗实时同步并持久化至 `~/.agy-pulse/config.json`（默认 `"auto"` 跟随系统语言）。
-- **交互式 12 轮缓存检视谱**：点击任意轮次柱条即可固定检视步号、命中率、间隔秒数、命中/新增拆分及精确失效归因（`ttl_expired`、`model_switch`、`prefix_change`、`context_reset`）。
-- **侧边栏与灵动岛联动会话锁**：一键锁定当前关注的主会话，并行运行多任务时后台工具循环不会抢占监控焦点。
+- **全会话 API 费用与总节省估算（美元）**：跨 `/compact` 与中途模型切换逐轮累计总花费（自动并入子代理消耗），并汇总展示 **KV-Cache 命中省下的金额 + 护栏压缩省下的金额**。项目内已收录模型零网络延迟直接命中内置价目表；遇到未收录新模型时后台异步查询最新公开价目表并缓存至 `~/.agy-pulse/pricing-cache.json`（亦可在 `config.json` 用 `modelPricing` 自定义覆盖）。
+- **交互式 20 轮缓存检视谱**：点击任意轮次柱条即可固定检视步号、模型、命中率、间隔秒数、命中/新增拆分及精确失效归因（`ttl_expired`、`model_switch`、`prefix_change`、`context_reset`）。
+- **稳定多会话跟随与灵动岛快速切换**：灵动岛仅跟随人类主动动作（最新发送消息、侧边栏切换或灵动岛点选），并行后台工具循环绝不抢占焦点；同时在灵动岛悬停卡片与右键菜单内提供最近活跃会话列表，一键切换查看。
 - **跨平台原生灵动岛**：
   - **macOS**：精致 `278×34` 非抢焦点浮动 `NSPanel` + 原生 `NSVisualEffectView` 实时毛玻璃（`HUDWindow` 暗黑 / `Popover` 浅色），通过精确圆角 `maskImage` 消除四角残影，支持平滑拖拽记忆位置、原生指针防粘连自动折叠及“仅在 Antigravity 内显示”。
   - **Windows**：半透明 WPF 悬浮药丸（`296px`），支持悬停详情抽屉、拖拽记忆与双语右键菜单。
@@ -77,6 +78,8 @@ node src/cli/install.mjs uninstall --purge
 | `islandAutoLaunch` | `true` | 是否随侧边栏自动启动桌面灵动岛。 |
 | `islandHostOnly` | `true` | 是否仅在 Google Antigravity 处于前台时显示灵动岛。 |
 | `cacheTtlSec` | `null` | 固定 TTL 秒数（`>=30`），或设为 `null` 按模型档案与真实命中样本自动估算。 |
+| `pricingAutoFetch` | `true` | 遇到项目内未收录的新模型时，是否后台自动查询最新公开价目表并缓存到 `~/.agy-pulse/pricing-cache.json`。 |
+| `modelPricing` | `{}` | 可选的自定义单价覆盖（每百万 Token 美元，如 `{ "model-key": { "in": 3, "out": 15, "cacheRead": 0.15 } }`）。 |
 | `sensitiveFileGuard` | `"off"` | 对 `.env`、私钥与凭据路径的读保护：`"off"`、`"warn"`、`"deny"`。 |
 | `idleWakeupGuard` | `"block"` | 高上下文（`>=120k`）冷缓存状态下的孤立系统唤醒保护：`"off"`、`"warn"`、`"block"`。 |
 

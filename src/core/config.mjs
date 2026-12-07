@@ -35,6 +35,9 @@ export const CONFIG_DEFAULTS = Object.freeze({
   themeMode: "dark",
   locale: "auto",
   cacheTtlSec: null,
+  pricingAutoFetch: true,
+  pricingUrl: "",
+  modelPricing: Object.freeze({}),
   diagLog: true,
   diagLogMaxBytes: 2 * 1024 * 1024,
   exemptExtensions: Object.freeze([]),
@@ -74,6 +77,8 @@ const FIELD_SPECS = Object.freeze({
   themeMode: { env: "AGY_PULSE_THEME_MODE", type: "enum", values: ["dark", "light", "auto"] },
   locale: { env: "AGY_PULSE_LOCALE", type: "enum", values: ["auto", "en", "zh"] },
   cacheTtlSec: { env: "AGY_PULSE_CACHE_TTL_SEC", type: "nullable_int", min: 30, max: 86400 },
+  pricingAutoFetch: { env: "AGY_PULSE_PRICING_AUTO_FETCH", type: "bool" },
+  pricingUrl: { env: "AGY_PULSE_PRICING_URL", type: "string" },
   diagLog: { env: "AGY_PULSE_DIAG_LOG", type: "bool" },
   diagLogMaxBytes: { env: "AGY_PULSE_DIAG_LOG_MAX_BYTES", type: "int", min: 65536, max: 20971520 }
 });
@@ -194,7 +199,8 @@ export function getEffectiveConfig(env = process.env) {
   const cfg = {
     ...CONFIG_DEFAULTS,
     exemptExtensions: [],
-    exemptPaths: []
+    exemptPaths: [],
+    modelPricing: {}
   };
 
   for (const [key, spec] of Object.entries(FIELD_SPECS)) {
@@ -215,6 +221,10 @@ export function getEffectiveConfig(env = process.env) {
         .filter((x) => typeof x === "string" && x.trim())
         .map((x) => x.trim());
     }
+  }
+
+  if (fileData.modelPricing && typeof fileData.modelPricing === "object" && !Array.isArray(fileData.modelPricing)) {
+    cfg.modelPricing = { ...fileData.modelPricing };
   }
 
   return cfg;

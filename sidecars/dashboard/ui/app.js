@@ -4,18 +4,16 @@
       htmlLang: "en",
       shellAria: "agy-pulse context and cache monitor",
       toolbarAria: "Monitor controls",
-      groupSessionAria: "Session and overlay",
+      groupSessionAria: "Overlay control",
       groupPrefsAria: "Appearance and language",
       groupLangAria: "Language",
       metricsAria: "Core metrics",
-      inspectorAria: "12-turn cache spectrum",
-      spectrumAria: "Recent 12 turns cache hit bars",
+      costAria: "Estimated API cost and savings",
+      inspectorAria: "20-turn cache spectrum",
+      spectrumAria: "Recent 20 turns cache hit bars",
       detailsAria: "Breakdown and savings details",
       waitingModel: "waiting",
       waitingSession: "Waiting for Antigravity session…",
-      lockAuto: "Auto Follow",
-      lockLocked: "Locked",
-      lockTitle: "Follow active side pane only (ignores background tasks); click to hard-lock this session",
       islandLabel: "Island",
       islandTitle: "Toggle desktop frosted-glass Dynamic Island",
       islandUnsupportedTitle: "Native floating island is available on macOS and Windows",
@@ -24,6 +22,12 @@
       themeTitle: "Switch dark / light frosted glass",
       ctxLabel: "Context Window",
       hitLabel: "Cache Hit Rate",
+      costSpentLabel: "API Spent",
+      costSavedLabel: "Total Saved",
+      costSubSession: "Session total",
+      costSubWithSub: (sub) => `Incl. subagents ${sub}`,
+      costSubFetching: "Fetching latest model price…",
+      costSavedSplit: (c, g) => `Cache ${c} + Guard ${g}`,
       wmNormal: "Normal",
       wmWarn: "Warn",
       wmCritical: "High",
@@ -35,7 +39,7 @@
       ttlAuto: "Auto",
       ttlIdleFmt: (src) => `Idle · ${src} TTL`,
       expired: "Expired",
-      spectrumTitle: "12-Turn Cache Spectrum",
+      spectrumTitle: "20-Turn Cache Spectrum",
       bustSummary: (n) => (n === 1 ? "1 bust" : `${n} busts`),
       axisOlder: "Older",
       axisMid: "Mid",
@@ -50,12 +54,16 @@
       cacheMiss: "Cache miss",
       hitNewFmt: (c, u) => `Hit ${c} / New ${u}`,
       tabBloat: "Breakdown & Top 3 Bloat",
-      tabSavings: (tok) => `Saved ${tok}`,
+      tabSavingsUsd: (usd) => `Saved ${usd}`,
+      tabSavingsTok: (tok) => `Saved ${tok}`,
       comp: { file: "Files", terminal: "Terminal", search: "Search", dialogue: "Dialogue", other: "Other" },
       emptyBloat: "No major single-turn bloat yet",
       subagents: "Subagent Sessions",
-      savSession: "This Session",
-      savLifetime: "Lifetime Saved",
+      savCacheLabel: "Cache Reuse Saved",
+      savCacheSubMain: "KV-Cache hits",
+      savCacheSubWithSub: (sub) => `Incl. subagents ${sub}`,
+      savGuardLabel: "Guardrails Saved",
+      savGuardSub: (sessTok, lifeTok) => `${sessTok} tok · Life ${lifeTok}`,
       emptySavings: "No guardrails triggered in this session yet",
       footMeta: (turns, comp) => `${turns} ${turns === 1 ? "turn" : "turns"} · ${comp} ${comp === 1 ? "compaction" : "compactions"}`,
       islandRunning: "Island active",
@@ -85,18 +93,16 @@
       htmlLang: "zh-CN",
       shellAria: "agy-pulse 上下文与缓存监控面板",
       toolbarAria: "面板控制栏",
-      groupSessionAria: "会话与浮窗",
+      groupSessionAria: "浮窗控制",
       groupPrefsAria: "外观与语言",
       groupLangAria: "语言切换",
       metricsAria: "核心读数",
-      inspectorAria: "近 12 轮缓存检视谱",
-      spectrumAria: "近 12 轮缓存命中柱谱",
+      costAria: "API 费用与节省估算",
+      inspectorAria: "近 20 轮缓存检视谱",
+      spectrumAria: "近 20 轮缓存命中柱谱",
       detailsAria: "构成与节省明细",
       waitingModel: "等待中",
       waitingSession: "等待 Antigravity 会话…",
-      lockAuto: "自动跟随",
-      lockLocked: "已锁定",
-      lockTitle: "默认仅跟随当前打开的侧边栏（屏蔽后台任务跳动）；点击可强锁当前会话",
       islandLabel: "灵动岛",
       islandTitle: "开启/关闭桌面毛玻璃灵动岛",
       islandUnsupportedTitle: "原生桌面灵动岛仅支持 macOS 与 Windows",
@@ -105,6 +111,12 @@
       themeTitle: "切换暗黑/浅色毛玻璃",
       ctxLabel: "当前上下文",
       hitLabel: "缓存总命中",
+      costSpentLabel: "API 已用",
+      costSavedLabel: "本次已省",
+      costSubSession: "本次会话累计",
+      costSubWithSub: (sub) => `含子代理 ${sub}`,
+      costSubFetching: "正在查询最新官方定价…",
+      costSavedSplit: (c, g) => `缓存 ${c} + 护栏 ${g}`,
       wmNormal: "正常",
       wmWarn: "注意",
       wmCritical: "偏高",
@@ -116,7 +128,7 @@
       ttlAuto: "自动",
       ttlIdleFmt: (src) => `待机 · ${src}TTL`,
       expired: "已过期",
-      spectrumTitle: "近 12 轮缓存检视谱",
+      spectrumTitle: "近 20 轮缓存检视谱",
       bustSummary: (n) => `失效 ${n} 次`,
       axisOlder: "较早",
       axisMid: "中间",
@@ -131,12 +143,16 @@
       cacheMiss: "缓存未命中",
       hitNewFmt: (c, u) => `命中 ${c} / 新增 ${u}`,
       tabBloat: "构成与膨胀 Top 3",
-      tabSavings: (tok) => `本次已省 ${tok}`,
+      tabSavingsUsd: (usd) => `本次已省 ${usd}`,
+      tabSavingsTok: (tok) => `本次已省 ${tok}`,
       comp: { file: "文件", terminal: "终端", search: "搜索", dialogue: "对话", other: "其他" },
       emptyBloat: "暂无明显单步膨胀",
       subagents: "子代理会话",
-      savSession: "本次会话节省",
-      savLifetime: "累计总节省",
+      savCacheLabel: "缓存复用已省",
+      savCacheSubMain: "KV-Cache 命中抵扣",
+      savCacheSubWithSub: (sub) => `含子代理 ${sub}`,
+      savGuardLabel: "护栏拦截已省",
+      savGuardSub: (sessTok, lifeTok) => `${sessTok} tok · 累计 ${lifeTok}`,
       emptySavings: "本次会话尚未触发护栏拦截",
       footMeta: (turns, comp) => `${turns} 轮 · 压缩 ${comp} 次`,
       islandRunning: "灵动岛运行中",
@@ -195,6 +211,14 @@
     return String(Math.round(v));
   }
 
+  function fmtUsd(n) {
+    const v = Number(n || 0);
+    if (!Number.isFinite(v) || v <= 0) return "$0.00";
+    if (v < 0.01) return `$${v.toFixed(3)}`;
+    if (v < 100) return `$${v.toFixed(2)}`;
+    return `$${v.toFixed(1)}`;
+  }
+
   function fmtSec(sec) {
     const s = Math.max(0, Math.round(Number(sec || 0)));
     if (s <= 0) return t().expired;
@@ -219,19 +243,21 @@
     document.getElementById("tb-group-prefs").setAttribute("aria-label", dict.groupPrefsAria);
     document.getElementById("tb-group-lang").setAttribute("aria-label", dict.groupLangAria);
     document.getElementById("sec-metrics").setAttribute("aria-label", dict.metricsAria);
+    document.getElementById("sec-cost").setAttribute("aria-label", dict.costAria);
     document.getElementById("sec-inspector").setAttribute("aria-label", dict.inspectorAria);
     document.getElementById("spectrum").setAttribute("aria-label", dict.spectrumAria);
     document.getElementById("sec-details").setAttribute("aria-label", dict.detailsAria);
 
     document.getElementById("lbl-ctx").textContent = dict.ctxLabel;
     document.getElementById("lbl-hit").textContent = dict.hitLabel;
+    document.getElementById("lbl-cost-spent").textContent = dict.costSpentLabel;
+    document.getElementById("lbl-cost-saved").textContent = dict.costSavedLabel;
     document.getElementById("lbl-spectrum").textContent = dict.spectrumTitle;
     document.getElementById("tab-bloat-label").textContent = dict.tabBloat;
     document.getElementById("lbl-subagents").textContent = dict.subagents;
-    document.getElementById("lbl-sav-session").textContent = dict.savSession;
-    document.getElementById("lbl-sav-lifetime").textContent = dict.savLifetime;
+    document.getElementById("lbl-sav-cache").textContent = dict.savCacheLabel;
+    document.getElementById("lbl-sav-guard").textContent = dict.savGuardLabel;
 
-    document.getElementById("btn-lock").title = dict.lockTitle;
     document.getElementById("btn-theme").title = dict.themeTitle;
 
     document.getElementById("btn-lang-en").setAttribute("aria-pressed", currentLocale === "en" ? "true" : "false");
@@ -281,6 +307,7 @@
       parts.push(dict.warmReuse);
     }
     parts.push(dict.hitNewFmt(fmtTok(turn.cachedTokens), fmtTok(turn.uncachedTokens)));
+    if (turn.model) parts.push(turn.model);
     if (turn.toolSummary) parts.push(turn.toolSummary);
     causeEl.textContent = parts.join(" · ");
   }
@@ -289,10 +316,11 @@
     const dict = t();
     const container = document.getElementById("spectrum");
     container.textContent = "";
-    const list = Array.isArray(turns) ? turns.slice(-12) : [];
+    const SLOTS = 20;
+    const list = Array.isArray(turns) ? turns.slice(-SLOTS) : [];
 
     if (list.length === 0) {
-      for (let i = 0; i < 12; i++) {
+      for (let i = 0; i < SLOTS; i++) {
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "spec-col empty";
@@ -318,7 +346,7 @@
       selectedStepIndex = list[list.length - 1].stepIndex;
     }
 
-    const padCount = Math.max(0, 12 - list.length);
+    const padCount = Math.max(0, SLOTS - list.length);
     for (let p = 0; p < padCount; p++) {
       const btn = document.createElement("button");
       btn.type = "button";
@@ -457,10 +485,6 @@
     convEl.textContent = convTitle;
     convEl.title = convTitle;
 
-    const btnLock = document.getElementById("btn-lock");
-    btnLock.textContent = st.sessionLocked ? dict.lockLocked : dict.lockAuto;
-    btnLock.setAttribute("aria-pressed", st.sessionLocked ? "true" : "false");
-
     const btnIsland = document.getElementById("btn-island");
     btnIsland.textContent = dict.islandLabel;
     btnIsland.setAttribute("aria-pressed", st.island?.running ? "true" : "false");
@@ -501,6 +525,28 @@
     document.getElementById("pop-ttl").textContent =
       st.turnCount > 0 ? `${ttlPrefix} ${fmtSec(st.ttlRemainingSec)} · ${ttlSrc}` : dict.ttlIdleFmt(ttlSrc);
 
+    // Cost strip (total spent across all models + subagents; total saved = cache reuse + guardrails)
+    const cost = st.cost || {};
+    const spentUsd = Number(cost.spentUsd || 0);
+    const subSpentUsd = Number(cost.subagentSpentUsd || 0);
+    const savedTotalUsd = Number(cost.savedTotalUsd || 0);
+    const cacheSavedUsd = Number(cost.cacheSavedUsd || 0);
+    const subCacheSavedUsd = Number(cost.subagentCacheSavedUsd || 0);
+    const guardSavedUsd = Number(cost.guardrailSavedUsd || 0);
+
+    document.getElementById("pop-cost-spent").textContent = `≈ ${fmtUsd(spentUsd)}`;
+    document.getElementById("pop-cost-spent-sub").textContent = cost.remoteFetchPending
+      ? dict.costSubFetching
+      : subSpentUsd > 0
+        ? dict.costSubWithSub(fmtUsd(subSpentUsd))
+        : dict.costSubSession;
+
+    document.getElementById("pop-cost-saved").textContent = `≈ ${fmtUsd(savedTotalUsd)}`;
+    document.getElementById("pop-cost-saved-sub").textContent = dict.costSavedSplit(
+      fmtUsd(cacheSavedUsd),
+      fmtUsd(guardSavedUsd)
+    );
+
     // Spectrum
     document.getElementById("insp-summary").textContent = dict.bustSummary(st.bustCount || 0);
     renderSpectrum(st.recentTurns || []);
@@ -521,7 +567,11 @@
       subWrap.classList.remove("hidden");
       renderRowList(
         document.getElementById("subagent-list"),
-        subs.map((s) => ({ label: s.title, value: fmtTok(s.latestContextTokens), tone: "" })),
+        subs.map((s) => ({
+          label: s.title,
+          value: Number(s.spentUsd || 0) > 0 ? `${fmtTok(s.latestContextTokens)} · ${fmtUsd(s.spentUsd)}` : fmtTok(s.latestContextTokens),
+          tone: ""
+        })),
         ""
       );
     } else {
@@ -531,9 +581,13 @@
     // Savings
     const sessTok = Number(st.savings?.session?.estSavedTokens || 0);
     const lifeTok = Number(st.savings?.lifetime?.estSavedTokens || 0);
-    document.getElementById("tab-savings-label").textContent = dict.tabSavings(fmtTok(sessTok));
-    document.getElementById("sav-session").textContent = `${fmtTok(sessTok)} tok`;
-    document.getElementById("sav-lifetime").textContent = `${fmtTok(lifeTok)} tok`;
+    document.getElementById("tab-savings-label").textContent =
+      savedTotalUsd > 0 ? dict.tabSavingsUsd(fmtUsd(savedTotalUsd)) : dict.tabSavingsTok(fmtTok(sessTok));
+    document.getElementById("sav-cache-usd").textContent = `≈ ${fmtUsd(cacheSavedUsd)}`;
+    document.getElementById("sav-cache-sub").textContent =
+      subCacheSavedUsd > 0 ? dict.savCacheSubWithSub(fmtUsd(subCacheSavedUsd)) : dict.savCacheSubMain;
+    document.getElementById("sav-guard-usd").textContent = `≈ ${fmtUsd(guardSavedUsd)}`;
+    document.getElementById("sav-guard-sub").textContent = dict.savGuardSub(fmtTok(sessTok), fmtTok(lifeTok));
 
     const byKind = st.savings?.session?.byKind || {};
     const savRows = Object.entries(byKind)
@@ -633,12 +687,6 @@
   })();
 
   // Bind Controls
-  document.getElementById("btn-lock").addEventListener("click", () => {
-    if (!latestStatus) return;
-    const nextConv = latestStatus.sessionLocked ? "" : latestStatus.conversationId || "";
-    postIsland({ action: "setLock", conversationId: nextConv });
-  });
-
   document.getElementById("btn-island").addEventListener("click", (e) => {
     if (e.currentTarget.getAttribute("aria-disabled") === "true") return;
     if (!latestStatus) return;

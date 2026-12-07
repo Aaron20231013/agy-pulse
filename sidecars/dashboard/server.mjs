@@ -4,11 +4,16 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { analyzeTranscriptCache, findTranscriptForConversation } from "../../src/core/cache-analyzer.mjs";
+import {
+  analyzeTranscriptCache,
+  findTranscriptForConversation,
+  summarizeConversationBrief
+} from "../../src/core/cache-analyzer.mjs";
 import { getDataDir, getEffectiveConfig, resolveEffectiveLocale, updateConfigFile } from "../../src/core/config.mjs";
 import { logDiag, logDiagError } from "../../src/core/diag-log.mjs";
+import { computeInputTokensCostUsd, resolveModelPricing } from "../../src/core/pricing.mjs";
 import { StateStore } from "../../src/core/state-db.mjs";
-import { listChildConversationIds } from "../../src/core/summary-meta.mjs";
+import { listChildConversationIds, listRecentMainConversations } from "../../src/core/summary-meta.mjs";
 import { IslandLauncher } from "./island-launcher.mjs";
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -129,16 +134,26 @@ export function createDashboardController({ dataDir = null, env = process.env, i
     store.setMeta("island_panel_signal_ms", Number.isFinite(signalAtMs) ? Math.floor(signalAtMs) : 0);
   }
 
-  function resolveTargetConversation(reqData = {}) {
-    const lockedConv = String(store.getMeta("locked_conv", "") || "").trim();
+  function getManualSelectionState() {
+    return {
+      convId: String(store.getMeta("island_manual_conv", "") || "").trim(),
+      atMs: Number(store.getMeta("island_manual_at_ms", 0) || 0)
+    };
+  }
+
+  function setManualSelectionState(convId, atMs) {
+    store.setMeta("island_manual_conv", String(convId || "").trim());
+    store.setMeta("island_manual_at_ms", Number.isFinite(atMs) ? Math.floor(atMs) : 0);
+  }
+
+  function resolveTargetConversation(reqData = {}, recentMain = []) {
     const reqConv = typeof reqData.conversationId === "string" ? reqData.conversationId.trim() : "";
     const isFocused = Boolean(reqData.focused);
     const isVisible = Boolean(reqData.visible);
     const rawSignal = Number(reqData.signalAtMs || 0);
     const hasExplicitSignal = Number.isFinite(rawSignal) && rawSignal > 0;
 
-    // Update persistent side-pane binding ONLY on genuinely newer foreground/tab transitions.
-    // No timeout fallback: background PreInvocation/SessionStart hooks never hijack the floating island.
+    // Record side-pane active signal ONLY on genuinely newer foreground/tab transitions.
     if (reqConv && (isFocused || isVisible)) {
       const cur = getPinnedPanelState();
       const effectiveSignal = hasExplicitSignal ? rawSignal : isFocused ? Date.now() : 0;
@@ -151,52 +166,109 @@ export function createDashboardController({ dataDir = null, env = process.env, i
       }
     }
 
-    // 1. Explicit manual lock wins for both side pane & floating island
-    if (lockedConv) {
-      const lockedFound = findTranscriptForConversation(lockedConv, { exactOnly: true, env: effectiveEnv });
-      if (lockedFound) {
-        return { found: lockedFound, sessionLocked: true, lockedConv };
-      }
-      // Clear dangling lock if transcript was deleted
-      store.setMeta("locked_conv", "");
-    }
-
-    // 2. Explicit conversationId from side pane always reflects that pane's own conversation
+    // 1. Explicit conversationId from side pane always reflects that pane's own conversation
     if (reqConv) {
       const exact = findTranscriptForConversation(reqConv, { exactOnly: true, env: effectiveEnv });
-      if (exact) return { found: exact, sessionLocked: false, lockedConv: "" };
+      if (exact) return { found: exact };
     }
 
-    // 3. Persistent side-pane binding for floating island (never expires back to background tasks)
+    // 2. Floating island: compete strictly among genuine human-initiated signals
+    //    (latest user message, side-pane activation, or manual click in the island).
+    //    Background tool loops never advance any of these timestamps -> zero ping-pong jumping.
+    const candidates = [];
+
+    const manual = getManualSelectionState();
+    if (manual.convId && manual.atMs > 0) {
+      candidates.push({ convId: manual.convId, tsMs: manual.atMs, kind: "manual" });
+    }
+
     const pinned = getPinnedPanelState();
-    if (pinned.convId) {
-      const pinnedFound = findTranscriptForConversation(pinned.convId, { exactOnly: true, env: effectiveEnv });
-      if (pinnedFound) {
-        return { found: pinnedFound, sessionLocked: false, lockedConv: "" };
-      }
-      setPinnedPanelState("", 0);
+    if (pinned.convId && pinned.signalAtMs > 0) {
+      candidates.push({ convId: pinned.convId, tsMs: pinned.signalAtMs, kind: "panel" });
     }
 
-    // 4. Cold-start ONLY (when no side pane has ever bound yet): pick once and pin with signalAtMs=0
-    // so background tasks still cannot jump the island, while opening any side pane takes over cleanly.
-    const lastActive = String(store.getMeta("last_active_conv", "") || "").trim();
-    let initialFound = null;
-    if (lastActive) {
-      initialFound = findTranscriptForConversation(lastActive, { exactOnly: true, env: effectiveEnv });
+    const hookActiveConv = String(store.getMeta("last_active_conv", "") || "").trim();
+    const hookActiveUserMs = Number(store.getMeta("last_active_user_at_ms", 0) || 0);
+    if (hookActiveConv && hookActiveUserMs > 0) {
+      candidates.push({ convId: hookActiveConv, tsMs: hookActiveUserMs, kind: "hook_user" });
     }
-    if (!initialFound) {
-      initialFound = findTranscriptForConversation("", { exactOnly: false, env: effectiveEnv });
+
+    // Also inspect summaries DB latest human input time across main conversations
+    let newestSummaryUser = null;
+    for (const item of recentMain) {
+      if (item.lastUserInputAtMs > 0 && (!newestSummaryUser || item.lastUserInputAtMs > newestSummaryUser.lastUserInputAtMs)) {
+        newestSummaryUser = item;
+      }
     }
-    if (initialFound?.conversationId) {
-      setPinnedPanelState(initialFound.conversationId, 0);
+    if (newestSummaryUser) {
+      candidates.push({
+        convId: newestSummaryUser.conversationId,
+        tsMs: newestSummaryUser.lastUserInputAtMs,
+        kind: "summary_user"
+      });
     }
-    return { found: initialFound, sessionLocked: false, lockedConv: "" };
+
+    candidates.sort((a, b) => b.tsMs - a.tsMs);
+    for (const cand of candidates) {
+      const hit = findTranscriptForConversation(cand.convId, { exactOnly: true, env: effectiveEnv });
+      if (hit) return { found: hit };
+    }
+
+    // 3. Cold-start fallback when no human timestamp exists yet
+    if (hookActiveConv) {
+      const exact = findTranscriptForConversation(hookActiveConv, { exactOnly: true, env: effectiveEnv });
+      if (exact) return { found: exact };
+    }
+    if (recentMain.length > 0) {
+      const firstHit = findTranscriptForConversation(recentMain[0].conversationId, { exactOnly: true, env: effectiveEnv });
+      if (firstHit) return { found: firstHit };
+    }
+    return { found: findTranscriptForConversation("", { exactOnly: false, env: effectiveEnv }) };
+  }
+
+  function computeGuardrailSavedUsd(savingsSession, fallbackModel, cfg) {
+    const byModel = savingsSession?.byModel || {};
+    const entries = Object.entries(byModel);
+    let total = 0;
+    let hasFallback = false;
+    let remotePending = false;
+    if (entries.length > 0) {
+      for (const [m, info] of entries) {
+        const tok = Number(info?.estSavedTokens || 0);
+        if (tok <= 0) continue;
+        const resolved = resolveModelPricing(m || fallbackModel, {
+          config: cfg,
+          dataDir: effectiveDataDir,
+          env: effectiveEnv,
+          allowRemoteFetch: true
+        });
+        if (!resolved.known) hasFallback = true;
+        if (resolved.remoteFetchPending) remotePending = true;
+        total += computeInputTokensCostUsd(tok, resolved.pricing);
+      }
+    } else if (Number(savingsSession?.estSavedTokens || 0) > 0) {
+      const resolved = resolveModelPricing(fallbackModel, {
+        config: cfg,
+        dataDir: effectiveDataDir,
+        env: effectiveEnv,
+        allowRemoteFetch: true
+      });
+      if (!resolved.known) hasFallback = true;
+      if (resolved.remoteFetchPending) remotePending = true;
+      total += computeInputTokensCostUsd(savingsSession.estSavedTokens, resolved.pricing);
+    }
+    return {
+      guardrailSavedUsd: Number(total.toFixed(4)),
+      hasFallback,
+      remotePending
+    };
   }
 
   function getStatus(reqData = {}) {
     const cfg = getEffectiveConfig(effectiveEnv);
     const resolvedLocale = resolveEffectiveLocale(cfg.locale, effectiveEnv);
-    const { found, sessionLocked, lockedConv } = resolveTargetConversation(reqData);
+    const recentMain = listRecentMainConversations({ limit: 5, env: effectiveEnv });
+    const { found } = resolveTargetConversation(reqData, recentMain);
 
     const islandState = {
       running: launcher.isRunning(),
@@ -206,6 +278,8 @@ export function createDashboardController({ dataDir = null, env = process.env, i
       dismissed: launcher.dismissed,
       platform: launcher.platform
     };
+
+    const recentSessions = recentMain.slice(0, 4).map((item) => summarizeConversationBrief(item, { env: effectiveEnv }));
 
     if (!found) {
       const savings = store.getSavingsSummary(null);
@@ -238,9 +312,21 @@ export function createDashboardController({ dataDir = null, env = process.env, i
         topContextDeltas: [],
         recentTurns: [],
         subagentBreakdown: [],
+        cost: {
+          spentUsd: 0,
+          mainSpentUsd: 0,
+          subagentSpentUsd: 0,
+          cacheSavedUsd: 0,
+          mainCacheSavedUsd: 0,
+          subagentCacheSavedUsd: 0,
+          guardrailSavedUsd: 0,
+          savedTotalUsd: 0,
+          hasFallbackPricing: false,
+          remoteFetchPending: false,
+          modelsUsedCount: 0
+        },
         savings,
-        sessionLocked: false,
-        lockedConversationId: "",
+        recentSessions,
         themeMode: cfg.themeMode || "dark",
         locale: resolvedLocale,
         localeMode: cfg.locale || "auto",
@@ -251,7 +337,9 @@ export function createDashboardController({ dataDir = null, env = process.env, i
     const analysis = analyzeTranscriptCache(found.transcriptPath, {
       config: cfg,
       conversationId: found.conversationId,
-      env: effectiveEnv
+      dataDir: effectiveDataDir,
+      env: effectiveEnv,
+      allowRemoteFetch: true
     });
     const childIds = listChildConversationIds(found.conversationId, { env: effectiveEnv });
     const savings = store.getSavingsSummary(found.conversationId, {
@@ -259,13 +347,22 @@ export function createDashboardController({ dataDir = null, env = process.env, i
       sessionStartMs: analysis.sessionStartMs
     });
 
+    const guardCost = computeGuardrailSavedUsd(savings.session, analysis.model, cfg);
+    const mergedCost = {
+      ...analysis.cost,
+      guardrailSavedUsd: guardCost.guardrailSavedUsd,
+      savedTotalUsd: Number(((analysis.cost?.cacheSavedUsd || 0) + guardCost.guardrailSavedUsd).toFixed(4)),
+      hasFallbackPricing: Boolean(analysis.cost?.hasFallbackPricing || guardCost.hasFallback),
+      remoteFetchPending: Boolean(analysis.cost?.remoteFetchPending || guardCost.remotePending)
+    };
+
     return {
       ok: true,
       empty: false,
       ...analysis,
+      cost: mergedCost,
       savings,
-      sessionLocked,
-      lockedConversationId: lockedConv,
+      recentSessions,
       themeMode: cfg.themeMode || "dark",
       locale: resolvedLocale,
       localeMode: cfg.locale || "auto",
@@ -323,14 +420,23 @@ export function createDashboardController({ dataDir = null, env = process.env, i
       };
     }
 
-    if (action === "setLock") {
+    if (action === "selectConversation") {
       const targetId = typeof reqData.conversationId === "string" ? reqData.conversationId.trim() : "";
       if (targetId) {
-        store.setMeta("locked_conv", targetId);
+        const recentMain = listRecentMainConversations({ limit: 5, env: effectiveEnv });
+        let maxTs = Date.now();
+        const pinned = getPinnedPanelState();
+        if (pinned.signalAtMs >= maxTs) maxTs = pinned.signalAtMs + 1;
+        const hookUserMs = Number(store.getMeta("last_active_user_at_ms", 0) || 0);
+        if (hookUserMs >= maxTs) maxTs = hookUserMs + 1;
+        for (const item of recentMain) {
+          if (item.lastUserInputAtMs >= maxTs) maxTs = item.lastUserInputAtMs + 1;
+        }
+        setManualSelectionState(targetId, maxTs);
       } else {
-        store.setMeta("locked_conv", "");
+        setManualSelectionState("", 0);
       }
-      return { ok: true, lockedConversationId: targetId, status: getStatus(reqData) };
+      return { ok: true, selectedConversationId: targetId, status: getStatus({}) };
     }
 
     return { ok: false, error: `Unknown action: ${action}` };
