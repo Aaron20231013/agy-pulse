@@ -1,13 +1,44 @@
 import fs from "node:fs";
 import path from "node:path";
 import { computeTurnCostUsd, getPricingCacheStamp, resolveModelPricing } from "./pricing.mjs";
-import { listChildConversationIds, readConversationMeta, resolveAntigravityRoot } from "./summary-meta.mjs";
+import {
+  getSummariesDbStampForEnv,
+  listChildConversationIds,
+  readConversationMeta,
+  resolveAntigravityRoot
+} from "./summary-meta.mjs";
 
 const DEFAULT_TAIL_BYTES = 1536 * 1024;
 const INSPECT_TAIL_BYTES = 384 * 1024;
 const MAX_FULL_COST_BYTES = 64 * 1024 * 1024;
-const COST_CACHE_MAX = 64;
+const COST_CHUNK_BYTES = 256 * 1024;
+const COST_CACHE_MAX = 16;
+const BRIEF_CACHE_MAX = 24;
+const ANALYSIS_CACHE_MAX = 12;
 const costCache = new Map();
+const briefCache = new Map();
+const analysisCache = new Map();
+
+function lruSet(map, key, value, maxSize) {
+  if (map.has(key)) map.delete(key);
+  else if (map.size >= maxSize) {
+    const firstKey = map.keys().next().value;
+    if (firstKey !== undefined) map.delete(firstKey);
+  }
+  map.set(key, value);
+}
+
+function computeTtlClock(lastTurn, lastTurnTs, effectiveTtlSec, nowMs = Date.now()) {
+  const idleSec = lastTurnTs > 0 ? Math.max(0, Math.round((nowMs - lastTurnTs) / 1000)) : 0;
+  const ttlRemainingSec = Math.max(0, effectiveTtlSec - idleSec);
+  let ttlStatus = "cold";
+  if (lastTurn && lastTurn.totalInput > 0) {
+    if (ttlRemainingSec <= 0) ttlStatus = "expired";
+    else if (ttlRemainingSec <= Math.min(60, Math.round(effectiveTtlSec * 0.2))) ttlStatus = "expiring";
+    else ttlStatus = "warm";
+  }
+  return { idleSec, ttlRemainingSec, ttlStatus };
+}
 
 function roundUsd(n) {
   const v = Number(n || 0);
@@ -212,26 +243,6 @@ export function computeTranscriptCost(
     return cached;
   }
 
-  let text = "";
-  try {
-    const start = Math.max(0, st.size - MAX_FULL_COST_BYTES);
-    const length = st.size - start;
-    const buf = Buffer.alloc(length);
-    const fd = fs.openSync(transcriptPath, "r");
-    try {
-      fs.readSync(fd, buf, 0, length, start);
-    } finally {
-      fs.closeSync(fd);
-    }
-    text = buf.toString("utf8");
-    if (start > 0) {
-      const nl = text.indexOf("\n");
-      text = nl >= 0 ? text.slice(nl + 1) : "";
-    }
-  } catch {
-    return empty;
-  }
-
   let spentUsd = 0;
   let cacheSavedUsd = 0;
   let turnCount = 0;
@@ -241,22 +252,22 @@ export function computeTranscriptCost(
   const modelsUsed = new Set();
   const timeline = [];
 
-  for (const line of text.split(/\r?\n/)) {
-    if (!line || line[0] !== "{" || (!line.includes("PLANNER_RESPONSE") && !line.includes("CHECKPOINT"))) continue;
+  const processLine = (line) => {
+    if (!line || line[0] !== "{" || (!line.includes("PLANNER_RESPONSE") && !line.includes("CHECKPOINT"))) return;
     let e;
     try {
       e = JSON.parse(line);
     } catch {
-      continue;
+      return;
     }
     if (e?.type === "CHECKPOINT") {
       const cpTs = parseTimestampMs(e.created_at);
       if (cpTs > 0) timeline.push({ type: "CP", tsMs: cpTs });
-      continue;
+      return;
     }
-    if (e?.type !== "PLANNER_RESPONSE") continue;
+    if (e?.type !== "PLANNER_RESPONSE") return;
     const counts = extractTokenCounts(e);
-    if (counts.totalInput <= 0 && counts.output <= 0) continue;
+    if (counts.totalInput <= 0 && counts.output <= 0) return;
 
     const turnTs = parseTimestampMs(e.created_at);
     if (turnTs > 0) timeline.push({ type: "TURN", tsMs: turnTs });
@@ -282,6 +293,57 @@ export function computeTranscriptCost(
     spentUsd += tSpent;
     cacheSavedUsd += tSaved;
     turnCount += 1;
+  };
+
+  try {
+    const start = Math.max(0, st.size - MAX_FULL_COST_BYTES);
+    const totalToRead = st.size - start;
+    if (totalToRead > 0) {
+      const buf = Buffer.allocUnsafe(Math.min(COST_CHUNK_BYTES, totalToRead));
+      const decoder = new TextDecoder("utf-8");
+      let pos = start;
+      let skipFirstPartial = start > 0;
+      let carry = "";
+      const fd = fs.openSync(transcriptPath, "r");
+      try {
+        while (pos < st.size) {
+          const toRead = Math.min(buf.length, st.size - pos);
+          const n = fs.readSync(fd, buf, 0, toRead, pos);
+          if (n <= 0) break;
+          pos += n;
+          const chunk = decoder.decode(n === buf.length ? buf : buf.subarray(0, n), { stream: pos < st.size });
+          let combined = carry + chunk;
+          if (skipFirstPartial) {
+            const nl = combined.indexOf("\n");
+            if (nl < 0) {
+              carry = "";
+              continue;
+            }
+            combined = combined.slice(nl + 1);
+            skipFirstPartial = false;
+          }
+          let lineStart = 0;
+          while (true) {
+            const nl = combined.indexOf("\n", lineStart);
+            if (nl < 0) {
+              carry = combined.slice(lineStart);
+              break;
+            }
+            const rawLine = combined.slice(lineStart, nl);
+            lineStart = nl + 1;
+            processLine(rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine);
+          }
+        }
+        const finalLine = carry + decoder.decode();
+        if (!skipFirstPartial && finalLine) {
+          processLine(finalLine.endsWith("\r") ? finalLine.slice(0, -1) : finalLine);
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+  } catch {
+    return empty;
   }
 
   const res = {
@@ -295,17 +357,19 @@ export function computeTranscriptCost(
     remoteFetchPending
   };
 
-  if (costCache.size >= COST_CACHE_MAX) {
-    const firstKey = costCache.keys().next().value;
-    if (firstKey !== undefined) costCache.delete(firstKey);
-  }
-  costCache.set(cacheKey, res);
+  lruSet(costCache, cacheKey, res, COST_CACHE_MAX);
   return res;
 }
 
 export function summarizeConversationBrief(convItem, { env = process.env } = {}) {
   const tPath = convItem?.transcriptPath || getTranscriptPathForConv(convItem?.conversationId || "", env);
-  if (!tPath || !fs.existsSync(tPath)) {
+  let fileStat = null;
+  if (tPath) {
+    try {
+      fileStat = fs.statSync(tPath);
+    } catch {}
+  }
+  if (!fileStat) {
     return {
       conversationId: convItem?.conversationId || "",
       title: convItem?.title || "",
@@ -316,19 +380,29 @@ export function summarizeConversationBrief(convItem, { env = process.env } = {})
       status: convItem?.status || ""
     };
   }
-  const st = inspectTranscriptReadState(tPath, { maxBytes: 96 * 1024 });
-  const profile = resolveModelProfile(st.lastModel);
-  const usagePct =
-    profile.windowTokens > 0
-      ? Math.min(100, Number(((st.latestContextTokens / profile.windowTokens) * 100).toFixed(1)))
-      : 0;
+  const cacheKey = `${tPath}|${fileStat.mtimeMs}|${fileStat.size}`;
+  let brief = briefCache.get(cacheKey);
+  if (!brief) {
+    const st = inspectTranscriptReadState(tPath, { maxBytes: 96 * 1024 });
+    const profile = resolveModelProfile(st.lastModel);
+    const usagePct =
+      profile.windowTokens > 0
+        ? Math.min(100, Number(((st.latestContextTokens / profile.windowTokens) * 100).toFixed(1)))
+        : 0;
+    brief = {
+      currentContextTokens: st.latestContextTokens,
+      usagePct,
+      latestUserInputAtMs: Number(st.latestUserInputAtMs || 0)
+    };
+    lruSet(briefCache, cacheKey, brief, BRIEF_CACHE_MAX);
+  }
   return {
     conversationId: convItem?.conversationId || "",
     title: convItem?.title || "",
     workspaceName: convItem?.workspaceName || "",
-    currentContextTokens: st.latestContextTokens,
-    usagePct,
-    lastUserInputAtMs: Math.max(Number(convItem?.lastUserInputAtMs || 0), Number(st.latestUserInputAtMs || 0)),
+    currentContextTokens: brief.currentContextTokens,
+    usagePct: brief.usagePct,
+    lastUserInputAtMs: Math.max(Number(convItem?.lastUserInputAtMs || 0), brief.latestUserInputAtMs),
     status: convItem?.status || ""
   };
 }
@@ -501,6 +575,52 @@ export function analyzeTranscriptCache(
   transcriptPath,
   { config = {}, conversationId = "", env = process.env, dataDir = null, includeSubagents = true, allowRemoteFetch = false } = {}
 ) {
+  let fileStat = null;
+  if (transcriptPath) {
+    try {
+      fileStat = fs.statSync(transcriptPath);
+    } catch {}
+  }
+
+  const configuredTtl =
+    config && Number.isFinite(Number(config.cacheTtlSec)) && Number(config.cacheTtlSec) >= 30
+      ? Math.floor(Number(config.cacheTtlSec))
+      : null;
+  const pricingStamp = getPricingCacheStamp(dataDir, env);
+  const customPricingKey =
+    config?.modelPricing && Object.keys(config.modelPricing).length > 0
+      ? JSON.stringify(config.modelPricing)
+      : "";
+  const summariesStamp = conversationId ? getSummariesDbStampForEnv(env) : "";
+  const childIds = includeSubagents && conversationId ? listChildConversationIds(conversationId, { env }) : [];
+  let childStampKey = "";
+  if (childIds.length > 0) {
+    const parts = [];
+    for (const cid of childIds) {
+      const cp = getTranscriptPathForConv(cid, env);
+      try {
+        const cst = fs.statSync(cp);
+        parts.push(`${cid}:${cst.mtimeMs}:${cst.size}`);
+      } catch {}
+    }
+    childStampKey = parts.join(",");
+  }
+
+  const analysisKey = fileStat
+    ? `${transcriptPath}|${fileStat.mtimeMs}|${fileStat.size}|${conversationId}|${includeSubagents ? 1 : 0}|${allowRemoteFetch ? 1 : 0}|${configuredTtl ?? ""}|${pricingStamp}|${customPricingKey}|${summariesStamp}|${childStampKey}`
+    : "";
+  if (analysisKey) {
+    const cached = analysisCache.get(analysisKey);
+    if (cached) {
+      const clock = computeTtlClock(
+        cached.currentContextTokens > 0 ? { totalInput: cached.currentContextTokens } : null,
+        cached.lastTurnAtMs,
+        cached.cacheTtlSec
+      );
+      return { ...cached, ...clock };
+    }
+  }
+
   const { entries, mtimeMs } = readTranscriptTail(transcriptPath, DEFAULT_TAIL_BYTES);
   const meta = conversationId ? readConversationMeta(conversationId, { env, transcriptPath }) : null;
 
@@ -637,10 +757,6 @@ export function analyzeTranscriptCache(
   }
 
   const profile = resolveModelProfile(latestModel);
-  const configuredTtl =
-    config && Number.isFinite(Number(config.cacheTtlSec)) && Number(config.cacheTtlSec) >= 30
-      ? Math.floor(Number(config.cacheTtlSec))
-      : null;
 
   // First pass classification across all visible turns (skipping cold-start & post-compaction resets)
   const initialTtl = configuredTtl || profile.defaultTtlSec;
@@ -700,16 +816,8 @@ export function analyzeTranscriptCache(
   const weightedHitRate = sumTotal > 0 ? Number((sumCached / sumTotal).toFixed(4)) : 0;
   const lastTurnHitRate = lastTurn ? lastTurn.hitRate : 0;
 
-  const nowMs = Date.now();
   const lastTurnTs = lastTurn?.tsMs || mtimeMs || 0;
-  const idleSec = lastTurnTs > 0 ? Math.max(0, Math.round((nowMs - lastTurnTs) / 1000)) : 0;
-  const ttlRemainingSec = Math.max(0, effectiveTtlSec - idleSec);
-  let ttlStatus = "cold";
-  if (lastTurn && lastTurn.totalInput > 0) {
-    if (ttlRemainingSec <= 0) ttlStatus = "expired";
-    else if (ttlRemainingSec <= Math.min(60, Math.round(effectiveTtlSec * 0.2))) ttlStatus = "expiring";
-    else ttlStatus = "warm";
-  }
+  const { idleSec, ttlRemainingSec, ttlStatus } = computeTtlClock(lastTurn, lastTurnTs, effectiveTtlSec);
 
   // Normalize context composition percentages
   const totalChars = Object.values(categoryChars).reduce((a, b) => a + b, 0);
@@ -753,8 +861,7 @@ export function analyzeTranscriptCache(
   const modelsUsed = new Set(mainCost.modelsUsed);
 
   let subagentBreakdown = [];
-  if (includeSubagents && conversationId) {
-    const childIds = listChildConversationIds(conversationId, { env });
+  if (childIds.length > 0) {
     for (const cid of childIds) {
       const childPath = getTranscriptPathForConv(cid, env);
       if (!fs.existsSync(childPath)) continue;
@@ -782,7 +889,7 @@ export function analyzeTranscriptCache(
   const totalSpentUsd = roundUsd(mainCost.spentUsd + subagentSpentUsd);
   const totalCacheSavedUsd = roundUsd(mainCost.cacheSavedUsd + subagentCacheSavedUsd);
 
-  return {
+  const result = {
     conversationId: conversationId || "",
     title: meta?.title || "",
     workspacePath: meta?.workspacePath || "",
@@ -830,4 +937,9 @@ export function analyzeTranscriptCache(
     },
     _costTimeline: mainCost.timeline
   };
+
+  if (analysisKey && !remoteFetchPending) {
+    lruSet(analysisCache, analysisKey, result, ANALYSIS_CACHE_MAX);
+  }
+  return result;
 }

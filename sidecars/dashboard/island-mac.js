@@ -1,5 +1,4 @@
 ObjC.import("Cocoa");
-ObjC.import("WebKit");
 ObjC.import("Foundation");
 
 var env = $.NSProcessInfo.processInfo.environment;
@@ -14,6 +13,7 @@ var PARENT_PID = parseInt(getEnv("AGY_PULSE_ISLAND_PARENT_PID", "0"), 10) || 0;
 var DATA_DIR = getEnv("AGY_PULSE_DATA_DIR", "");
 var HOST_ONLY = getEnv("AGY_PULSE_ISLAND_HOST_ONLY", "1") !== "0";
 var THEME_MODE = getEnv("AGY_PULSE_THEME_MODE", "dark");
+var LOCALE = getEnv("AGY_PULSE_LOCALE", "") === "zh" ? "zh" : "en";
 
 if (!DATA_DIR) {
   DATA_DIR = ObjC.unwrap($.NSHomeDirectory()) + "/.agy-pulse";
@@ -24,12 +24,115 @@ var POS_PATH = DATA_DIR + "/island-pos.json";
 var WIDTH = 278;
 var COLLAPSED_H = 34;
 var COLLAPSED_R = 17;
-var EXPANDED_H = 112;
+var EXPANDED_BASE_H = 108;
+var EXPANDED_SESS_H = 138;
 var EXPANDED_R = 14;
-var MENU_H = 192;
-var MENU_R = 14;
-var desiredExpandedH = EXPANDED_H;
-var desiredMenuH = MENU_H;
+var POLL_VISIBLE_SEC = 2.5;
+var POLL_HIDDEN_SEC = 6.0;
+
+var I18N = {
+  en: {
+    idle: "Idle",
+    cold: "Cold",
+    waiting: "Waiting for turns",
+    turnFmt: function (c, u) { return "Hit " + c + " / +" + u; },
+    savedFmt: function (s) { return "Saved " + s; },
+    mHost: function (on) { return "Antigravity only: " + (on ? "On" : "Off"); },
+    mAuto: function (on) { return "Auto-launch: " + (on ? "On" : "Off"); },
+    mThemeLight: "Switch to light glass",
+    mThemeDark: "Switch to dark glass",
+    mLang: "Language: 中文",
+    mClose: "Close floating island"
+  },
+  zh: {
+    idle: "待机",
+    cold: "已冷",
+    waiting: "等待对话数据",
+    turnFmt: function (c, u) { return "命中 " + c + " / +" + u; },
+    savedFmt: function (s) { return "省 " + s; },
+    mHost: function (on) { return "仅在 Antigravity 内显示：" + (on ? "开" : "关"); },
+    mAuto: function (on) { return "随 Antigravity 自动启动：" + (on ? "开" : "关"); },
+    mThemeLight: "切换浅色毛玻璃",
+    mThemeDark: "切换暗黑毛玻璃",
+    mLang: "语言：English",
+    mClose: "关闭本次悬浮条"
+  }
+};
+
+function dict() {
+  return I18N[LOCALE] || I18N.en;
+}
+
+function rgba(r, g, b, a) {
+  return $.NSColor.colorWithSRGBRedGreenBlueAlpha(r / 255.0, g / 255.0, b / 255.0, a);
+}
+
+var PALETTES = {
+  dark: {
+    pillBg: rgba(18, 21, 30, 0.56),
+    border: rgba(255, 255, 255, 0.20),
+    divider: rgba(255, 255, 255, 0.13),
+    text: rgba(244, 245, 248, 1.0),
+    textSub: rgba(184, 190, 201, 1.0),
+    muted: rgba(164, 170, 181, 1.0),
+    mutedSoft: rgba(255, 255, 255, 0.10),
+    chipBg: rgba(255, 255, 255, 0.06),
+    trackBg: rgba(255, 255, 255, 0.14),
+    jade: rgba(71, 201, 155, 1.0),
+    jadeSoft: rgba(71, 201, 155, 0.18),
+    jadeGlow: rgba(71, 201, 155, 0.30),
+    amber: rgba(222, 176, 76, 1.0),
+    amberSoft: rgba(222, 176, 76, 0.18),
+    amberGlow: rgba(222, 176, 76, 0.30),
+    high: rgba(222, 146, 86, 1.0),
+    highSoft: rgba(222, 146, 86, 0.20),
+    highGlow: rgba(222, 146, 86, 0.30),
+    clear: $.NSColor.clearColor
+  },
+  light: {
+    pillBg: rgba(249, 250, 252, 0.62),
+    border: rgba(36, 42, 54, 0.20),
+    divider: rgba(36, 42, 54, 0.12),
+    text: rgba(31, 36, 48, 1.0),
+    textSub: rgba(92, 100, 114, 1.0),
+    muted: rgba(107, 114, 128, 1.0),
+    mutedSoft: rgba(36, 42, 54, 0.08),
+    chipBg: rgba(36, 42, 54, 0.05),
+    trackBg: rgba(36, 42, 54, 0.12),
+    jade: rgba(22, 138, 99, 1.0),
+    jadeSoft: rgba(22, 138, 99, 0.14),
+    jadeGlow: rgba(22, 138, 99, 0.24),
+    amber: rgba(176, 120, 24, 1.0),
+    amberSoft: rgba(176, 120, 24, 0.15),
+    amberGlow: rgba(176, 120, 24, 0.24),
+    high: rgba(181, 101, 46, 1.0),
+    highSoft: rgba(181, 101, 46, 0.15),
+    highGlow: rgba(181, 101, 46, 0.24),
+    clear: $.NSColor.clearColor
+  }
+};
+
+function makeMonoFont(size, weight) {
+  try {
+    var f = $.NSFont.monospacedSystemFontOfSizeWeight(size, weight);
+    if (f && !f.isNil()) return f;
+  } catch (e) {}
+  return $.NSFont.fontWithNameSize($("Menlo"), size);
+}
+
+var FONTS = {
+  ctx: makeMonoFont(12, $.NSFontWeightSemibold),
+  pct: makeMonoFont(10.5, $.NSFontWeightRegular),
+  hit: makeMonoFont(11, $.NSFontWeightSemibold),
+  ttl: makeMonoFont(10.5, $.NSFontWeightSemibold),
+  title: $.NSFont.systemFontOfSizeWeight(11.5, $.NSFontWeightSemibold),
+  cost: makeMonoFont(10.5, $.NSFontWeightSemibold),
+  turn: makeMonoFont(10.5, $.NSFontWeightRegular),
+  saved: makeMonoFont(10.5, $.NSFontWeightSemibold),
+  chipName: $.NSFont.systemFontOfSizeWeight(10, $.NSFontWeightMedium),
+  chipNameActive: $.NSFont.systemFontOfSizeWeight(10, $.NSFontWeightSemibold),
+  chipPct: makeMonoFont(10, $.NSFontWeightRegular)
+};
 
 // Keep every ObjC delegate/target/timer retained for the lifetime of NSApp
 var retainedObjects = [];
@@ -72,9 +175,8 @@ function isPidAlive(pid) {
       return $.kill(pid, 0) === 0;
     } catch (e) {}
   }
-  var app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(pid);
-  if (app && !app.isNil()) return true;
-  return false;
+  var running = $.NSRunningApplication.runningApplicationWithProcessIdentifier(pid);
+  return Boolean(running && !running.isNil());
 }
 
 // Single-instance lock cleanup
@@ -135,23 +237,81 @@ function clampOrigin(x, topY, w, h) {
   return { x: Math.round(nx), topY: Math.round(nTopY) };
 }
 
-/**
- * Draws an exact-size rounded-rect NSImage used by NSVisualEffectView.maskImage
- * so macOS WindowServer clips both behind-window backdrop blur and window shadow
- * cleanly to the pill silhouette (zero rectangular corner ghosts).
- */
 function makeRoundedMaskImage(w, h, r) {
   var img = $.NSImage.alloc.initWithSize($.NSMakeSize(w, h));
   img.lockFocus;
   $.NSColor.clearColor.set;
   $.NSRectFill($.NSMakeRect(0, 0, w, h));
   $.NSColor.blackColor.set;
-  var path = $.NSBezierPath.bezierPathWithRoundedRectXRadiusYRadius($.NSMakeRect(0, 0, w, h), r, r);
-  path.fill;
+  var bp = $.NSBezierPath.bezierPathWithRoundedRectXRadiusYRadius($.NSMakeRect(0, 0, w, h), r, r);
+  bp.fill;
   img.unlockFocus;
   return img;
 }
 
+function resolveGlassMode(mode) {
+  if (mode === "light" || mode === "dark") return mode;
+  try {
+    var style = $.NSUserDefaults.standardUserDefaults.stringForKey($("AppleInterfaceStyle"));
+    if (style && !style.isNil() && /dark/i.test(ObjC.unwrap(style))) return "dark";
+    return "light";
+  } catch (e) {
+    return "dark";
+  }
+}
+
+function fmtTok(n) {
+  var v = Number(n || 0);
+  if (v >= 1000000) return (v / 1000000).toFixed(1) + "M";
+  if (v >= 1000) return (v / 1000).toFixed(1) + "k";
+  return String(Math.round(v));
+}
+
+function fmtUsd(n) {
+  var v = Number(n || 0);
+  if (!isFinite(v) || v <= 0) return "$0.00";
+  if (v < 0.01) return "$" + v.toFixed(3);
+  if (v < 100) return "$" + v.toFixed(2);
+  return "$" + v.toFixed(1);
+}
+
+function fmtSec(sec) {
+  var s = Math.max(0, Math.round(Number(sec || 0)));
+  if (s <= 0) return dict().cold;
+  var m = Math.floor(s / 60);
+  var r = s % 60;
+  return m > 0 ? m + "m" + (r < 10 ? "0" : "") + r + "s" : r + "s";
+}
+
+function httpRequestJson(method, pathSuffix, bodyObj) {
+  if (!BRIDGE_URL) return null;
+  try {
+    var url = $.NSURL.URLWithString($(BRIDGE_URL + pathSuffix));
+    var req = $.NSMutableURLRequest.requestWithURLCachePolicyTimeoutInterval(
+      url,
+      $.NSURLRequestReloadIgnoringLocalCacheData,
+      1.2
+    );
+    req.setHTTPMethod($(method));
+    req.setValueForHTTPHeaderField($(BRIDGE_TOKEN), $("X-Pulse-Token"));
+    if (bodyObj !== undefined && bodyObj !== null) {
+      req.setValueForHTTPHeaderField($("application/json"), $("Content-Type"));
+      var bodyStr = $(JSON.stringify(bodyObj));
+      req.setHTTPBody(bodyStr.dataUsingEncoding($.NSUTF8StringEncoding));
+    }
+    var respRef = Ref();
+    var errRef = Ref();
+    var data = $.NSURLConnection.sendSynchronousRequestReturningResponseError(req, respRef, errRef);
+    if (!data || data.isNil()) return null;
+    var text = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding);
+    if (!text || text.isNil()) return null;
+    return JSON.parse(ObjC.unwrap(text));
+  } catch (e) {
+    return null;
+  }
+}
+
+// State
 var savedPos = readJsonFile(POS_PATH);
 var initScreen = getFallbackScreen();
 var initVf = initScreen ? initScreen.visibleFrame : $.NSMakeRect(0, 0, 1440, 900);
@@ -159,10 +319,27 @@ var currentX = savedPos && typeof savedPos.x === "number" ? savedPos.x : Math.ro
 var currentTopY = savedPos && typeof savedPos.topY === "number" ? savedPos.topY : Math.round(initVf.origin.y + initVf.size.height - 10);
 var currentH = COLLAPSED_H;
 var currentR = COLLAPSED_R;
-
 var clampedInit = clampOrigin(currentX, currentTopY, WIDTH, currentH);
 currentX = clampedInit.x;
 currentTopY = clampedInit.topY;
+
+var activeTheme = resolveGlassMode(THEME_MODE);
+var latestStatus = null;
+var visibleSessions = [];
+var chipHitRects = [];
+var isExpanded = false;
+var isMenuOpen = false;
+var isDragging = false;
+var isHiddenByHost = false;
+var dragStartMouseX = 0;
+var dragStartMouseY = 0;
+var dragStartWinX = 0;
+var dragStartTopY = 0;
+var mouseDownChipConvId = "";
+var collapseTimer = null;
+var pollTimer = null;
+var currentPollInterval = 0;
+var lastRenderKey = "";
 
 var app = $.NSApplication.sharedApplication;
 app.setActivationPolicy($.NSApplicationActivationPolicyAccessory);
@@ -190,29 +367,288 @@ panel.setCollectionBehavior(
     $.NSWindowCollectionBehaviorStationary
 );
 
-// Native macOS NSVisualEffectView frosted glass container behind transparent WKWebView
 var contentRect = $.NSMakeRect(0, 0, WIDTH, currentH);
 var effectView = $.NSVisualEffectView.alloc.initWithFrame(contentRect);
-effectView.setMaterial(13); // NSVisualEffectMaterialHUDWindow
 effectView.setBlendingMode(0); // NSVisualEffectBlendingModeBehindWindow
 effectView.setState(1); // NSVisualEffectStateActive
 effectView.setWantsLayer(true);
 
-function resolveGlassMode(mode) {
-  if (mode === "light" || mode === "dark") return mode;
-  try {
-    var style = $.NSUserDefaults.standardUserDefaults.stringForKey($("AppleInterfaceStyle"));
-    if (style && !style.isNil() && /dark/i.test(ObjC.unwrap(style))) return "dark";
-    return "light";
-  } catch (e) {
-    return "dark";
+function makeLabel(font, align) {
+  var tf = $.NSTextField.alloc.initWithFrame($.NSMakeRect(0, 0, 40, 16));
+  tf.setEditable(false);
+  tf.setSelectable(false);
+  tf.setBezeled(false);
+  tf.setBordered(false);
+  tf.setDrawsBackground(false);
+  tf.setFont(font);
+  tf.setLineBreakMode($.NSLineBreakByTruncatingTail);
+  tf.setUsesSingleLineMode(true);
+  if (align !== undefined) tf.setAlignment(align);
+  return tf;
+}
+
+// Pure AppKit NSBoxCustom avoids CGColor bridge issues on ARM64e PAC
+function makeBox(frame, radius, borderWidth) {
+  var box = $.NSBox.alloc.initWithFrame(frame);
+  box.setBoxType($.NSBoxCustom);
+  box.setTitlePosition($.NSNoTitle);
+  box.setContentViewMargins($.NSMakeSize(0, 0));
+  box.setTransparent(false);
+  box.setCornerRadius(radius || 0);
+  if (borderWidth && borderWidth > 0) {
+    box.setBorderType($.NSLineBorder);
+    box.setBorderWidth(borderWidth);
+  } else {
+    box.setBorderType($.NSNoBorder);
+    box.setBorderWidth(0);
   }
+  box.setFillColor($.NSColor.clearColor);
+  box.setBorderColor($.NSColor.clearColor);
+  return box;
+}
+
+function measureTextWidth(text, font) {
+  var attrs = $.NSDictionary.dictionaryWithObjectForKey(font, $.NSFontAttributeName);
+  var sz = $(String(text || "")).sizeWithAttributes(attrs);
+  return Math.ceil(sz.width);
+}
+
+ObjC.registerSubclass({
+  name: "PulseFlippedView",
+  superclass: "NSView",
+  methods: {
+    "isFlipped": {
+      types: ["bool", []],
+      implementation: function () {
+        return true;
+      }
+    }
+  }
+});
+
+// Custom flipped root view handling native hover tracking, drag, chip clicks, and context menu
+ObjC.registerSubclass({
+  name: "PulseIslandRootView",
+  superclass: "NSView",
+  methods: {
+    "isFlipped": {
+      types: ["bool", []],
+      implementation: function () {
+        return true;
+      }
+    },
+    "acceptsFirstMouse:": {
+      types: ["bool", ["id"]],
+      implementation: function () {
+        return true;
+      }
+    },
+    "mouseEntered:": {
+      types: ["void", ["id"]],
+      implementation: function () {
+        if (isDragging || isHiddenByHost) return;
+        cancelCollapseTimer();
+        if (!isExpanded) {
+          isExpanded = true;
+          updateDesiredSize();
+        }
+      }
+    },
+    "mouseExited:": {
+      types: ["void", ["id"]],
+      implementation: function () {
+        if (isDragging || isMenuOpen) return;
+        scheduleCollapseCheck();
+      }
+    },
+    "mouseDown:": {
+      types: ["void", ["id"]],
+      implementation: function (event) {
+        var pt = this.convertPointFromView(event.locationInWindow, $());
+        mouseDownChipConvId = findChipConvAtPoint(pt.x, pt.y);
+        if (mouseDownChipConvId) {
+          isDragging = false;
+          return;
+        }
+        var loc = $.NSEvent.mouseLocation;
+        isDragging = true;
+        dragStartMouseX = loc.x;
+        dragStartMouseY = loc.y;
+        dragStartWinX = currentX;
+        dragStartTopY = currentTopY;
+      }
+    },
+    "mouseDragged:": {
+      types: ["void", ["id"]],
+      implementation: function () {
+        if (!isDragging) return;
+        var loc = $.NSEvent.mouseLocation;
+        var dx = loc.x - dragStartMouseX;
+        var dy = loc.y - dragStartMouseY;
+        var pos = clampOrigin(dragStartWinX + dx, dragStartTopY + dy, WIDTH, currentH);
+        currentX = pos.x;
+        currentTopY = pos.topY;
+        panel.setFrameOrigin($.NSMakePoint(currentX, currentTopY - currentH));
+      }
+    },
+    "mouseUp:": {
+      types: ["void", ["id"]],
+      implementation: function (event) {
+        if (mouseDownChipConvId) {
+          var pt = this.convertPointFromView(event.locationInWindow, $());
+          var hitId = findChipConvAtPoint(pt.x, pt.y);
+          var targetId = mouseDownChipConvId;
+          mouseDownChipConvId = "";
+          if (hitId && hitId === targetId && (!latestStatus || targetId !== latestStatus.conversationId)) {
+            sendAction({ action: "selectConversation", conversationId: targetId });
+          }
+          return;
+        }
+        if (isDragging) {
+          isDragging = false;
+          writeJsonFile(POS_PATH, { x: currentX, topY: currentTopY });
+          scheduleCollapseCheck();
+        }
+      }
+    },
+    "rightMouseDown:": {
+      types: ["void", ["id"]],
+      implementation: function (event) {
+        cancelCollapseTimer();
+        isMenuOpen = true;
+        var menu = buildContextMenu();
+        $.NSMenu.popUpContextMenuWithEventForView(menu, event, this);
+        isMenuOpen = false;
+        scheduleCollapseCheck();
+      }
+    }
+  }
+});
+
+var rootView = $.PulseIslandRootView.alloc.initWithFrame(contentRect);
+rootView.setAutoresizingMask($.NSViewWidthSizable | $.NSViewHeightSizable);
+effectView.addSubview(rootView);
+panel.setContentView(effectView);
+
+// Frosted glass tint & crisp border box behind all content
+var bgBox = makeBox(contentRect, currentR, 1.0);
+bgBox.setAutoresizingMask($.NSViewWidthSizable | $.NSViewHeightSizable);
+rootView.addSubview(bgBox);
+
+// Native hover tracking area (zero CPU when idle)
+var trackingOpts =
+  $.NSTrackingMouseEnteredAndExited |
+  $.NSTrackingActiveAlways |
+  $.NSTrackingInVisibleRect;
+var trackingArea = $.NSTrackingArea.alloc.initWithRectOptionsOwnerUserInfo(
+  contentRect,
+  trackingOpts,
+  rootView,
+  $()
+);
+rootView.addTrackingArea(trackingArea);
+retainedObjects.push(trackingArea);
+
+// Compact bar subviews (y = 0..34)
+var dotGlow = makeBox($.NSMakeRect(8, 10.5, 13, 13), 6.5, 0);
+rootView.addSubview(dotGlow);
+
+var dotView = makeBox($.NSMakeRect(11, 13.5, 7, 7), 3.5, 0);
+rootView.addSubview(dotView);
+
+var ctxField = makeLabel(FONTS.ctx, $.NSTextAlignmentLeft);
+ctxField.setStringValue($("0"));
+rootView.addSubview(ctxField);
+
+var pctPill = makeBox($.NSMakeRect(60, 8.5, 32, 17), 8.5, 0);
+var pctField = makeLabel(FONTS.pct, $.NSTextAlignmentCenter);
+pctField.setStringValue($("0%"));
+rootView.addSubview(pctPill);
+rootView.addSubview(pctField);
+
+var hitField = makeLabel(FONTS.hit, $.NSTextAlignmentRight);
+hitField.setStringValue($("--"));
+rootView.addSubview(hitField);
+
+var ttlPill = makeBox($.NSMakeRect(220, 8, 46, 18), 9, 0);
+var ttlField = makeLabel(FONTS.ttl, $.NSTextAlignmentCenter);
+ttlField.setStringValue($(dict().idle));
+rootView.addSubview(ttlPill);
+rootView.addSubview(ttlField);
+
+// Detail container (y = 34..138, hidden when collapsed)
+var detailView = $.PulseFlippedView.alloc.initWithFrame($.NSMakeRect(0, 34, WIDTH, EXPANDED_SESS_H - 34));
+detailView.setHidden(true);
+rootView.addSubview(detailView);
+
+var topDivider = makeBox($.NSMakeRect(1, 0, WIDTH - 2, 1), 0, 0);
+detailView.addSubview(topDivider);
+
+var titleField = makeLabel(FONTS.title, $.NSTextAlignmentLeft);
+titleField.setStringValue($("agy-pulse"));
+detailView.addSubview(titleField);
+
+var costPill = makeBox($.NSMakeRect(212, 8, 54, 17), 8.5, 0);
+var costField = makeLabel(FONTS.cost, $.NSTextAlignmentCenter);
+costField.setStringValue($("≈ $0.00"));
+detailView.addSubview(costPill);
+detailView.addSubview(costField);
+
+var barTrack = makeBox($.NSMakeRect(12, 32, WIDTH - 24, 3), 1.5, 0);
+var barFill = makeBox($.NSMakeRect(12, 32, 0, 3), 1.5, 0);
+detailView.addSubview(barTrack);
+detailView.addSubview(barFill);
+
+var turnField = makeLabel(FONTS.turn, $.NSTextAlignmentLeft);
+turnField.setStringValue($(dict().waiting));
+detailView.addSubview(turnField);
+
+var savedField = makeLabel(FONTS.saved, $.NSTextAlignmentRight);
+savedField.setStringValue($(dict().savedFmt("$0.00")));
+detailView.addSubview(savedField);
+
+var sessDivider = makeBox($.NSMakeRect(12, 63, WIDTH - 24, 1), 0, 0);
+sessDivider.setHidden(true);
+detailView.addSubview(sessDivider);
+
+// Up to 3 reusable session switcher chips
+var sessChips = [];
+for (var ci = 0; ci < 3; ci++) {
+  var chipBox = makeBox($.NSMakeRect(12, 70, 80, 22), 6, 1.0);
+  chipBox.setHidden(true);
+  var cName = makeLabel(FONTS.chipName, $.NSTextAlignmentLeft);
+  cName.setHidden(true);
+  var cPct = makeLabel(FONTS.chipPct, $.NSTextAlignmentRight);
+  cPct.setHidden(true);
+  detailView.addSubview(chipBox);
+  detailView.addSubview(cName);
+  detailView.addSubview(cPct);
+  sessChips.push({ box: chipBox, name: cName, pct: cPct });
+}
+
+function findChipConvAtPoint(x, y) {
+  if (!isExpanded || chipHitRects.length === 0) return "";
+  for (var i = 0; i < chipHitRects.length; i++) {
+    var r = chipHitRects[i];
+    if (x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h) {
+      return r.conversationId;
+    }
+  }
+  return "";
+}
+
+function applyRoundedGeometry(w, h, r) {
+  currentMaskImage = makeRoundedMaskImage(w, h, r);
+  effectView.setMaskImage(currentMaskImage);
+  bgBox.setCornerRadius(r);
+  panel.invalidateShadow;
 }
 
 function applyGlassTheme(mode) {
-  THEME_MODE = resolveGlassMode(mode || "dark");
+  activeTheme = resolveGlassMode(mode || "dark");
+  var pal = PALETTES[activeTheme] || PALETTES.dark;
   try {
-    if (THEME_MODE === "light") {
+    if (activeTheme === "light") {
       effectView.setMaterial(6); // Popover light glass
       effectView.setAppearance($.NSAppearance.appearanceNamed($.NSAppearanceNameVibrantLight));
     } else {
@@ -220,58 +656,25 @@ function applyGlassTheme(mode) {
       effectView.setAppearance($.NSAppearance.appearanceNamed($.NSAppearanceNameVibrantDark));
     }
   } catch (e) {}
-}
-applyGlassTheme(THEME_MODE);
-
-var webConfig = $.WKWebViewConfiguration.alloc.init;
-var userContentController = $.WKUserContentController.alloc.init;
-webConfig.setUserContentController(userContentController);
-
-var webView = $.WKWebView.alloc.initWithFrameConfiguration(contentRect, webConfig);
-webView.setValueForKey($.NSNumber.numberWithBool(false), $("drawsBackground"));
-webView.setWantsLayer(true);
-
-function applyRoundedGeometry(w, h, r) {
-  currentMaskImage = makeRoundedMaskImage(w, h, r);
-  effectView.setMaskImage(currentMaskImage);
-  effectView.layer.setCornerRadius(r);
-  effectView.layer.setMasksToBounds(true);
-  webView.layer.setCornerRadius(r);
-  webView.layer.setMasksToBounds(true);
-  try {
-    if ($.kCACornerCurveContinuous) {
-      effectView.layer.setCornerCurve($.kCACornerCurveContinuous);
-      webView.layer.setCornerCurve($.kCACornerCurveContinuous);
-    }
-  } catch (e) {}
-  panel.invalidateShadow;
-}
-
-effectView.addSubview(webView);
-panel.setContentView(effectView);
-applyRoundedGeometry(WIDTH, currentH, currentR);
-
-var isExpanded = false;
-var isMenuOpen = false;
-var isDragging = false;
-var dragStartMouseX = 0;
-var dragStartMouseY = 0;
-var dragStartWinX = 0;
-var dragStartTopY = 0;
-var dragTimer = null;
-var leaveMissTicks = 0;
-var nativeHovered = false;
-var isHiddenByHost = false;
-
-function evalJs(code) {
-  try {
-    webView.evaluateJavaScriptCompletionHandler($(code), function (_res, _err) {});
-  } catch (e) {}
+  bgBox.setFillColor(pal.pillBg);
+  bgBox.setBorderColor(pal.border);
+  topDivider.setFillColor(pal.divider);
+  sessDivider.setFillColor(pal.divider);
+  ctxField.setTextColor(pal.text);
+  pctPill.setFillColor(pal.mutedSoft);
+  pctField.setTextColor(pal.text);
+  titleField.setTextColor(pal.text);
+  costPill.setFillColor(pal.mutedSoft);
+  costField.setTextColor(pal.textSub);
+  barTrack.setFillColor(pal.trackBg);
+  turnField.setTextColor(pal.textSub);
+  savedField.setTextColor(pal.jade);
 }
 
 function resizePanel(targetH, cornerRadius) {
   var h = Math.max(COLLAPSED_H, Math.round(targetH));
   var r = typeof cornerRadius === "number" ? cornerRadius : COLLAPSED_R;
+  detailView.setHidden(h <= COLLAPSED_H);
   if (h === currentH && r === currentR) return;
   currentH = h;
   currentR = r;
@@ -282,128 +685,235 @@ function resizePanel(targetH, cornerRadius) {
   panel.setFrameDisplayAnimate(frame, true, false);
   var inner = $.NSMakeRect(0, 0, WIDTH, currentH);
   effectView.setFrame(inner);
-  webView.setFrame(inner);
+  rootView.setFrame(inner);
+  bgBox.setFrame(inner);
   applyRoundedGeometry(WIDTH, currentH, currentR);
 }
 
 function updateDesiredSize() {
-  if (isMenuOpen) {
-    resizePanel(desiredMenuH, MENU_R);
-  } else if (isExpanded) {
-    resizePanel(desiredExpandedH, EXPANDED_R);
+  if (isExpanded) {
+    var targetH = visibleSessions.length >= 2 ? EXPANDED_SESS_H : EXPANDED_BASE_H;
+    resizePanel(targetH, EXPANDED_R);
   } else {
     resizePanel(COLLAPSED_H, COLLAPSED_R);
   }
 }
 
-function stopDragLoop(save) {
-  if (dragTimer) {
-    try {
-      dragTimer.invalidate;
-    } catch (e) {}
-    dragTimer = null;
-  }
-  if (isDragging) {
-    isDragging = false;
-    if (save) {
-      writeJsonFile(POS_PATH, { x: currentX, topY: currentTopY });
+function layoutCompactBar(ctxText, pctText, hitText, ttlText) {
+  var ctxW = Math.max(16, measureTextWidth(ctxText, FONTS.ctx) + 6);
+  ctxField.setFrame($.NSMakeRect(24, 9.5, ctxW, 15));
+
+  var pctW = Math.max(26, measureTextWidth(pctText, FONTS.pct) + 14);
+  var pctX = 24 + ctxW + 4;
+  pctPill.setFrame($.NSMakeRect(pctX, 8, pctW, 18));
+  pctField.setFrame($.NSMakeRect(pctX, 10.5, pctW, 13));
+
+  var ttlW = Math.max(34, measureTextWidth(ttlText, FONTS.ttl) + 16);
+  var ttlX = WIDTH - 11 - ttlW;
+  ttlPill.setFrame($.NSMakeRect(ttlX, 8, ttlW, 18));
+  ttlField.setFrame($.NSMakeRect(ttlX, 10.5, ttlW, 13));
+
+  var hitW = Math.max(22, measureTextWidth(hitText, FONTS.hit) + 6);
+  hitField.setFrame($.NSMakeRect(ttlX - 6 - hitW, 10, hitW, 14));
+}
+
+function layoutDetailRows(costText, savedText, usagePct) {
+  var costW = Math.max(44, measureTextWidth(costText, FONTS.cost) + 14);
+  var costX = WIDTH - 12 - costW;
+  costPill.setFrame($.NSMakeRect(costX, 8, costW, 17));
+  costField.setFrame($.NSMakeRect(costX, 10, costW, 13));
+
+  var titleW = Math.max(60, costX - 12 - 8);
+  titleField.setFrame($.NSMakeRect(12, 9.5, titleW, 15));
+
+  var trackW = WIDTH - 24;
+  var pctClamped = Math.max(0, Math.min(100, Number(usagePct || 0)));
+  var fillW = pctClamped > 0 ? Math.max(3, Math.round((trackW * pctClamped) / 100)) : 0;
+  barFill.setFrame($.NSMakeRect(12, 32, fillW, 3));
+
+  var savedW = Math.max(46, measureTextWidth(savedText, FONTS.saved) + 6);
+  var savedX = WIDTH - 12 - savedW;
+  savedField.setFrame($.NSMakeRect(savedX, 42, savedW, 14));
+  turnField.setFrame($.NSMakeRect(12, 42, Math.max(60, savedX - 12 - 8), 14));
+}
+
+function layoutSessionChips(st, pal) {
+  chipHitRects = [];
+  var count = visibleSessions.length;
+  var show = count >= 2;
+  sessDivider.setHidden(!show);
+  if (!show) {
+    for (var i = 0; i < 3; i++) {
+      sessChips[i].box.setHidden(true);
+      sessChips[i].name.setHidden(true);
+      sessChips[i].pct.setHidden(true);
     }
+    return;
+  }
+  var gap = 4;
+  var totalW = WIDTH - 24;
+  var chipW = Math.floor((totalW - gap * (count - 1)) / count);
+  for (var j = 0; j < 3; j++) {
+    var chip = sessChips[j];
+    if (j >= count) {
+      chip.box.setHidden(true);
+      chip.name.setHidden(true);
+      chip.pct.setHidden(true);
+      continue;
+    }
+    var s = visibleSessions[j];
+    var isCur = s.conversationId === st.conversationId;
+    var label = s.workspaceName || s.title || String(s.conversationId || "").slice(0, 6);
+    var pctStr = Math.round(s.usagePct || 0) + "%";
+    var x = 12 + j * (chipW + gap);
+    var y = 70;
+    chip.box.setFrame($.NSMakeRect(x, y, chipW, 22));
+    chip.box.setHidden(false);
+    chip.box.setFillColor(isCur ? pal.jadeSoft : pal.chipBg);
+    chip.box.setBorderColor(isCur ? pal.jade : pal.divider);
+
+    var pctW = Math.max(20, measureTextWidth(pctStr, FONTS.chipPct) + 6);
+    var nameW = Math.max(14, chipW - 12 - pctW - 2);
+    chip.name.setHidden(false);
+    chip.name.setFont(isCur ? FONTS.chipNameActive : FONTS.chipName);
+    chip.name.setTextColor(isCur ? pal.jade : pal.textSub);
+    chip.name.setStringValue($(label));
+    chip.name.setFrame($.NSMakeRect(x + 6, y + 4.5, nameW, 13));
+
+    chip.pct.setHidden(false);
+    chip.pct.setTextColor(isCur ? pal.jade : pal.muted);
+    chip.pct.setStringValue($(pctStr));
+    chip.pct.setFrame($.NSMakeRect(x + chipW - 6 - pctW, y + 4.5, pctW, 13));
+
+    chipHitRects.push({
+      x: x,
+      y: 34 + y,
+      w: chipW,
+      h: 22,
+      conversationId: s.conversationId
+    });
   }
 }
 
-function applyDragAt(mouseX, mouseY) {
-  var dx = mouseX - dragStartMouseX;
-  var dy = mouseY - dragStartMouseY;
-  var pos = clampOrigin(dragStartWinX + dx, dragStartTopY + dy, WIDTH, currentH);
-  currentX = pos.x;
-  currentTopY = pos.topY;
-  var frame = $.NSMakeRect(currentX, currentTopY - currentH, WIDTH, currentH);
-  panel.setFrameOrigin($.NSMakePoint(frame.origin.x, frame.origin.y));
+function applyStatus(st) {
+  if (!st) return;
+  latestStatus = st;
+  if (st.locale === "en" || st.locale === "zh") {
+    LOCALE = st.locale;
+  }
+  if (st.island && typeof st.island.hostOnly === "boolean") {
+    HOST_ONLY = st.island.hostOnly;
+  }
+
+  var nextTheme = resolveGlassMode(st.themeMode || "dark");
+  if (nextTheme !== activeTheme) {
+    applyGlassTheme(nextTheme);
+    lastRenderKey = "";
+  }
+  var pal = PALETTES[activeTheme] || PALETTES.dark;
+  var d = dict();
+
+  var sessList = Array.isArray(st.recentSessions) ? st.recentSessions.slice(0, 3) : [];
+  var prevSessCount = visibleSessions.length;
+  visibleSessions = sessList.length >= 2 ? sessList : [];
+  if (isExpanded && (prevSessCount >= 2) !== (visibleSessions.length >= 2)) {
+    updateDesiredSize();
+  }
+
+  var isCold = Number(st.turnCount || 0) <= 0 || st.ttlStatus === "expired" || st.ttlStatus === "cold";
+  var hasSample = st.hasCacheSample !== undefined ? Boolean(st.hasCacheSample) : Number(st.turnCount || 0) > 0;
+  var weightedHit = Number(st.weightedHitRate || 0);
+
+  var ctxText = fmtTok(st.currentContextTokens);
+  var pctVal = Math.round(Number(st.usagePct || 0));
+  var pctText = pctVal + "%";
+  var hitText = Number(st.turnCount || 0) > 0 ? Math.round(weightedHit * 100) + "%" : "--";
+  var ttlText = Number(st.turnCount || 0) > 0 ? fmtSec(st.ttlRemainingSec) : d.idle;
+  var titleText = st.workspaceName && st.title ? st.workspaceName + " / " + st.title : (st.title || "agy-pulse");
+  var spentUsd = Number(st.cost && st.cost.spentUsd ? st.cost.spentUsd : 0);
+  var savedUsd = Number(st.cost && st.cost.savedTotalUsd ? st.cost.savedTotalUsd : 0);
+  var costText = "≈ " + fmtUsd(spentUsd);
+  var turnText = Number(st.turnCount || 0) > 0
+    ? d.turnFmt(fmtTok(st.lastTurnCachedTokens), fmtTok(st.lastTurnUncachedTokens))
+    : d.waiting;
+  var savedRaw = savedUsd > 0
+    ? fmtUsd(savedUsd)
+    : fmtTok(st.savings && st.savings.session ? st.savings.session.estSavedTokens : 0);
+  var savedText = d.savedFmt(savedRaw);
+
+  var sessKey = visibleSessions.map(function (s) {
+    return (s.conversationId || "") + ":" + Math.round(s.usagePct || 0) + ":" + (s.workspaceName || s.title || "");
+  }).join("|");
+  var renderKey = [
+    activeTheme, LOCALE, st.conversationId || "", st.watermark || "", st.ttlStatus || "",
+    isCold ? 1 : 0, hasSample ? 1 : 0, ctxText, pctText, hitText, ttlText,
+    titleText, costText, turnText, savedText, sessKey
+  ].join("\t");
+  if (renderKey === lastRenderKey) return;
+  lastRenderKey = renderKey;
+
+  var wmColor = st.watermark === "critical" ? pal.high : st.watermark === "warn" ? pal.amber : pal.jade;
+  var dotColor = st.watermark === "critical"
+    ? pal.high
+    : (st.watermark === "warn" || st.ttlStatus === "expiring")
+      ? pal.amber
+      : isCold
+        ? pal.muted
+        : pal.jade;
+  var dotGlowColor = st.watermark === "critical"
+    ? pal.highGlow
+    : (st.watermark === "warn" || st.ttlStatus === "expiring")
+      ? pal.amberGlow
+      : isCold
+        ? pal.clear
+        : pal.jadeGlow;
+  var hitColor = (Number(st.turnCount || 0) <= 0 || !hasSample || weightedHit < 0.7)
+    ? pal.muted
+    : weightedHit < 0.85
+      ? pal.amber
+      : pal.jade;
+  var ttlFg = isCold ? pal.muted : st.ttlStatus === "expiring" ? pal.amber : pal.jade;
+  var ttlBg = isCold ? pal.mutedSoft : st.ttlStatus === "expiring" ? pal.amberSoft : pal.jadeSoft;
+
+  dotGlow.setFillColor(dotGlowColor);
+  dotView.setFillColor(dotColor);
+
+  ctxField.setStringValue($(ctxText));
+  pctField.setStringValue($(pctText));
+  hitField.setStringValue($(hitText));
+  hitField.setTextColor(hitColor);
+  ttlField.setStringValue($(ttlText));
+  ttlField.setTextColor(ttlFg);
+  ttlPill.setFillColor(ttlBg);
+  layoutCompactBar(ctxText, pctText, hitText, ttlText);
+
+  titleField.setStringValue($(titleText));
+  costField.setStringValue($(costText));
+  barFill.setFillColor(wmColor);
+  turnField.setStringValue($(turnText));
+  savedField.setStringValue($(savedText));
+  layoutDetailRows(costText, savedText, st.usagePct);
+  layoutSessionChips(st, pal);
 }
 
-ObjC.registerSubclass({
-  name: "PulseDragTickTarget",
-  superclass: "NSObject",
-  methods: {
-    "onDragTick:": {
-      types: ["void", ["id"]],
-      implementation: function () {
-        if (!isDragging) return;
-        var loc = $.NSEvent.mouseLocation;
-        applyDragAt(loc.x, loc.y);
-        var buttons = $.NSEvent.pressedMouseButtons;
-        if ((buttons & 1) === 0) {
-          stopDragLoop(true);
-        }
-      }
-    }
+function sendAction(payload) {
+  var data = httpRequestJson("POST", "/api/island", payload);
+  if (data && data.status) {
+    applyStatus(data.status);
   }
-});
-var dragTickTarget = $.PulseDragTickTarget.alloc.init;
-retainedObjects.push(dragTickTarget);
+}
 
-// WKScriptMessageHandler WITHOUT `protocols` (avoids JXA -2700 error)
-ObjC.registerSubclass({
-  name: "PulseIslandMessageHandler",
-  superclass: "NSObject",
-  methods: {
-    "userContentController:didReceiveScriptMessage:": {
-      types: ["void", ["id", "id"]],
-      implementation: function (_ucc, message) {
-        try {
-          var bodyStr = ObjC.unwrap(message.body);
-          var payload = typeof bodyStr === "string" ? JSON.parse(bodyStr) : bodyStr;
-          if (!payload || !payload.type) return;
-
-          if (payload.type === "setHoverState") {
-            isExpanded = Boolean(payload.expanded);
-            isMenuOpen = Boolean(payload.menuOpen);
-            if (typeof payload.expandedH === "number" && isFinite(payload.expandedH)) {
-              desiredExpandedH = Math.max(104, Math.min(180, Math.round(payload.expandedH)));
-            }
-            if (typeof payload.menuH === "number" && isFinite(payload.menuH)) {
-              desiredMenuH = Math.max(170, Math.min(340, Math.round(payload.menuH)));
-            }
-            updateDesiredSize();
-          } else if (payload.type === "setHostOnly") {
-            HOST_ONLY = Boolean(payload.value);
-          } else if (payload.type === "setTheme") {
-            applyGlassTheme(String(payload.value || "dark"));
-          } else if (payload.type === "dragStart") {
-            stopDragLoop(false);
-            var loc = $.NSEvent.mouseLocation;
-            isDragging = true;
-            dragStartMouseX = loc.x;
-            dragStartMouseY = loc.y;
-            dragStartWinX = currentX;
-            dragStartTopY = currentTopY;
-            dragTimer = $.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(
-              0.016,
-              dragTickTarget,
-              "onDragTick:",
-              $(),
-              true
-            );
-          } else if (payload.type === "dragMove") {
-            if (isDragging) {
-              var locM = $.NSEvent.mouseLocation;
-              applyDragAt(locM.x, locM.y);
-            }
-          } else if (payload.type === "dragEnd") {
-            stopDragLoop(true);
-          } else if (payload.type === "close") {
-            stopDragLoop(false);
-            removeLock();
-            app.terminate($());
-          }
-        } catch (e) {}
-      }
-    }
+function pollNow() {
+  if (PARENT_PID > 1 && !isPidAlive(PARENT_PID)) {
+    removeLock();
+    app.terminate($());
+    return;
   }
-});
-var msgHandler = $.PulseIslandMessageHandler.alloc.init;
-retainedObjects.push(msgHandler);
-userContentController.addScriptMessageHandlerName(msgHandler, $("pulseIsland"));
+  syncHostVisibility();
+  if (isHiddenByHost) return;
+  var st = httpRequestJson("GET", "/api/status", null);
+  if (st) applyStatus(st);
+}
 
 function isAntigravityFrontmost() {
   if (!HOST_ONLY) return true;
@@ -411,65 +921,165 @@ function isAntigravityFrontmost() {
   if (!front || front.isNil()) return true;
   var name = front.localizedName && !front.localizedName.isNil() ? ObjC.unwrap(front.localizedName) : "";
   var bid = front.bundleIdentifier && !front.bundleIdentifier.isNil() ? ObjC.unwrap(front.bundleIdentifier) : "";
-  var pid = front.processIdentifier;
-  if (pid === myPid) return true;
+  if (front.processIdentifier === myPid) return true;
   return /antigravity/i.test(name) || /antigravity/i.test(bid);
 }
 
-var tickCounter = 0;
+function reschedulePollTimer(intervalSec) {
+  if (pollTimer && currentPollInterval === intervalSec) return;
+  if (pollTimer) {
+    try { pollTimer.invalidate; } catch (e) {}
+    pollTimer = null;
+  }
+  currentPollInterval = intervalSec;
+  pollTimer = $.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(
+    intervalSec,
+    controller,
+    "onPollTick:",
+    $(),
+    true
+  );
+  try { pollTimer.setTolerance(intervalSec * 0.25); } catch (e) {}
+}
+
+function syncHostVisibility() {
+  var shouldShow = isAntigravityFrontmost();
+  if (shouldShow && isHiddenByHost) {
+    isHiddenByHost = false;
+    panel.orderFrontRegardless;
+    reschedulePollTimer(POLL_VISIBLE_SEC);
+    var st = httpRequestJson("GET", "/api/status", null);
+    if (st) applyStatus(st);
+  } else if (!shouldShow && !isHiddenByHost) {
+    isHiddenByHost = true;
+    cancelCollapseTimer();
+    isExpanded = false;
+    updateDesiredSize();
+    panel.orderOut($());
+    reschedulePollTimer(POLL_HIDDEN_SEC);
+  }
+}
+
+function cancelCollapseTimer() {
+  if (collapseTimer) {
+    try { collapseTimer.invalidate; } catch (e) {}
+    collapseTimer = null;
+  }
+}
+
+function scheduleCollapseCheck() {
+  cancelCollapseTimer();
+  collapseTimer = $.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(
+    0.16,
+    controller,
+    "onCollapseCheck:",
+    $(),
+    false
+  );
+}
+
+// Native context menu builder & dispatcher
+function addMenuItem(menu, title, actionObj, checked) {
+  var item = $.NSMenuItem.alloc.initWithTitleActionKeyEquivalent($(title), "onMenuAction:", $(""));
+  item.setTarget(controller);
+  item.setRepresentedObject($(JSON.stringify(actionObj)));
+  if (checked) item.setState(1);
+  menu.addItem(item);
+}
+
+function buildContextMenu() {
+  var menu = $.NSMenu.alloc.initWithTitle($("agy-pulse"));
+  var d = dict();
+  var st = latestStatus || {};
+  if (visibleSessions.length >= 2) {
+    for (var i = 0; i < visibleSessions.length; i++) {
+      var s = visibleSessions[i];
+      var isCur = s.conversationId === st.conversationId;
+      var label = s.workspaceName && s.title
+        ? s.workspaceName + " / " + s.title
+        : (s.workspaceName || s.title || String(s.conversationId || "").slice(0, 8));
+      addMenuItem(
+        menu,
+        label + " (" + Math.round(s.usagePct || 0) + "%)",
+        { action: "selectConversation", conversationId: s.conversationId },
+        isCur
+      );
+    }
+    menu.addItem($.NSMenuItem.separatorItem);
+  }
+  var hostOn = st.island ? Boolean(st.island.hostOnly) : HOST_ONLY;
+  var autoOn = st.island ? Boolean(st.island.autoLaunch) : true;
+  addMenuItem(menu, d.mHost(hostOn), { action: "setHostOnly", value: !hostOn }, hostOn);
+  addMenuItem(menu, d.mAuto(autoOn), { action: "setAutoLaunch", value: !autoOn }, autoOn);
+  addMenuItem(
+    menu,
+    activeTheme === "dark" ? d.mThemeLight : d.mThemeDark,
+    { action: "setTheme", value: activeTheme === "dark" ? "light" : "dark" },
+    false
+  );
+  addMenuItem(menu, d.mLang, { action: "setLocale", value: LOCALE === "zh" ? "en" : "zh" }, false);
+  menu.addItem($.NSMenuItem.separatorItem);
+  addMenuItem(menu, d.mClose, { action: "close" }, false);
+  return menu;
+}
+
 ObjC.registerSubclass({
-  name: "PulseWatchdogTarget",
+  name: "PulseIslandController",
   superclass: "NSObject",
   methods: {
-    "onHoverTick:": {
+    "onPollTick:": {
       types: ["void", ["id"]],
       implementation: function () {
-        tickCounter += 1;
-
-        if (!isDragging && !isHiddenByHost) {
-          var pt = $.NSEvent.mouseLocation;
-          var fr = panel.frame;
-          var inside =
-            pt.x >= fr.origin.x - 4 &&
-            pt.x <= fr.origin.x + fr.size.width + 4 &&
-            pt.y >= fr.origin.y - 4 &&
-            pt.y <= fr.origin.y + fr.size.height + 4;
-          if (inside) {
-            leaveMissTicks = 0;
-            if (!nativeHovered) {
-              nativeHovered = true;
-              evalJs("window.__pulseIslandHover && window.__pulseIslandHover(true);");
-            }
-          } else if (nativeHovered) {
-            leaveMissTicks += 1;
-            if (leaveMissTicks >= 2) {
-              nativeHovered = false;
-              leaveMissTicks = 0;
-              evalJs("window.__pulseIslandHover && window.__pulseIslandHover(false);");
-            }
-          }
+        pollNow();
+      }
+    },
+    "onCollapseCheck:": {
+      types: ["void", ["id"]],
+      implementation: function () {
+        collapseTimer = null;
+        if (isDragging || isMenuOpen || !isExpanded) return;
+        var pt = $.NSEvent.mouseLocation;
+        var fr = panel.frame;
+        var inside =
+          pt.x >= fr.origin.x - 2 &&
+          pt.x <= fr.origin.x + fr.size.width + 2 &&
+          pt.y >= fr.origin.y - 2 &&
+          pt.y <= fr.origin.y + fr.size.height + 2;
+        if (!inside) {
+          isExpanded = false;
+          updateDesiredSize();
         }
-
-        if (tickCounter % 5 === 0) {
-          if (PARENT_PID > 1 && !isPidAlive(PARENT_PID)) {
+      }
+    },
+    "onMenuAction:": {
+      types: ["void", ["id"]],
+      implementation: function (sender) {
+        try {
+          var raw = ObjC.unwrap(sender.representedObject);
+          var payload = JSON.parse(raw);
+          if (!payload || !payload.action) return;
+          if (payload.action === "close") {
+            httpRequestJson("POST", "/api/island", { action: "dismiss" });
             removeLock();
             app.terminate($());
             return;
           }
-          var shouldShow = isAntigravityFrontmost();
-          if (shouldShow && isHiddenByHost) {
-            isHiddenByHost = false;
-            panel.orderFrontRegardless;
-          } else if (!shouldShow && !isHiddenByHost) {
-            isHiddenByHost = true;
-            isExpanded = false;
-            isMenuOpen = false;
-            nativeHovered = false;
-            updateDesiredSize();
-            evalJs("window.__pulseIslandHover && window.__pulseIslandHover(false);");
-            panel.orderOut($());
+          if (payload.action === "setHostOnly") {
+            HOST_ONLY = Boolean(payload.value);
+          } else if (payload.action === "setTheme") {
+            applyGlassTheme(String(payload.value || "dark"));
+          } else if (payload.action === "setLocale") {
+            LOCALE = payload.value === "zh" ? "zh" : "en";
           }
-        }
+          sendAction(payload);
+          syncHostVisibility();
+        } catch (e) {}
+      }
+    },
+    "onAppActivate:": {
+      types: ["void", ["id"]],
+      implementation: function () {
+        syncHostVisibility();
       }
     },
     "onScreenChange:": {
@@ -484,43 +1094,50 @@ ObjC.registerSubclass({
     "onAppTerminate:": {
       types: ["void", ["id"]],
       implementation: function () {
-        stopDragLoop(false);
+        cancelCollapseTimer();
+        if (pollTimer) {
+          try { pollTimer.invalidate; } catch (e) {}
+          pollTimer = null;
+        }
         removeLock();
       }
     }
   }
 });
 
-var watchdog = $.PulseWatchdogTarget.alloc.init;
-retainedObjects.push(watchdog);
+var controller = $.PulseIslandController.alloc.init;
+retainedObjects.push(controller);
 
-var hoverTimer = $.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(
-  0.12,
-  watchdog,
-  "onHoverTick:",
-  $(),
-  true
+applyGlassTheme(activeTheme);
+applyRoundedGeometry(WIDTH, currentH, currentR);
+layoutCompactBar("0", "0%", "--", dict().idle);
+
+$.NSWorkspace.sharedWorkspace.notificationCenter.addObserverSelectorNameObject(
+  controller,
+  "onAppActivate:",
+  $.NSWorkspaceDidActivateApplicationNotification,
+  $()
 );
-retainedObjects.push(hoverTimer);
-
 $.NSNotificationCenter.defaultCenter.addObserverSelectorNameObject(
-  watchdog,
+  controller,
   "onScreenChange:",
   $.NSApplicationDidChangeScreenParametersNotification,
   $()
 );
 $.NSNotificationCenter.defaultCenter.addObserverSelectorNameObject(
-  watchdog,
+  controller,
   "onAppTerminate:",
   $.NSApplicationWillTerminateNotification,
   $()
 );
 
-if (BRIDGE_URL) {
-  var targetUrl = BRIDGE_URL + "/island.html?token=" + encodeURIComponent(BRIDGE_TOKEN);
-  var req = $.NSURLRequest.requestWithURL($.NSURL.URLWithString($(targetUrl)));
-  webView.loadRequest(req);
+if (isAntigravityFrontmost()) {
+  panel.orderFrontRegardless;
+  reschedulePollTimer(POLL_VISIBLE_SEC);
+  pollNow();
+} else {
+  isHiddenByHost = true;
+  reschedulePollTimer(POLL_HIDDEN_SEC);
 }
 
-panel.orderFrontRegardless;
 app.run;

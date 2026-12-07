@@ -7,7 +7,12 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { analyzeTranscriptCache, computeTranscriptCost, inspectTranscriptReadState } from "../src/core/cache-analyzer.mjs";
+import {
+  analyzeTranscriptCache,
+  computeTranscriptCost,
+  inspectTranscriptReadState,
+  summarizeConversationBrief
+} from "../src/core/cache-analyzer.mjs";
 import { compactCliOutput, detectUnboundedFileDump, shouldFilterCommand } from "../src/core/cli-rules.mjs";
 import { getEffectiveConfig, resolveEffectiveLocale, updateConfigFile } from "../src/core/config.mjs";
 import { buildOutline } from "../src/core/outline.mjs";
@@ -735,11 +740,16 @@ test("dashboard sidecar enforces loopback token, CSRF, 413, human-driven multi-s
     assert.doesNotMatch(paneHtml, /id="btn-lock"/);
     // Ensure String.prototype.replace did not swallow `$$` in fmtUsd template literals
     assert.match(paneHtml, /return `\$\$\{v\.toFixed\(2\)\}`/);
+    // Spectrum axis matches the 20-column bar grid & low-hit / bust / dialogue avoid harsh coral red
+    assert.match(paneHtml, /\.spec-axis\s*\{[^}]*grid-template-columns:\s*repeat\(20,\s*minmax\(0,\s*1fr\)\)[^}]*padding:\s*0 8px;/s);
+    assert.match(paneHtml, /\.spec-bar\.cold\s*\{\s*background:\s*var\(--slate\);\s*\}/);
+    assert.doesNotMatch(paneHtml, /--coral/);
     const islandHtml = await (await fetch(`${bridge.url}/island.html?token=${bridge.token}`)).text();
     assert.match(islandHtml, /id="m-lang"/);
     assert.match(islandHtml, /id="session-switcher"/);
     assert.match(islandHtml, /id="cost-spent"/);
     assert.doesNotMatch(islandHtml, /id="m-lock"/);
+    assert.doesNotMatch(islandHtml, /--coral/);
   } finally {
     await ctrl.close();
     sb.cleanup();
@@ -1078,6 +1088,79 @@ test("per-file read-slice savings budget prevents inflation and post-compact spe
     const capLog = logLines.find((l) => l.event === "pre_tool_action" && l.kind === "read_head_cap");
     assert.ok(capLog, "expected read_head_cap diag log");
     assert.ok(capLog.returnedBytes > 0 && capLog.returnedBytes < 10000, `expected measured <10KB, got ${capLog.returnedBytes}`);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("memory optimizations: incremental mtime cache invalidates on append, chunked UTF-8 cost scan stays exact, and macOS island avoids WebKit/CGColor", () => {
+  const sb = makeSandbox();
+  try {
+    const base = Date.now() - 40_000;
+    // Build a >300 KB transcript with multibyte Chinese payloads spanning the 256 KB chunk boundary
+    const padText = "中文边界测试内容".repeat(400);
+    const entries = [];
+    for (let i = 0; i < 40; i++) {
+      entries.push({
+        step_index: i * 2 + 1,
+        source: "MODEL",
+        type: "GENERIC",
+        created_at: new Date(base + i * 500).toISOString(),
+        content: padText
+      });
+    }
+    entries.push({
+      step_index: 90,
+      source: "MODEL",
+      type: "PLANNER_RESPONSE",
+      created_at: new Date(base + 25_000).toISOString(),
+      model: "gemini-4-neon-xhigh",
+      input_tokens: 10000,
+      cache_read_tokens: 40000,
+      output_tokens: 1000
+    });
+    const tPath = writeFakeTranscript(sb.agyDir, "conv-chunk-cache", entries);
+    assert.ok(fs.statSync(tPath).size > 260 * 1024, "fixture should exceed 256 KB chunk size");
+
+    const costRes = computeTranscriptCost(tPath, { dataDir: sb.dataDir, env: sb.env, allowRemoteFetch: false });
+    assert.equal(costRes.turnCount, 1);
+    assert.ok(costRes.spentUsd > 0);
+
+    const a1 = analyzeTranscriptCache(tPath, { conversationId: "conv-chunk-cache", dataDir: sb.dataDir, env: sb.env });
+    const a2 = analyzeTranscriptCache(tPath, { conversationId: "conv-chunk-cache", dataDir: sb.dataDir, env: sb.env });
+    assert.equal(a1.currentContextTokens, 50000);
+    assert.equal(a2.currentContextTokens, 50000);
+    // Cached arrays are reused when mtime/size are unchanged
+    assert.equal(a1.recentTurns, a2.recentTurns);
+
+    const brief1 = summarizeConversationBrief({ conversationId: "conv-chunk-cache", transcriptPath: tPath }, { env: sb.env });
+    assert.equal(brief1.currentContextTokens, 50000);
+
+    // Appending a new turn invalidates both analysis & brief caches immediately
+    entries.push({
+      step_index: 92,
+      source: "MODEL",
+      type: "PLANNER_RESPONSE",
+      created_at: new Date(base + 30_000).toISOString(),
+      model: "gemini-4-neon-xhigh",
+      input_tokens: 3000,
+      cache_read_tokens: 50000,
+      output_tokens: 500
+    });
+    writeFakeTranscript(sb.agyDir, "conv-chunk-cache", entries);
+
+    const a3 = analyzeTranscriptCache(tPath, { conversationId: "conv-chunk-cache", dataDir: sb.dataDir, env: sb.env });
+    assert.equal(a3.currentContextTokens, 53000);
+    assert.equal(a3.turnCount, 2);
+    const brief2 = summarizeConversationBrief({ conversationId: "conv-chunk-cache", transcriptPath: tPath }, { env: sb.env });
+    assert.equal(brief2.currentContextTokens, 53000);
+
+    // Pure native AppKit macOS island must not import WebKit/WKWebView or call CGColor (ARM64e PAC safety)
+    const macIslandSrc = fs.readFileSync(path.join(REPO_ROOT, "sidecars/dashboard/island-mac.js"), "utf8");
+    assert.doesNotMatch(macIslandSrc, /WebKit|WKWebView/);
+    assert.doesNotMatch(macIslandSrc, /\.CGColor\b/);
+    assert.match(macIslandSrc, /NSTrackingArea/);
+    assert.match(macIslandSrc, /NSWorkspaceDidActivateApplicationNotification/);
   } finally {
     sb.cleanup();
   }

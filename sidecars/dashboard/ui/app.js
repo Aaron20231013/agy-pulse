@@ -236,7 +236,7 @@
   }
 
   function setTone(el, tone) {
-    el.classList.remove("jade", "amber", "coral", "warn", "critical", "muted");
+    el.classList.remove("jade", "amber", "warn", "critical", "muted");
     if (tone) el.classList.add(tone);
   }
 
@@ -306,7 +306,7 @@
     const pct = Math.round((turn.hitRate || 0) * 100);
     rateEl.textContent = dict.hitFmt(pct);
     const isColdStart = Boolean(turn.isColdStart);
-    setTone(rateEl, isColdStart ? "muted" : turn.isBust ? "coral" : pct < 75 ? "amber" : "jade");
+    setTone(rateEl, isColdStart || turn.isBust || pct < 70 ? "muted" : pct < 75 ? "amber" : "jade");
 
     const parts = [];
     if (turn.gapSec > 0) parts.push(dict.gapFmt(turn.gapSec));
@@ -321,6 +321,16 @@
     if (turn.model) parts.push(turn.model);
     if (turn.toolSummary) parts.push(turn.toolSummary);
     causeEl.textContent = parts.join(" · ");
+  }
+
+  function appendAxisTick(axis, text, colStart, alignClass, colSpan = 1) {
+    const cell = document.createElement("span");
+    cell.className = `spec-tick ${alignClass}`;
+    cell.style.gridColumn = colSpan > 1 ? `${colStart} / span ${colSpan}` : String(colStart);
+    const label = document.createElement("span");
+    label.textContent = text;
+    cell.appendChild(label);
+    axis.appendChild(cell);
   }
 
   function renderSpectrum(turns, convId = lastRenderedConvId) {
@@ -346,11 +356,9 @@
       }
       const axis = document.getElementById("spec-axis");
       axis.textContent = "";
-      for (const label of [dict.axisOlder, dict.axisMid, dict.axisLatest]) {
-        const s = document.createElement("span");
-        s.textContent = label;
-        axis.appendChild(s);
-      }
+      appendAxisTick(axis, dict.axisOlder, 1, "tick-left");
+      appendAxisTick(axis, dict.axisMid, 10, "tick-center", 2);
+      appendAxisTick(axis, dict.axisLatest, SLOTS, "tick-right");
       renderTurnReadout(null, 0, 0);
       return;
     }
@@ -399,7 +407,7 @@
       const bar = document.createElement("span");
       bar.className = "spec-bar";
       if (turn.isColdStart) bar.classList.add("coldstart");
-      else if (turn.isBust) bar.classList.add("cold");
+      else if (turn.isBust || pct < 70) bar.classList.add("cold");
       else if (pct < 75) bar.classList.add("warn");
       bar.style.height = `${Math.max(turn.isColdStart ? 18 : 12, Math.min(100, pct))}%`;
       btn.appendChild(bar);
@@ -412,14 +420,21 @@
 
     const axis = document.getElementById("spec-axis");
     axis.textContent = "";
+    const firstSlot = padCount;
+    const lastSlot = SLOTS - 1;
     const first = list[0];
-    const mid = list[Math.floor(list.length / 2)];
     const last = list[list.length - 1];
-    for (const label of [`#${first.stepIndex}`, `#${mid.stepIndex}`, `#${last.stepIndex}`]) {
-      const s = document.createElement("span");
-      s.textContent = label;
-      axis.appendChild(s);
+    if (lastSlot - firstSlot >= 4) {
+      appendAxisTick(axis, `#${first.stepIndex}`, firstSlot + 1, "tick-left");
     }
+    if (list.length >= 9) {
+      const midIdx = Math.floor((list.length - 1) / 2);
+      const midSlot = padCount + midIdx;
+      if (midSlot - firstSlot >= 4 && lastSlot - midSlot >= 4) {
+        appendAxisTick(axis, `#${list[midIdx].stepIndex}`, midSlot + 1, "tick-center");
+      }
+    }
+    appendAxisTick(axis, `#${last.stepIndex}`, lastSlot + 1, "tick-right");
 
     renderTurnReadout(list[activeIdx], activeIdx, list.length);
   }
@@ -434,7 +449,7 @@
       { key: "file", label: dict.comp.file, color: "var(--sky)" },
       { key: "terminal", label: dict.comp.terminal, color: "var(--amber)" },
       { key: "search", label: dict.comp.search, color: "var(--jade)" },
-      { key: "dialogue", label: dict.comp.dialogue, color: "var(--coral)" },
+      { key: "dialogue", label: dict.comp.dialogue, color: "var(--violet)" },
       { key: "other", label: dict.comp.other, color: "var(--slate)" }
     ];
     for (const it of items) {
@@ -544,13 +559,11 @@
       hitEl,
       st.turnCount === 0
         ? ""
-        : !hasSample
+        : !hasSample || st.weightedHitRate < 0.7
           ? "muted"
-          : st.weightedHitRate < 0.7
-            ? "coral"
-            : st.weightedHitRate < 0.85
-              ? "amber"
-              : "jade"
+          : st.weightedHitRate < 0.85
+            ? "amber"
+            : "jade"
     );
 
     const ttlBar = document.getElementById("pop-ttl-bar");
@@ -676,6 +689,14 @@
   }
 
   let polling = false;
+  let pollTimer = null;
+
+  function scheduleNextPoll() {
+    if (pollTimer) clearTimeout(pollTimer);
+    const delay = document.visibilityState === "visible" ? 2000 : 8000;
+    pollTimer = setTimeout(poll, delay);
+  }
+
   async function poll() {
     if (polling) return;
     polling = true;
@@ -695,6 +716,7 @@
     } catch {
     } finally {
       polling = false;
+      scheduleNextPoll();
     }
   }
 
@@ -783,5 +805,4 @@
 
   applyLocaleStatic(currentLocale);
   poll();
-  setInterval(poll, 1600);
 })();
