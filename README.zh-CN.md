@@ -52,7 +52,7 @@
 - **交互式 20 轮缓存检视谱**：点击任意轮次柱条即可固定检视步号、模型、命中率、间隔秒数、命中/新增拆分及精确失效归因（`ttl_expired`、`model_switch`、`prefix_change`、`context_reset`）。
 - **稳定多会话跟随与灵动岛快速切换**：灵动岛仅跟随人类主动动作（最新发送消息、侧边栏切换或灵动岛点选），并行后台工具循环绝不抢占焦点；同时在灵动岛悬停卡片与右键菜单内提供最近活跃会话列表，一键切换查看。
 - **跨平台原生灵动岛**：
-  - **macOS**：精致 `278×34` 非抢焦点浮动 `NSPanel` + 原生 `NSVisualEffectView` 实时毛玻璃（`HUDWindow` 暗黑 / `Popover` 浅色），通过精确圆角 `maskImage` 消除四角残影，支持平滑拖拽记忆位置、原生指针防粘连自动折叠及“仅在 Antigravity 内显示”。
+  - **macOS**：精致 `278×34` 非抢焦点浮动 `NSPanel`，基于纯原生 AppKit 控件绘制（`NSVisualEffectView` + `NSBox`/`NSTextField`/`NSMenu`，零 `WKWebView` / 零 WebKit XPC 进程），通过精确圆角 `maskImage` 消除四角残影，配合原生 `NSTrackingArea` 悬停自动折叠、事件驱动的“仅在 Antigravity 内显示”与平滑拖拽位置记忆。
   - **Windows**：半透明 WPF 悬浮药丸（`296px`），支持悬停详情抽屉、拖拽记忆与双语右键菜单。
 - **4 个精简批处理 MCP 工具（`pulse`）**：
   - `batch_search` — 批量文本 / 正则 / glob / 只读 git 搜索（优先调用 `rg`，无 `rg` 自动回退纯 Node）
@@ -119,6 +119,20 @@ node src/cli/install.mjs uninstall --purge
 | `idleWakeupGuard` | `"block"` | 高上下文（`>=120k`）冷缓存状态下的孤立系统唤醒保护：`"off"`、`"warn"`、`"block"`。 |
 
 全部配置项均支持通过 `AGY_PULSE_*` 环境变量覆盖，详见 [`src/core/config.mjs`](./src/core/config.mjs)。
+
+## 资源占用（实测）
+
+基于 macOS Apple Silicon（`arm64`，Node `v24.18.0`，Antigravity 活跃会话）在引入 `mtimeMs + size` 增量缓存、256 KB 分块流式扫描、SQLite 1 MB 页缓存上限、前后台自适应轮询与纯原生 AppKit 灵动岛后的实测数据：
+
+| 组件 | 进程 | 物理内存足迹 | 均值 / 空闲 CPU | 说明 |
+| --- | --- | --- | --- | --- |
+| 仪表盘 Sidecar | `Antigravity Helper ... server.mjs` | **~32 MB**（峰值 40 MB） | ~0.5% / 0.0% | Antigravity 空载 Sidecar 基线约 27 MB，插件自身增量仅约 5 MB |
+| macOS 灵动岛 | `osascript ... island-mac.js` | **~41 MB**（活跃 RSS ~33 MB） | ~0.6% / 0.1% | 纯原生 AppKit（**0 个 WebKit XPC 进程**），后台隐藏时暂停拉取；关闭灵动岛则为 **0 MB** |
+| MCP 服务 | `node .../src/mcp/server.mjs` | **~16.6 MB** | ~0.04% / 0.0% | Node.js 进程基线底噪，仅工具调用时工作 |
+| 生命周期 Hooks | `PreInvocation` / `PreToolUse` / `PostToolUse` / `SessionStart` | **0 常驻** | 按事件触发 | 短命 `node` 子进程，每次执行数十毫秒即退出 |
+| **常驻合计** | — | **~89 MB**（关闭灵动岛约 **48.5 MB**） | **~1.1%** 均值 / **~0.1%** 空闲 | 较优化前（~226 MB / ~5.5% CPU）内存直降约 60%，CPU 降约 80% |
+
+- **磁盘占用**：插件本体约 **440 KB**（`~/.gemini/config/plugins/agy-pulse`）；运行库 `pulse.db`（含 WAL）约 **800 KB**（按天自动清理过期缓存）；诊断日志单文件上限 2 MB 自动轮转。
 
 ## 项目结构
 

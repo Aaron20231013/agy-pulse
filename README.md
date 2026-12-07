@@ -52,7 +52,7 @@
 - **Interactive 20-Turn Cache Spectrum**: click any bar in the side pane to inspect step index, model, hit rate, idle gap, cached/uncached split, and exact bust attribution (`ttl_expired`, `model_switch`, `prefix_change`, `context_reset`).
 - **Stable Multi-Session Following & Quick Switcher**: the floating island follows only genuine human-initiated activity (latest user message, side-pane activation, or manual selection) so parallel background tool loops never hijack the pill, and surfaces recent active sessions directly inside the hover card and context menu for one-click switching.
 - **Native Cross-Platform Dynamic Island**:
-  - **macOS**: sleek `278×34` non-activating floating `NSPanel` backed by native `NSVisualEffectView` (`HUDWindow` dark glass & `Popover` light glass) with an exact rounded `maskImage` (zero corner artifacts), pointer-capture dragging, native hover auto-collapse, and optional Antigravity-only visibility.
+  - **macOS**: sleek `278×34` non-activating floating `NSPanel` built with pure native AppKit (`NSVisualEffectView` + `NSBox`/`NSTextField`/`NSMenu`, zero `WKWebView`/WebKit XPC processes) with an exact rounded `maskImage` (zero corner artifacts), native `NSTrackingArea` hover auto-collapse, event-driven Antigravity-only visibility, and smooth drag persistence.
   - **Windows**: translucent WPF pill bar (`296px`) with hover detail drawer, drag persistence, and bilingual right-click controls.
 - **4 Eager Batched MCP Tools (`pulse`)**:
   - `batch_search` — batch text/regex/glob/read-only git searches (`rg` accelerated with pure-Node fallback)
@@ -119,6 +119,20 @@ Example `~/.agy-pulse/config.json`:
 | `idleWakeupGuard` | `"block"` | Guard against isolated cold-cache system wake-ups at `>=120k` tokens: `"off"`, `"warn"`, or `"block"`. |
 
 Every key can also be overridden via `AGY_PULSE_*` environment variables (see [`src/core/config.mjs`](./src/core/config.mjs)).
+
+## Resource Footprint
+
+Measured on macOS Apple Silicon (`arm64`, Node `v24.18.0`, active Antigravity session) with `mtimeMs + size` incremental LRU caches, 256 KB chunked UTF-8 transcript scanning, 1 MB SQLite page-cache caps, adaptive polling, and the pure native AppKit island:
+
+| Component | Process | Physical Footprint | Avg / Idle CPU | Notes |
+| --- | --- | --- | --- | --- |
+| Dashboard Sidecar | `Antigravity Helper ... server.mjs` | **~32 MB** (peak 40 MB) | ~0.5% / 0.0% | Bare Antigravity sidecar baseline is ~27 MB; incremental `agy-pulse` overhead is ~5 MB |
+| macOS Dynamic Island | `osascript ... island-mac.js` | **~41 MB** (active RSS ~33 MB) | ~0.6% / 0.1% | Pure AppKit (**0 WebKit XPC processes**); pauses polling when hidden; **0 MB** if disabled |
+| MCP Server | `node .../src/mcp/server.mjs` | **~16.6 MB** | ~0.04% / 0.0% | Node.js runtime baseline; active only during tool calls |
+| Lifecycle Hooks | `PreInvocation` / `PreToolUse` / `PostToolUse` / `SessionStart` | **0 MB resident** | Event-driven | Ephemeral short-lived Node processes (tens of ms per event) |
+| **Total Resident** | — | **~89 MB** (**~48.5 MB** without island) | **~1.1%** avg / **~0.1%** idle | Down from ~226 MB / ~5.5% CPU prior to incremental caching and WebKit removal |
+
+- **Disk**: installed plugin **~440 KB** (`~/.gemini/config/plugins/agy-pulse`); runtime SQLite (`pulse.db` + WAL) **~800 KB** (daily auto-prune for stale read cache); diagnostic log auto-rotated at 2 MB.
 
 ## Project Layout
 
