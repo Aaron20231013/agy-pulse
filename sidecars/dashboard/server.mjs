@@ -49,13 +49,13 @@ function buildBundledIndexHtml() {
   const css = readUiAsset("styles.css");
   const js = readUiAsset("app.js");
   return html
-    .replace("<!-- INLINE_STYLES -->", `<style>\n${css}\n</style>`)
-    .replace("<!-- INLINE_SCRIPT -->", `<script>\n${js}\n</script>`);
+    .replace("<!-- INLINE_STYLES -->", () => `<style>\n${css}\n</style>`)
+    .replace("<!-- INLINE_SCRIPT -->", () => `<script>\n${js}\n</script>`);
 }
 
 function buildIslandHtml(bridgeToken) {
   const html = readUiAsset("island.html");
-  return html.replace("__PULSE_BRIDGE_TOKEN__", JSON.stringify(bridgeToken));
+  return html.replace("__PULSE_BRIDGE_TOKEN__", () => JSON.stringify(bridgeToken));
 }
 
 function isAllowedLoopbackHost(hostHeader) {
@@ -505,7 +505,7 @@ export function createDashboardController({ dataDir = null, env = process.env, i
             const tok = JSON.stringify(bridgeToken);
             const shim = `<script>window.sidecar={fetch:function(u,o){o=o||{};return fetch(u,{method:o.method||"GET",headers:Object.assign({"Content-Type":"application/json","X-Pulse-Token":${tok}},o.headers||{}),body:o.body});}};</script>`;
             res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
-            res.end(buildBundledIndexHtml().replace('<script src="/preload.js"></script>', shim));
+            res.end(buildBundledIndexHtml().replace('<script src="/preload.js"></script>', () => shim));
             return;
           }
 
