@@ -79,31 +79,82 @@ function readPbtxtTitle(root, convId) {
   }
 }
 
+const SUBAGENT_HEAD_CACHE_MAX = 128;
+const RECENT_MAIN_CACHE_MAX = 8;
+const CONV_META_CACHE_MAX = 64;
+const CHILD_IDS_CACHE_MAX = 32;
+
+const subagentHeadCache = new Map();
+const recentMainCache = new Map();
+const convMetaCache = new Map();
+const childIdsCache = new Map();
+
+function lruSet(map, key, value, maxSize) {
+  if (map.has(key)) map.delete(key);
+  else if (map.size >= maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
+function statStamp(filePath) {
+  if (!filePath) return "";
+  try {
+    const st = fs.statSync(filePath);
+    return `${st.mtimeMs}:${st.size}`;
+  } catch {
+    return "";
+  }
+}
+
+export function getSummariesDbStamp(root) {
+  if (!root) return "";
+  const dbPath = path.join(root, "conversation_summaries.db");
+  const mainStamp = statStamp(dbPath);
+  if (!mainStamp) return "";
+  const walStamp = statStamp(`${dbPath}-wal`);
+  return walStamp ? `${mainStamp}|${walStamp}` : mainStamp;
+}
+
+export function getSummariesDbStampForEnv(env = process.env) {
+  return getSummariesDbStamp(resolveAntigravityRoot(env));
+}
+
 export function detectSubagentFromTranscriptHead(transcriptPath) {
+  const stamp = statStamp(transcriptPath);
+  if (!stamp) return { isSubagent: false, parentConversationId: "" };
+  const cacheKey = `${transcriptPath}|${stamp}`;
+  const cached = subagentHeadCache.get(cacheKey);
+  if (cached) return cached;
+
+  let result = { isSubagent: false, parentConversationId: "" };
   try {
     const fd = fs.openSync(transcriptPath, "r");
     try {
-      const buf = Buffer.alloc(4096);
+      const buf = Buffer.allocUnsafe(4096);
       const bytes = fs.readSync(fd, buf, 0, buf.length, 0);
-      if (bytes <= 0) return { isSubagent: false, parentConversationId: "" };
-      const firstLine = buf.subarray(0, bytes).toString("utf8").split(/\r?\n/, 1)[0];
-      if (!firstLine) return { isSubagent: false, parentConversationId: "" };
-      const entry = JSON.parse(firstLine);
-      if (entry?.source === "SYSTEM" && entry?.type === "SYSTEM_MESSAGE") {
-        const content = String(entry.content || "");
-        const m = /sender=([0-9a-f-]{8,64})/i.exec(content);
-        if (m) {
-          return { isSubagent: true, parentConversationId: m[1] };
-        }
-        if (/\[Message\]/.test(content) && /recipient=/.test(content)) {
-          return { isSubagent: true, parentConversationId: "" };
+      if (bytes > 0) {
+        const firstLine = buf.subarray(0, bytes).toString("utf8").split(/\r?\n/, 1)[0];
+        if (firstLine) {
+          const entry = JSON.parse(firstLine);
+          if (entry?.source === "SYSTEM" && entry?.type === "SYSTEM_MESSAGE") {
+            const content = String(entry.content || "");
+            const m = /sender=([0-9a-f-]{8,64})/i.exec(content);
+            if (m) {
+              result = { isSubagent: true, parentConversationId: m[1] };
+            } else if (/\[Message\]/.test(content) && /recipient=/.test(content)) {
+              result = { isSubagent: true, parentConversationId: "" };
+            }
+          }
         }
       }
     } finally {
       fs.closeSync(fd);
     }
   } catch {}
-  return { isSubagent: false, parentConversationId: "" };
+  lruSet(subagentHeadCache, cacheKey, result, SUBAGENT_HEAD_CACHE_MAX);
+  return result;
 }
 
 function openSummariesDb(root) {
@@ -111,7 +162,11 @@ function openSummariesDb(root) {
   if (!fs.existsSync(dbPath)) return null;
   try {
     const DatabaseSync = getDatabaseSync();
-    return new DatabaseSync(dbPath, { readOnly: true, timeout: 250 });
+    const db = new DatabaseSync(dbPath, { readOnly: true, timeout: 250 });
+    try {
+      db.exec("PRAGMA cache_size = -1024; PRAGMA mmap_size = 0;");
+    } catch {}
+    return db;
   } catch {
     return null;
   }
@@ -132,9 +187,16 @@ export function readConversationMeta(convId, { env = process.env, transcriptPath
   if (!id) return empty;
 
   const root = resolveAntigravityRoot(env);
+  const dbStamp = getSummariesDbStamp(root);
+  const pbStamp = statStamp(path.join(root, "annotations", `${id}.pbtxt`));
+  const tStamp = transcriptPath ? statStamp(transcriptPath) : "";
+  const cacheKey = `${root}|${id}|${dbStamp}|${pbStamp}|${tStamp}`;
+  const cached = convMetaCache.get(cacheKey);
+  if (cached) return { ...cached };
+
   const out = { ...empty };
 
-  const db = openSummariesDb(root);
+  const db = dbStamp ? openSummariesDb(root) : null;
   if (db) {
     try {
       const row = db
@@ -173,11 +235,11 @@ export function readConversationMeta(convId, { env = process.env, transcriptPath
     }
   }
 
-  if (!out.title) {
+  if (!out.title && pbStamp) {
     out.title = readPbtxtTitle(root, id);
   }
 
-  if (!out.isSubagent && transcriptPath && fs.existsSync(transcriptPath)) {
+  if (!out.isSubagent && tStamp) {
     const head = detectSubagentFromTranscriptHead(transcriptPath);
     if (head.isSubagent) {
       out.isSubagent = true;
@@ -187,13 +249,20 @@ export function readConversationMeta(convId, { env = process.env, transcriptPath
     }
   }
 
-  return out;
+  lruSet(convMetaCache, cacheKey, out, CONV_META_CACHE_MAX);
+  return { ...out };
 }
 
 export function listChildConversationIds(parentConvId, { env = process.env } = {}) {
   const id = String(parentConvId || "").trim();
   if (!id) return [];
   const root = resolveAntigravityRoot(env);
+  const dbStamp = getSummariesDbStamp(root);
+  if (!dbStamp) return [];
+  const cacheKey = `${root}|${id}|${dbStamp}`;
+  const cached = childIdsCache.get(cacheKey);
+  if (cached) return [...cached];
+
   const db = openSummariesDb(root);
   if (!db) return [];
   const children = new Set();
@@ -219,7 +288,9 @@ export function listChildConversationIds(parentConvId, { env = process.env } = {
       db.close();
     } catch {}
   }
-  return [...children];
+  const list = [...children];
+  lruSet(childIdsCache, cacheKey, list, CHILD_IDS_CACHE_MAX);
+  return [...list];
 }
 
 function parseSqlDateMs(raw) {
@@ -239,10 +310,17 @@ export function listRecentMainConversations({ limit = 6, env = process.env } = {
   const root = resolveAntigravityRoot(env);
   const brainDir = path.join(root, "brain");
   const maxItems = Math.max(1, Math.min(20, Number(limit) || 6));
+  const dbStamp = getSummariesDbStamp(root);
+  if (dbStamp) {
+    const cacheKey = `${root}|${maxItems}|${dbStamp}`;
+    const cached = recentMainCache.get(cacheKey);
+    if (cached) return cached;
+  }
+
   const items = [];
   const seen = new Set();
 
-  const db = openSummariesDb(root);
+  const db = dbStamp ? openSummariesDb(root) : null;
   if (db) {
     try {
       const rows = db
@@ -287,7 +365,12 @@ export function listRecentMainConversations({ limit = 6, env = process.env } = {
     }
   }
 
-  if (items.length > 0) return items;
+  if (items.length > 0) {
+    if (dbStamp) {
+      lruSet(recentMainCache, `${root}|${maxItems}|${dbStamp}`, items, RECENT_MAIN_CACHE_MAX);
+    }
+    return items;
+  }
 
   // Fallback when conversation_summaries.db is absent (e.g., isolated sandboxes)
   if (!fs.existsSync(brainDir)) return [];

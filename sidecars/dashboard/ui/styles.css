@@ -13,8 +13,9 @@
   --jade-soft: oklch(0.76 0.13 162 / 0.16);
   --amber: oklch(0.78 0.14 74);
   --amber-soft: oklch(0.78 0.14 74 / 0.16);
-  --coral: oklch(0.69 0.18 24);
-  --coral-soft: oklch(0.69 0.18 24 / 0.18);
+  --amber-high: oklch(0.73 0.13 48);
+  --amber-high-soft: oklch(0.73 0.13 48 / 0.18);
+  --violet: oklch(0.70 0.11 290);
   --sky: oklch(0.74 0.11 232);
   --slate: oklch(0.55 0.02 255);
   --target-size: 28px;
@@ -43,8 +44,9 @@ html[data-theme="light"] {
   --jade-soft: oklch(0.53 0.13 162 / 0.13);
   --amber: oklch(0.60 0.14 70);
   --amber-soft: oklch(0.60 0.14 70 / 0.14);
-  --coral: oklch(0.56 0.18 24);
-  --coral-soft: oklch(0.56 0.18 24 / 0.14);
+  --amber-high: oklch(0.54 0.13 44);
+  --amber-high-soft: oklch(0.54 0.13 44 / 0.14);
+  --violet: oklch(0.53 0.12 290);
   --sky: oklch(0.54 0.12 232);
   --slate: oklch(0.62 0.02 255);
 }
@@ -120,8 +122,8 @@ button:focus-visible {
 }
 
 .glow-dot.critical {
-  background: var(--coral);
-  box-shadow: 0 0 11px var(--coral);
+  background: var(--amber-high);
+  box-shadow: 0 0 11px var(--amber-high);
 }
 
 .glow-dot.muted {
@@ -327,7 +329,6 @@ button:focus-visible {
 
 .dual-v.jade { color: var(--jade); }
 .dual-v.amber { color: var(--amber); }
-.dual-v.coral { color: var(--coral); }
 .dual-v.muted { color: var(--text-mute); }
 
 .dual-sub {
@@ -352,7 +353,7 @@ button:focus-visible {
 }
 
 .thin-fill.warn { background: var(--amber); }
-.thin-fill.critical { background: var(--coral); }
+.thin-fill.critical { background: var(--amber-high); }
 .thin-fill.muted { background: var(--slate); }
 
 /* API Cost & Savings Strip */
@@ -476,7 +477,7 @@ button:focus-visible {
 }
 
 .spec-bar.warn { background: var(--amber); }
-.spec-bar.cold { background: var(--coral); }
+.spec-bar.cold { background: var(--slate); }
 .spec-bar.coldstart { background: var(--slate); opacity: 0.72; }
 
 .spec-col:not(.empty):hover .spec-bar,
@@ -486,13 +487,48 @@ button:focus-visible {
   box-shadow: 0 0 0 1.5px var(--text), 0 0 10px var(--jade-soft);
 }
 
+.spec-col:not(.empty):hover .spec-bar.cold,
+.spec-col:not(.empty):hover .spec-bar.coldstart,
+.spec-col.selected .spec-bar.cold,
+.spec-col.selected .spec-bar.coldstart {
+  box-shadow: 0 0 0 1.5px var(--text);
+}
+
 .spec-axis {
-  display: flex;
-  justify-content: space-between;
+  display: grid;
+  grid-template-columns: repeat(20, minmax(0, 1fr));
+  gap: 3px;
   font-size: 11px;
+  line-height: 16px;
+  min-height: 16px;
   color: var(--text-mute);
   margin-top: -5px;
-  padding: 0 2px;
+  padding: 0 8px;
+}
+
+.spec-tick {
+  position: relative;
+  height: 16px;
+  min-width: 0;
+}
+
+.spec-tick > span {
+  position: absolute;
+  top: 0;
+  white-space: nowrap;
+}
+
+.spec-tick.tick-left > span {
+  left: 0;
+}
+
+.spec-tick.tick-center > span {
+  left: 50%;
+  transform: translateX(-50%);
+}
+
+.spec-tick.tick-right > span {
+  right: 0;
 }
 
 .insp-readout {
@@ -514,7 +550,6 @@ button:focus-visible {
 
 #insp-rate.jade { color: var(--jade); }
 #insp-rate.amber { color: var(--amber); }
-#insp-rate.coral { color: var(--coral); }
 #insp-rate.muted { color: var(--text-mute); }
 
 /* Segmented Table */

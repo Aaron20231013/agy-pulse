@@ -78,7 +78,7 @@ export class StateStore {
           db.exec("PRAGMA journal_mode = WAL;");
         } catch {}
       }
-      db.exec("PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY;");
+      db.exec("PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -1024; PRAGMA mmap_size = 0;");
       const hasMeta = db
         .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta' LIMIT 1")
         .get();

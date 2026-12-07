@@ -204,7 +204,8 @@ $win.ContextMenu = $menu
 $bc = [System.Windows.Media.BrushConverter]::new()
 $brushJade = $bc.ConvertFromString("#34D399")
 $brushAmber = $bc.ConvertFromString("#FBBF24")
-$brushCoral = $bc.ConvertFromString("#F87171")
+$brushHigh = $bc.ConvertFromString("#E69A5C")
+$brushHighLight = $bc.ConvertFromString("#B8652A")
 $brushMuted = $bc.ConvertFromString("#9CA3AF")
 $brushMutedLight = $bc.ConvertFromString("#64748B")
 $brushJadeSoft = $bc.ConvertFromString("#2434D399")
@@ -298,12 +299,13 @@ $refreshBlock = {
     $txtSaved.Text = if ($zh) { "省 $savedText" } else { "Saved $savedText" }
 
     $mutedInk = if ($isLight) { $brushMutedLight } else { $brushMuted }
+    $highInk = if ($isLight) { $brushHighLight } else { $brushHigh }
     $isCold = ([int]$st.turnCount -le 0) -or ($st.ttlStatus -eq "expired") -or ($st.ttlStatus -eq "cold")
     $hasSample = if ($null -ne $st.hasCacheSample) { [bool]$st.hasCacheSample } else { [int]$st.turnCount -gt 0 }
-    $wmBrush = if ($st.watermark -eq "critical") { $brushCoral } elseif ($st.watermark -eq "warn") { $brushAmber } else { $brushJade }
-    $dot.Fill = if ($st.watermark -eq "critical") { $brushCoral } elseif ($st.watermark -eq "warn" -or $st.ttlStatus -eq "expiring") { $brushAmber } elseif ($isCold) { $mutedInk } else { $brushJade }
+    $wmBrush = if ($st.watermark -eq "critical") { $highInk } elseif ($st.watermark -eq "warn") { $brushAmber } else { $brushJade }
+    $dot.Fill = if ($st.watermark -eq "critical") { $highInk } elseif ($st.watermark -eq "warn" -or $st.ttlStatus -eq "expiring") { $brushAmber } elseif ($isCold) { $mutedInk } else { $brushJade }
     $barFill.Background = $wmBrush
-    $txtHit.Foreground = if ([int]$st.turnCount -le 0 -or -not $hasSample) { $mutedInk } elseif ([double]$st.weightedHitRate -lt 0.7) { $brushCoral } elseif ([double]$st.weightedHitRate -lt 0.85) { $brushAmber } else { $brushJade }
+    $txtHit.Foreground = if ([int]$st.turnCount -le 0 -or -not $hasSample -or [double]$st.weightedHitRate -lt 0.7) { $mutedInk } elseif ([double]$st.weightedHitRate -lt 0.85) { $brushAmber } else { $brushJade }
     if ($isCold) {
       $txtTtl.Foreground = $mutedInk
       $ttlPill.Background = $brushMutedSoft
