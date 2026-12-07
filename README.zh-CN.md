@@ -53,7 +53,7 @@
 - **稳定多会话跟随与灵动岛快速切换**：灵动岛仅跟随人类主动动作（最新发送消息、侧边栏切换或灵动岛点选），并行后台工具循环绝不抢占焦点；并在灵动岛内提供最近活跃会话一键切换（macOS 支持悬停卡片与右键菜单，Windows 支持右键菜单）。
 - **跨平台原生灵动岛**：
   - **macOS**：精致 `278×34` 非抢焦点浮动 `NSPanel`，基于纯原生 AppKit 控件绘制（`NSVisualEffectView` + `NSBox`/`NSTextField`/`NSMenu`，零 `WKWebView` / 零 WebKit XPC 进程），通过精确圆角 `maskImage` 消除四角残影，配合原生 `NSTrackingArea` 悬停自动折叠、事件驱动的“仅在 Antigravity 内显示”、进程身份校验单实例锁与平滑拖拽位置记忆。
-  - **Windows**：非抢焦点（`WS_EX_NOACTIVATE`）半透明 WPF 悬浮药丸（`296px`），具备单实例 `Mutex` 平滑交接、完整暗黑/浅色/跟随系统主题、隐藏态自动暂停轮询、多屏拖拽位置记忆、悬停详情抽屉与双语右键菜单。
+  - **Windows**：非抢焦点（`WS_EX_NOACTIVATE`）半透明 WPF 悬浮药丸（`286px`），具备单实例 `Mutex` 平滑交接、完整暗黑/浅色/跟随系统主题、隐藏态自动暂停轮询、多屏拖拽位置记忆、悬停详情抽屉与双语右键菜单。
 - **4 个精简批处理 MCP 工具（`pulse`）**：
   - `batch_search` — 批量文本 / 正则 / glob / 加固只读 git 搜索（优先调用 `rg`，无 `rg` 自动回退纯 Node，支持 `sensitiveFileGuard` 过滤）
   - `read_slices` — 缓存符号大纲与精确多段行切片读取，按 UTF-8 字节安全截断

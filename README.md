@@ -53,7 +53,7 @@
 - **Stable Multi-Session Following & Quick Switcher**: the floating island follows only genuine human-initiated activity (latest user message, side-pane activation, or manual selection) so parallel background tool loops never hijack the pill, and surfaces recent active sessions for one-click switching (hover card + context menu on macOS; context menu on Windows).
 - **Native Cross-Platform Dynamic Island**:
   - **macOS**: sleek `278×34` non-activating floating `NSPanel` built with pure native AppKit (`NSVisualEffectView` + `NSBox`/`NSTextField`/`NSMenu`, zero `WKWebView`/WebKit XPC processes) with an exact rounded `maskImage` (zero corner artifacts), native `NSTrackingArea` hover auto-collapse, event-driven Antigravity-only visibility, PID-verified single-instance locking, and smooth drag persistence.
-  - **Windows**: non-activating (`WS_EX_NOACTIVATE`) translucent WPF pill bar (`296px`) with single-instance `Mutex` handoff, full dark/light/system-auto themes, idle-pause when hidden, multi-monitor drag persistence, hover detail drawer, and bilingual right-click controls.
+  - **Windows**: non-activating (`WS_EX_NOACTIVATE`) translucent WPF pill bar (`286px`) with single-instance `Mutex` handoff, full dark/light/system-auto themes, idle-pause when hidden, multi-monitor drag persistence, hover detail drawer, and bilingual right-click controls.
 - **4 Eager Batched MCP Tools (`pulse`)**:
   - `batch_search` — batch text/regex/glob/hardened read-only git searches (`rg` accelerated with pure-Node fallback and `sensitiveFileGuard` filtering)
   - `read_slices` — cached symbol outlines and targeted multi-range line reads with UTF-8 byte-safe truncation
