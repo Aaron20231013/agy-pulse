@@ -743,6 +743,8 @@ test("dashboard sidecar enforces loopback token, CSRF, 413, human-driven multi-s
     // Spectrum axis matches the 20-column bar grid & low-hit / bust / dialogue avoid harsh coral red
     assert.match(paneHtml, /\.spec-axis\s*\{[^}]*grid-template-columns:\s*repeat\(20,\s*minmax\(0,\s*1fr\)\)[^}]*padding:\s*0 8px;/s);
     assert.match(paneHtml, /\.spec-bar\.cold\s*\{\s*background:\s*var\(--slate\);\s*\}/);
+    assert.match(paneHtml, /\.spec-col\.selected\s+\.spec-bar\s*\{[^}]*box-shadow:\s*inset 0 0 0 1\.5px var\(--text\)/s);
+    assert.doesNotMatch(paneHtml, /scaleY\(1\.04\)/);
     assert.doesNotMatch(paneHtml, /--coral/);
     const islandHtml = await (await fetch(`${bridge.url}/island.html?token=${bridge.token}`)).text();
     assert.match(islandHtml, /id="m-lang"/);

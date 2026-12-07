@@ -284,7 +284,7 @@ button:focus-visible {
   }
 
   .spec-bar {
-    transition: opacity 120ms ease, transform 120ms ease, box-shadow 120ms ease;
+    transition: opacity 120ms ease, box-shadow 120ms ease;
   }
 }
 
@@ -468,6 +468,7 @@ button:focus-visible {
   border-radius: 3px 3px 1px 1px;
   background: var(--jade);
   opacity: 0.56;
+  transform-origin: bottom;
 }
 
 .spec-bar.placeholder {
@@ -483,15 +484,14 @@ button:focus-visible {
 .spec-col:not(.empty):hover .spec-bar,
 .spec-col.selected .spec-bar {
   opacity: 1;
-  transform: scaleY(1.04);
-  box-shadow: 0 0 0 1.5px var(--text), 0 0 10px var(--jade-soft);
+  box-shadow: inset 0 0 0 1.5px var(--text), 0 0 10px var(--jade-soft);
 }
 
 .spec-col:not(.empty):hover .spec-bar.cold,
 .spec-col:not(.empty):hover .spec-bar.coldstart,
 .spec-col.selected .spec-bar.cold,
 .spec-col.selected .spec-bar.coldstart {
-  box-shadow: 0 0 0 1.5px var(--text);
+  box-shadow: inset 0 0 0 1.5px var(--text);
 }
 
 .spec-axis {
