@@ -655,10 +655,29 @@ test("dashboard sidecar enforces loopback token, CSRF, 413, human-driven multi-s
       })
     ).json();
     assert.equal(stPane1.conversationId, "conv-1");
-    // gemini-4-neon: in=3, cacheRead=0.15, out=15 -> spent = 0.30 + 0.135 + 0.15 = 0.585; cacheSaved = 0.9*(3-0.15) = 2.565
+    // gemini-4-neon: in=3, cacheRead=0.15, out=15 -> spent = 0.30 + 0.135 + 0.15 = 0.585
+    // No guardrail savings triggered yet -> plugin savedTotalUsd MUST be 0 (never count baseline cloud cache discount)
     assert.ok(Math.abs(stPane1.cost.spentUsd - 0.585) < 0.002, `unexpected spentUsd: ${stPane1.cost.spentUsd}`);
-    assert.ok(Math.abs(stPane1.cost.cacheSavedUsd - 2.565) < 0.002, `unexpected cacheSavedUsd: ${stPane1.cost.cacheSavedUsd}`);
+    assert.equal(stPane1.cost.savedTotalUsd, 0);
     assert.ok(Array.isArray(stPane1.recentSessions) && stPane1.recentSessions.length >= 2);
+
+    // Record a guardrail saving before the model turn in conv-1 -> computes direct input + subsequent turn reuse savings
+    ctrl.store.db
+      .prepare(
+        "INSERT INTO savings_events (ts_ms, session_id, kind, tool, raw_bytes, returned_bytes, saved_bytes, model) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+      )
+      .run(now - 25000, "conv-1", "read_guard_large", "read_file", 400000, 0, 400000, "gemini-4-neon-xhigh");
+    const stAfterGuard = await (
+      await fetch(`${bridge.url}/api/status`, {
+        method: "POST",
+        headers: { "X-Pulse-Token": bridge.token, "Content-Type": "application/json" },
+        body: JSON.stringify({ conversationId: "conv-1", focused: true, visible: true, signalAtMs: sig1 })
+      })
+    ).json();
+    // 100k tokens saved: direct = 0.1 * $3 = $0.30, reuse across 1 following turn = 0.1 * 1 * $0.15 = $0.015 -> $0.315
+    assert.ok(Math.abs(stAfterGuard.cost.directSavedUsd - 0.3) < 0.002, `direct=${stAfterGuard.cost.directSavedUsd}`);
+    assert.ok(Math.abs(stAfterGuard.cost.reuseSavedUsd - 0.015) < 0.002, `reuse=${stAfterGuard.cost.reuseSavedUsd}`);
+    assert.ok(Math.abs(stAfterGuard.cost.savedTotalUsd - 0.315) < 0.002, `savedTotal=${stAfterGuard.cost.savedTotalUsd}`);
 
     // Background tool loop updating conv-2 without newer user message MUST NOT hijack floating island
     ctrl.store.setMeta("last_active_conv", "conv-2");

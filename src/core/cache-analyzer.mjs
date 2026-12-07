@@ -188,6 +188,7 @@ export function computeTranscriptCost(
     turnCount: 0,
     latestModel: "",
     modelsUsed: [],
+    timeline: [],
     hasFallbackPricing: false,
     remoteFetchPending: false
   };
@@ -238,18 +239,27 @@ export function computeTranscriptCost(
   let hasFallbackPricing = false;
   let remoteFetchPending = false;
   const modelsUsed = new Set();
+  const timeline = [];
 
   for (const line of text.split(/\r?\n/)) {
-    if (!line || line[0] !== "{" || !line.includes("PLANNER_RESPONSE")) continue;
+    if (!line || line[0] !== "{" || (!line.includes("PLANNER_RESPONSE") && !line.includes("CHECKPOINT"))) continue;
     let e;
     try {
       e = JSON.parse(line);
     } catch {
       continue;
     }
+    if (e?.type === "CHECKPOINT") {
+      const cpTs = parseTimestampMs(e.created_at);
+      if (cpTs > 0) timeline.push({ type: "CP", tsMs: cpTs });
+      continue;
+    }
     if (e?.type !== "PLANNER_RESPONSE") continue;
     const counts = extractTokenCounts(e);
     if (counts.totalInput <= 0 && counts.output <= 0) continue;
+
+    const turnTs = parseTimestampMs(e.created_at);
+    if (turnTs > 0) timeline.push({ type: "TURN", tsMs: turnTs });
 
     const model = String(e.model || rollingModel || "").trim();
     if (model) {
@@ -280,6 +290,7 @@ export function computeTranscriptCost(
     turnCount,
     latestModel: rollingModel,
     modelsUsed: [...modelsUsed],
+    timeline,
     hasFallbackPricing,
     remoteFetchPending
   };
@@ -779,14 +790,14 @@ export function analyzeTranscriptCache(
       spentUsd: totalSpentUsd,
       mainSpentUsd: mainCost.spentUsd,
       subagentSpentUsd: roundUsd(subagentSpentUsd),
-      cacheSavedUsd: totalCacheSavedUsd,
-      mainCacheSavedUsd: mainCost.cacheSavedUsd,
-      subagentCacheSavedUsd: roundUsd(subagentCacheSavedUsd),
-      guardrailSavedUsd: 0,
-      savedTotalUsd: totalCacheSavedUsd,
+      directSavedUsd: 0,
+      reuseSavedUsd: 0,
+      savedTotalUsd: 0,
+      cacheDiscountUsd: totalCacheSavedUsd,
       hasFallbackPricing,
       remoteFetchPending,
       modelsUsedCount: modelsUsed.size
-    }
+    },
+    _costTimeline: mainCost.timeline
   };
 }
