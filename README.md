@@ -77,7 +77,8 @@ Example `~/.agy-pulse/config.json`:
 | `themeMode` | `"dark"` | Frosted glass theme: `"dark"`, `"light"`, or `"auto"`. |
 | `islandAutoLaunch` | `true` | Auto-launch native floating Dynamic Island with the sidecar. |
 | `islandHostOnly` | `true` | Show the floating island only while Google Antigravity is frontmost. |
-| `cacheTtlSec` | `null` | Fixed TTL in seconds (`>=30`), or `null` for automatic estimation from model profile & observed hits. |
+| `cacheTtlSec` | `null` | Fixed TTL in seconds (`>=30`), or `null` for automatic estimation (default baseline `900s` / 15 min, auto-calibrated from observed cache hits/misses). |
+| `diagLog` | `true` | Write redacted JSONL diagnostic logs (`~/.agy-pulse/logs/runtime.jsonl`, auto-rotated at 2 MB) covering hook guardrails, CLI compaction, MCP calls, pricing fetches, and island session switches. |
 | `pricingAutoFetch` | `true` | Auto-fetch latest official/LiteLLM pricing JSON in the background when encountering an unrecognized model (`~/.agy-pulse/pricing-cache.json`). |
 | `modelPricing` | `{}` | Optional per-model USD/1M token overrides (`{ "model-key": { "in": 3, "out": 15, "cacheRead": 0.15 } }`). |
 | `sensitiveFileGuard` | `"off"` | Protection on `.env` / private keys / credential paths: `"off"`, `"warn"`, or `"deny"`. |

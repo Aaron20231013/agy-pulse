@@ -2,7 +2,7 @@
 import { spawn } from "node:child_process";
 import { CLI_MAX_BYTES, compactCliOutput } from "../core/cli-rules.mjs";
 import { getEffectiveConfig } from "../core/config.mjs";
-import { logDiagError } from "../core/diag-log.mjs";
+import { logDiag, logDiagError } from "../core/diag-log.mjs";
 import { redactSecrets } from "../core/security.mjs";
 import { StateStore } from "../core/state-db.mjs";
 
@@ -105,6 +105,13 @@ child.on("close", (code) => {
         worktree: args.cwd || "",
         kind: "cli_filter",
         tool: args.rule || "run_command",
+        rawBytes: res.rawBytes,
+        returnedBytes: res.returnedBytes
+      });
+      logDiag("cli-filter", "compacted", {
+        rule: args.rule || "run_command",
+        sessionId: args.sid || "default",
+        code: code ?? 0,
         rawBytes: res.rawBytes,
         returnedBytes: res.returnedBytes
       });

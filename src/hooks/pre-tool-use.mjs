@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { findTranscriptForConversation, inspectTranscriptReadState } from "../core/cache-analyzer.mjs";
 import { detectUnboundedFileDump, shouldFilterCommand } from "../core/cli-rules.mjs";
 import { getEffectiveConfig } from "../core/config.mjs";
-import { logDiagError } from "../core/diag-log.mjs";
+import { logDiag, logDiagError } from "../core/diag-log.mjs";
 import { buildOutline } from "../core/outline.mjs";
 import { detectSensitiveFile, normalizeUserPath } from "../core/security.mjs";
 import { StateStore } from "../core/state-db.mjs";
@@ -123,6 +123,7 @@ function handleRunCommand(ctx, cfg, store) {
         const st = fs.statSync(dump.resolvedPath);
         if (st.isFile() && st.size > cfg.shellDumpMaxBytes) {
           const outline = getOrBuildOutline(store, dump.resolvedPath, st, cfg);
+          const outBytes = Buffer.byteLength(outline, "utf8");
           store.recordSaving({
             sessionId: ctx.sessionId,
             worktree: cmdCwd,
@@ -130,7 +131,16 @@ function handleRunCommand(ctx, cfg, store) {
             tool: "run_command",
             filePath: dump.resolvedPath,
             rawBytes: st.size,
-            returnedBytes: Buffer.byteLength(outline, "utf8")
+            returnedBytes: outBytes
+          });
+          logDiag("hook", "pre_tool_action", {
+            action: "deny",
+            kind: "shell_dump_guard",
+            tool: "run_command",
+            sessionId: ctx.sessionId,
+            target: path.basename(dump.resolvedPath),
+            rawBytes: st.size,
+            returnedBytes: outBytes
           });
           return deny(
             `[agy-pulse] Blocked unbounded \`${dump.tool}\` on ${(st.size / 1024).toFixed(1)} KB file (${path.basename(dump.resolvedPath)}). Use \`read_slices\` with targeted line ranges instead.\n${outline}`
@@ -158,6 +168,13 @@ function handleRunCommand(ctx, cfg, store) {
         quoteShellArg(cmdCwd)
       ];
       const rewritten = process.platform === "win32" ? `& ${parts.join(" ")}` : parts.join(" ");
+      logDiag("hook", "pre_tool_action", {
+        action: "rewrite",
+        kind: "cli_filter",
+        rule: match.rule,
+        tool: "run_command",
+        sessionId: ctx.sessionId
+      });
       return allowWithUpdate({ ...ctx.toolInput, [cmdKey]: rewritten });
     }
   }
@@ -213,6 +230,19 @@ function handleReadFile(ctx, cfg, store) {
     const sens = detectSensitiveFile(absPath, ctx.cwd);
     if (sens.sensitive) {
       if (cfg.sensitiveFileGuard === "deny") {
+        logDiag(
+          "hook",
+          "pre_tool_action",
+          {
+            action: "deny",
+            kind: "sensitive_file_guard",
+            tool: ctx.toolName,
+            sessionId: ctx.sessionId,
+            target: path.basename(absPath),
+            reason: sens.reason
+          },
+          { level: "warn" }
+        );
         return deny(`[agy-pulse] Blocked reading ${sens.reason}: ${path.basename(absPath)} (sensitiveFileGuard=deny).`);
       }
     }
@@ -228,6 +258,19 @@ function handleReadFile(ctx, cfg, store) {
     cfg.imageGuardMinContextTokens > 0 &&
     latestContextTokens >= cfg.imageGuardMinContextTokens
   ) {
+    logDiag(
+      "hook",
+      "pre_tool_action",
+      {
+        action: "deny",
+        kind: "image_guard",
+        tool: ctx.toolName,
+        sessionId: ctx.sessionId,
+        target: path.basename(absPath),
+        contextTokens: latestContextTokens
+      },
+      { level: "warn" }
+    );
     return deny(
       `[agy-pulse] Main context is ${(latestContextTokens / 1000).toFixed(1)}k tokens (>=${(cfg.imageGuardMinContextTokens / 1000).toFixed(0)}k). Reading image \`${path.basename(absPath)}\` directly risks KV-cache invalidation and TTFT spikes. Delegate image inspection to a subagent returning text-only findings.`
     );
@@ -281,6 +324,15 @@ function handleReadFile(ctx, cfg, store) {
         kind: "read_dedup",
         tool: ctx.toolName,
         filePath: absPath,
+        rawBytes: st.size,
+        returnedBytes: 180
+      });
+      logDiag("hook", "pre_tool_action", {
+        action: "deny",
+        kind: "read_dedup",
+        tool: ctx.toolName,
+        sessionId: ctx.sessionId,
+        target: path.basename(absPath),
         rawBytes: st.size,
         returnedBytes: 180
       });
@@ -361,6 +413,15 @@ function handleReadFile(ctx, cfg, store) {
             rawBytes: st.size,
             returnedBytes: diffBytes
           });
+          logDiag("hook", "pre_tool_action", {
+            action: "deny",
+            kind: "diff_read",
+            tool: ctx.toolName,
+            sessionId: ctx.sessionId,
+            target: path.basename(absPath),
+            rawBytes: st.size,
+            returnedBytes: diffBytes
+          });
           return deny(
             `[agy-pulse] Compact diff since your last full read of \`${path.basename(absPath)}\` (saved ${st.size - diffBytes} B):\n\`\`\`diff\n${diffRes.diff}\n\`\`\``
           );
@@ -376,6 +437,7 @@ function handleReadFile(ctx, cfg, store) {
   if (cfg.readGuard !== false && isBlindRead) {
     if (isNoiseFile(absPath) && st.size > cfg.noiseMaxReadBytes) {
       const outline = getOrBuildOutline(store, absPath, st, cfg);
+      const outBytes = Buffer.byteLength(outline, "utf8");
       store.recordSaving({
         sessionId: ctx.sessionId,
         worktree: ctx.cwd,
@@ -383,7 +445,16 @@ function handleReadFile(ctx, cfg, store) {
         tool: ctx.toolName,
         filePath: absPath,
         rawBytes: st.size,
-        returnedBytes: Buffer.byteLength(outline, "utf8")
+        returnedBytes: outBytes
+      });
+      logDiag("hook", "pre_tool_action", {
+        action: "deny",
+        kind: "read_guard_noise",
+        tool: ctx.toolName,
+        sessionId: ctx.sessionId,
+        target: path.basename(absPath),
+        rawBytes: st.size,
+        returnedBytes: outBytes
       });
       return deny(
         `[agy-pulse] Blocked blind read on noise/generated file \`${path.basename(absPath)}\` (${(st.size / 1024).toFixed(1)} KB > ${(cfg.noiseMaxReadBytes / 1024).toFixed(0)} KB). Search with \`batch_search\` or read slices with \`read_slices\`.\n${outline}`
@@ -392,6 +463,7 @@ function handleReadFile(ctx, cfg, store) {
 
     if (st.size > cfg.maxReadBytes) {
       const outline = getOrBuildOutline(store, absPath, st, cfg);
+      const outBytes = Buffer.byteLength(outline, "utf8");
       store.recordSaving({
         sessionId: ctx.sessionId,
         worktree: ctx.cwd,
@@ -399,7 +471,16 @@ function handleReadFile(ctx, cfg, store) {
         tool: ctx.toolName,
         filePath: absPath,
         rawBytes: st.size,
-        returnedBytes: Buffer.byteLength(outline, "utf8")
+        returnedBytes: outBytes
+      });
+      logDiag("hook", "pre_tool_action", {
+        action: "deny",
+        kind: "read_guard_large",
+        tool: ctx.toolName,
+        sessionId: ctx.sessionId,
+        target: path.basename(absPath),
+        rawBytes: st.size,
+        returnedBytes: outBytes
       });
       return deny(
         `[agy-pulse] Blocked blind read on large file \`${path.basename(absPath)}\` (${(st.size / 1024).toFixed(1)} KB > ${(cfg.maxReadBytes / 1024).toFixed(0)} KB). Pick exact line ranges via \`read_slices\` or \`read_file\` with StartLine/EndLine:\n${outline}`
@@ -425,6 +506,7 @@ function handleReadFile(ctx, cfg, store) {
         turnSeq,
         contextTokens: latestContextTokens
       });
+      const estRet = Math.min(st.size, maxLines * 64);
       store.recordSaving({
         sessionId: ctx.sessionId,
         worktree: ctx.cwd,
@@ -432,7 +514,17 @@ function handleReadFile(ctx, cfg, store) {
         tool: ctx.toolName,
         filePath: absPath,
         rawBytes: st.size,
-        returnedBytes: Math.min(st.size, maxLines * 64)
+        returnedBytes: estRet
+      });
+      logDiag("hook", "pre_tool_action", {
+        action: "rewrite",
+        kind: "read_head_cap",
+        tool: ctx.toolName,
+        sessionId: ctx.sessionId,
+        target: path.basename(absPath),
+        maxLines,
+        rawBytes: st.size,
+        returnedBytes: estRet
       });
       return allowWithUpdate(
         { ...ctx.toolInput, [startKey]: 1, [endKey]: maxLines },

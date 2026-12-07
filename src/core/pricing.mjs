@@ -290,11 +290,11 @@ export async function refreshRemotePricingCache({
         models
       });
       state.lastFailMs = 0;
-      logDiag("pricing", "remote_cache_updated", { count, url });
+      logDiag("pricing", "remote_cache_updated", { count, url }, { dataDir: dataDir || getDataDir(env) });
       return { ok: true, count };
     } catch (err) {
       state.lastFailMs = Date.now();
-      logDiagError("pricing", "remote_fetch_failed", err);
+      logDiagError("pricing", "remote_fetch_failed", err, { url }, { dataDir: dataDir || getDataDir(env) });
       return { ok: false, error: err?.message || "fetch_failed" };
     } finally {
       clearTimeout(timer);
@@ -317,6 +317,7 @@ function maybeTriggerRemoteRefresh({ dataDir, env, config, cache }) {
   if (cache && cache.fetchedAtMs > 0 && now - cache.fetchedAtMs < CACHE_TTL_MS) return false;
 
   const url = String(config?.pricingUrl || DEFAULT_PRICING_URL).trim();
+  logDiag("pricing", "remote_fetch_start", { url }, { dataDir: dataDir || getDataDir(env), config });
   refreshRemotePricingCache({ dataDir, env, pricingUrl: url }).catch(() => {});
   return true;
 }

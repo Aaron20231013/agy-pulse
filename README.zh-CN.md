@@ -77,7 +77,8 @@ node src/cli/install.mjs uninstall --purge
 | `themeMode` | `"dark"` | 毛玻璃主题：`"dark"`（暗黑）、`"light"`（浅色）、`"auto"`。 |
 | `islandAutoLaunch` | `true` | 是否随侧边栏自动启动桌面灵动岛。 |
 | `islandHostOnly` | `true` | 是否仅在 Google Antigravity 处于前台时显示灵动岛。 |
-| `cacheTtlSec` | `null` | 固定 TTL 秒数（`>=30`），或设为 `null` 按模型档案与真实命中样本自动估算。 |
+| `cacheTtlSec` | `null` | 固定 TTL 秒数（`>=30`），或设为 `null` 按实测命中样本自动估算（默认基线 `900s` / 15 分钟）。 |
+| `diagLog` | `true` | 是否输出脱敏 JSONL 排查日志（`~/.agy-pulse/logs/runtime.jsonl`，单文件 2 MB 自动轮转），记录护栏拦截/改写、CLI 压缩、MCP 工具调用、远程查价及灵动岛会话切换。 |
 | `pricingAutoFetch` | `true` | 遇到项目内未收录的新模型时，是否后台自动查询最新公开价目表并缓存到 `~/.agy-pulse/pricing-cache.json`。 |
 | `modelPricing` | `{}` | 可选的自定义单价覆盖（每百万 Token 美元，如 `{ "model-key": { "in": 3, "out": 15, "cacheRead": 0.15 } }`）。 |
 | `sensitiveFileGuard` | `"off"` | 对 `.env`、私钥与凭据路径的读保护：`"off"`、`"warn"`、`"deny"`。 |
