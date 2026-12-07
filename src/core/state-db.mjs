@@ -536,6 +536,45 @@ export class StateStore {
     };
   }
 
+  getSessionSavingEvents(sessionId = null, { extraSessionIds = [], workspaceSessionId = "", sessionStartMs = 0 } = {}) {
+    this.open();
+    const sids = [];
+    if (sessionId) sids.push(String(sessionId));
+    for (const extra of extraSessionIds) {
+      if (extra && !sids.includes(String(extra))) sids.push(String(extra));
+    }
+    if (sids.length === 0 && !workspaceSessionId) return [];
+
+    const clauses = [];
+    const params = [];
+    if (sids.length > 0) {
+      clauses.push(`session_id IN (${sids.map(() => "?").join(",")})`);
+      params.push(...sids);
+    }
+    if (workspaceSessionId) {
+      if (sessionStartMs > 0) {
+        clauses.push("(session_id = ? AND ts_ms >= ?)");
+        params.push(workspaceSessionId, Math.floor(sessionStartMs));
+      } else {
+        clauses.push("session_id = ?");
+        params.push(workspaceSessionId);
+      }
+    }
+    return this.db
+      .prepare(
+        `SELECT ts_ms, kind, saved_bytes, COALESCE(model, '') AS model
+         FROM savings_events WHERE ${clauses.join(" OR ")} ORDER BY ts_ms ASC`
+      )
+      .all(...params)
+      .map((r) => ({
+        tsMs: Number(r.ts_ms || 0),
+        kind: String(r.kind || "other"),
+        savedBytes: safeInt(r.saved_bytes),
+        estSavedTokens: Math.round(safeInt(r.saved_bytes) / 4),
+        model: String(r.model || "").trim()
+      }));
+  }
+
   recordIdleWakeupAction(sessionId, mode, { cooldownSec = 180, tokens = 0 } = {}) {
     const key = `idle_wakeup:${sessionId || "default"}`;
     const prev = this.getMeta(key, { lastAtMs: 0, count: 0 });

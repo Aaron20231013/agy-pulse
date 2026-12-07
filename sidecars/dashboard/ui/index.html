@@ -52,16 +52,16 @@
       </div>
     </section>
 
-    <section class="cost-strip" id="sec-cost" aria-label="Estimated API cost and savings">
+    <section class="cost-strip" id="sec-cost" aria-label="Estimated API cost and plugin savings">
       <div class="cost-cell">
-        <span class="dual-k" id="lbl-cost-spent">API Spent</span>
+        <span class="dual-k" id="lbl-cost-spent">API Spent (USD)</span>
         <span class="cost-v mono" id="pop-cost-spent">≈ $0.00</span>
         <span class="dual-sub mono" id="pop-cost-spent-sub">Session total</span>
       </div>
       <div class="cost-cell">
-        <span class="dual-k" id="lbl-cost-saved">Total Saved</span>
+        <span class="dual-k" id="lbl-cost-saved">Plugin Saved (USD)</span>
         <span class="cost-v mono jade" id="pop-cost-saved">≈ $0.00</span>
-        <span class="dual-sub mono" id="pop-cost-saved-sub">Cache $0.00 + Guard $0.00</span>
+        <span class="dual-sub mono" id="pop-cost-saved-sub">No guardrails yet</span>
       </div>
     </section>
 
@@ -102,14 +102,14 @@
       <div id="panel-savings" class="tab-panel hidden">
         <div class="savings-kpi mono">
           <div>
-            <span class="dual-k" id="lbl-sav-cache">Cache Reuse Saved</span>
-            <strong id="sav-cache-usd">≈ $0.00</strong>
-            <span class="sav-sub" id="sav-cache-sub">KV-Cache hits</span>
+            <span class="dual-k" id="lbl-sav-session">Plugin Saved (USD)</span>
+            <strong id="sav-session-usd">≈ $0.00</strong>
+            <span class="sav-sub" id="sav-session-sub">Direct $0.00 + Reuse $0.00</span>
           </div>
           <div>
-            <span class="dual-k" id="lbl-sav-guard">Guardrails Saved</span>
-            <strong id="sav-guard-usd">≈ $0.00</strong>
-            <span class="sav-sub" id="sav-guard-sub">0 tok · Life 0</span>
+            <span class="dual-k" id="lbl-sav-lifetime">Lifetime Trimmed</span>
+            <strong id="sav-lifetime-tok">0 tok</strong>
+            <span class="sav-sub" id="sav-lifetime-sub">Session 0 tok</span>
           </div>
         </div>
         <div class="tbl-list" id="savings-list"></div>

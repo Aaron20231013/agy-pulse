@@ -22,12 +22,13 @@
       themeTitle: "Switch dark / light frosted glass",
       ctxLabel: "Context Window",
       hitLabel: "Cache Hit Rate",
-      costSpentLabel: "API Spent",
-      costSavedLabel: "Total Saved",
+      costSpentLabel: "API Spent (USD)",
+      costSavedLabel: "Plugin Saved (USD)",
       costSubSession: "Session total",
       costSubWithSub: (sub) => `Incl. subagents ${sub}`,
       costSubFetching: "Fetching latest model price…",
-      costSavedSplit: (c, g) => `Cache ${c} + Guard ${g}`,
+      costSavedEmpty: "No guardrails triggered",
+      costSavedTok: (tok, hasReuse) => (hasReuse ? `${tok} tok · incl. reuse` : `${tok} tok trimmed`),
       wmNormal: "Normal",
       wmWarn: "Warn",
       wmCritical: "High",
@@ -59,11 +60,10 @@
       comp: { file: "Files", terminal: "Terminal", search: "Search", dialogue: "Dialogue", other: "Other" },
       emptyBloat: "No major single-turn bloat yet",
       subagents: "Subagent Sessions",
-      savCacheLabel: "Cache Reuse Saved",
-      savCacheSubMain: "KV-Cache hits",
-      savCacheSubWithSub: (sub) => `Incl. subagents ${sub}`,
-      savGuardLabel: "Guardrails Saved",
-      savGuardSub: (sessTok, lifeTok) => `${sessTok} tok · Life ${lifeTok}`,
+      savSessionLabel: "Plugin Saved (USD)",
+      savSessionSplit: (d, r) => `Direct ${d} + Reuse ${r}`,
+      savLifetimeLabel: "Lifetime Trimmed",
+      savLifetimeSub: (tok) => `Session ${tok} tok`,
       emptySavings: "No guardrails triggered in this session yet",
       footMeta: (turns, comp) => `${turns} ${turns === 1 ? "turn" : "turns"} · ${comp} ${comp === 1 ? "compaction" : "compactions"}`,
       islandRunning: "Island active",
@@ -111,12 +111,13 @@
       themeTitle: "切换暗黑/浅色毛玻璃",
       ctxLabel: "当前上下文",
       hitLabel: "缓存总命中",
-      costSpentLabel: "API 已用",
-      costSavedLabel: "本次已省",
+      costSpentLabel: "API 已用 (USD)",
+      costSavedLabel: "插件已省 (USD)",
       costSubSession: "本次会话累计",
       costSubWithSub: (sub) => `含子代理 ${sub}`,
       costSubFetching: "正在查询最新官方定价…",
-      costSavedSplit: (c, g) => `缓存 ${c} + 护栏 ${g}`,
+      costSavedEmpty: "尚未触发护栏拦截",
+      costSavedTok: (tok, hasReuse) => (hasReuse ? `${tok} tok · 含后续减负` : `拦截 ${tok} tok`),
       wmNormal: "正常",
       wmWarn: "注意",
       wmCritical: "偏高",
@@ -143,16 +144,15 @@
       cacheMiss: "缓存未命中",
       hitNewFmt: (c, u) => `命中 ${c} / 新增 ${u}`,
       tabBloat: "构成与膨胀 Top 3",
-      tabSavingsUsd: (usd) => `本次已省 ${usd}`,
-      tabSavingsTok: (tok) => `本次已省 ${tok}`,
+      tabSavingsUsd: (usd) => `插件已省 ${usd}`,
+      tabSavingsTok: (tok) => `插件已省 ${tok}`,
       comp: { file: "文件", terminal: "终端", search: "搜索", dialogue: "对话", other: "其他" },
       emptyBloat: "暂无明显单步膨胀",
       subagents: "子代理会话",
-      savCacheLabel: "缓存复用已省",
-      savCacheSubMain: "KV-Cache 命中抵扣",
-      savCacheSubWithSub: (sub) => `含子代理 ${sub}`,
-      savGuardLabel: "护栏拦截已省",
-      savGuardSub: (sessTok, lifeTok) => `${sessTok} tok · 累计 ${lifeTok}`,
+      savSessionLabel: "本次已省 (USD)",
+      savSessionSplit: (d, r) => `直省 ${d} + 减负 ${r}`,
+      savLifetimeLabel: "累计裁剪",
+      savLifetimeSub: (tok) => `本次 ${tok} tok`,
       emptySavings: "本次会话尚未触发护栏拦截",
       footMeta: (turns, comp) => `${turns} 轮 · 压缩 ${comp} 次`,
       islandRunning: "灵动岛运行中",
@@ -257,8 +257,8 @@
     document.getElementById("lbl-spectrum").textContent = dict.spectrumTitle;
     document.getElementById("tab-bloat-label").textContent = dict.tabBloat;
     document.getElementById("lbl-subagents").textContent = dict.subagents;
-    document.getElementById("lbl-sav-cache").textContent = dict.savCacheLabel;
-    document.getElementById("lbl-sav-guard").textContent = dict.savGuardLabel;
+    document.getElementById("lbl-sav-session").textContent = dict.savSessionLabel;
+    document.getElementById("lbl-sav-lifetime").textContent = dict.savLifetimeLabel;
 
     document.getElementById("btn-theme").title = dict.themeTitle;
 
@@ -547,14 +547,15 @@
     document.getElementById("pop-ttl").textContent =
       st.turnCount > 0 ? `${ttlPrefix} ${fmtSec(st.ttlRemainingSec)} · ${ttlSrc}` : dict.ttlIdleFmt(ttlSrc);
 
-    // Cost strip (total spent across all models + subagents; total saved = cache reuse + guardrails)
+    // Cost strip (total API spend across all models + subagents; plugin-only saved USD vs. no plugin)
     const cost = st.cost || {};
     const spentUsd = Number(cost.spentUsd || 0);
     const subSpentUsd = Number(cost.subagentSpentUsd || 0);
     const savedTotalUsd = Number(cost.savedTotalUsd || 0);
-    const cacheSavedUsd = Number(cost.cacheSavedUsd || 0);
-    const subCacheSavedUsd = Number(cost.subagentCacheSavedUsd || 0);
-    const guardSavedUsd = Number(cost.guardrailSavedUsd || 0);
+    const directSavedUsd = Number(cost.directSavedUsd || 0);
+    const reuseSavedUsd = Number(cost.reuseSavedUsd || 0);
+    const sessTok = Number(st.savings?.session?.estSavedTokens || 0);
+    const lifeTok = Number(st.savings?.lifetime?.estSavedTokens || 0);
 
     document.getElementById("pop-cost-spent").textContent = `≈ ${fmtUsd(spentUsd)}`;
     document.getElementById("pop-cost-spent-sub").textContent = cost.remoteFetchPending
@@ -564,10 +565,8 @@
         : dict.costSubSession;
 
     document.getElementById("pop-cost-saved").textContent = `≈ ${fmtUsd(savedTotalUsd)}`;
-    document.getElementById("pop-cost-saved-sub").textContent = dict.costSavedSplit(
-      fmtUsd(cacheSavedUsd),
-      fmtUsd(guardSavedUsd)
-    );
+    document.getElementById("pop-cost-saved-sub").textContent =
+      sessTok > 0 ? dict.costSavedTok(fmtTok(sessTok), reuseSavedUsd > 0) : dict.costSavedEmpty;
 
     // Spectrum
     document.getElementById("insp-summary").textContent = dict.bustSummary(st.bustCount || 0);
@@ -601,15 +600,15 @@
     }
 
     // Savings
-    const sessTok = Number(st.savings?.session?.estSavedTokens || 0);
-    const lifeTok = Number(st.savings?.lifetime?.estSavedTokens || 0);
     document.getElementById("tab-savings-label").textContent =
       savedTotalUsd > 0 ? dict.tabSavingsUsd(fmtUsd(savedTotalUsd)) : dict.tabSavingsTok(fmtTok(sessTok));
-    document.getElementById("sav-cache-usd").textContent = `≈ ${fmtUsd(cacheSavedUsd)}`;
-    document.getElementById("sav-cache-sub").textContent =
-      subCacheSavedUsd > 0 ? dict.savCacheSubWithSub(fmtUsd(subCacheSavedUsd)) : dict.savCacheSubMain;
-    document.getElementById("sav-guard-usd").textContent = `≈ ${fmtUsd(guardSavedUsd)}`;
-    document.getElementById("sav-guard-sub").textContent = dict.savGuardSub(fmtTok(sessTok), fmtTok(lifeTok));
+    document.getElementById("sav-session-usd").textContent = `≈ ${fmtUsd(savedTotalUsd)}`;
+    document.getElementById("sav-session-sub").textContent = dict.savSessionSplit(
+      fmtUsd(directSavedUsd),
+      fmtUsd(reuseSavedUsd)
+    );
+    document.getElementById("sav-lifetime-tok").textContent = `${fmtTok(lifeTok)} tok`;
+    document.getElementById("sav-lifetime-sub").textContent = dict.savLifetimeSub(fmtTok(sessTok));
 
     const byKind = st.savings?.session?.byKind || {};
     const savRows = Object.entries(byKind)

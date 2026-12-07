@@ -238,28 +238,25 @@ export function createDashboardController({ dataDir = null, env = process.env, i
     return { found: findTranscriptForConversation("", { exactOnly: false, env: effectiveEnv }) };
   }
 
-  function computeGuardrailSavedUsd(savingsSession, fallbackModel, cfg) {
-    const byModel = savingsSession?.byModel || {};
-    const entries = Object.entries(byModel);
-    let total = 0;
+  /**
+   * Estimates API USD saved specifically BECAUSE agy-pulse is installed vs. running without it:
+   * - Direct first-turn input avoided: estSavedTokens * inputPrice
+   * - Compounding context-carry avoidance: for bloat/compaction guardrails, counts how many
+   *   subsequent turns occurred in the same compaction window after the event and prices
+   *   avoided re-reads at cacheReadPrice (idle_wakeup_blocked avoids 1 cold prefill only).
+   * Does NOT claim baseline cloud KV-Cache discounts that Antigravity gets natively.
+   */
+  function computePluginSavedUsd(savingEvents, timeline, fallbackModel, cfg) {
+    let directUsd = 0;
+    let reuseUsd = 0;
     let hasFallback = false;
     let remotePending = false;
-    if (entries.length > 0) {
-      for (const [m, info] of entries) {
-        const tok = Number(info?.estSavedTokens || 0);
-        if (tok <= 0) continue;
-        const resolved = resolveModelPricing(m || fallbackModel, {
-          config: cfg,
-          dataDir: effectiveDataDir,
-          env: effectiveEnv,
-          allowRemoteFetch: true
-        });
-        if (!resolved.known) hasFallback = true;
-        if (resolved.remoteFetchPending) remotePending = true;
-        total += computeInputTokensCostUsd(tok, resolved.pricing);
-      }
-    } else if (Number(savingsSession?.estSavedTokens || 0) > 0) {
-      const resolved = resolveModelPricing(fallbackModel, {
+    const tl = Array.isArray(timeline) ? timeline : [];
+
+    for (const ev of savingEvents) {
+      const tok = Number(ev?.estSavedTokens || 0);
+      if (tok <= 0) continue;
+      const resolved = resolveModelPricing(ev.model || fallbackModel, {
         config: cfg,
         dataDir: effectiveDataDir,
         env: effectiveEnv,
@@ -267,10 +264,28 @@ export function createDashboardController({ dataDir = null, env = process.env, i
       });
       if (!resolved.known) hasFallback = true;
       if (resolved.remoteFetchPending) remotePending = true;
-      total += computeInputTokensCostUsd(savingsSession.estSavedTokens, resolved.pricing);
+
+      directUsd += computeInputTokensCostUsd(tok, resolved.pricing);
+      if (ev.kind !== "idle_wakeup_blocked" && ev.tsMs > 0 && tl.length > 0) {
+        let tailTurns = 0;
+        for (const item of tl) {
+          if (item.tsMs <= ev.tsMs) continue;
+          if (item.type === "CP") break;
+          tailTurns += 1;
+        }
+        if (tailTurns > 0) {
+          const crPrice = Number(resolved.pricing?.cacheRead || 0);
+          reuseUsd += (tok * tailTurns * crPrice) / 1e6;
+        }
+      }
     }
+
+    const d = Number(directUsd.toFixed(4));
+    const r = Number(reuseUsd.toFixed(4));
     return {
-      guardrailSavedUsd: Number(total.toFixed(4)),
+      directSavedUsd: d,
+      reuseSavedUsd: r,
+      savedTotalUsd: Number((d + r).toFixed(4)),
       hasFallback,
       remotePending
     };
@@ -328,11 +343,10 @@ export function createDashboardController({ dataDir = null, env = process.env, i
           spentUsd: 0,
           mainSpentUsd: 0,
           subagentSpentUsd: 0,
-          cacheSavedUsd: 0,
-          mainCacheSavedUsd: 0,
-          subagentCacheSavedUsd: 0,
-          guardrailSavedUsd: 0,
+          directSavedUsd: 0,
+          reuseSavedUsd: 0,
           savedTotalUsd: 0,
+          cacheDiscountUsd: 0,
           hasFallbackPricing: false,
           remoteFetchPending: false,
           modelsUsedCount: 0
@@ -353,25 +367,31 @@ export function createDashboardController({ dataDir = null, env = process.env, i
       env: effectiveEnv,
       allowRemoteFetch: true
     });
+    const { _costTimeline, ...publicAnalysis } = analysis;
     const childIds = listChildConversationIds(found.conversationId, { env: effectiveEnv });
     const savings = store.getSavingsSummary(found.conversationId, {
       extraSessionIds: childIds,
-      sessionStartMs: analysis.sessionStartMs
+      sessionStartMs: publicAnalysis.sessionStartMs
+    });
+    const savingEvents = store.getSessionSavingEvents(found.conversationId, {
+      extraSessionIds: childIds,
+      sessionStartMs: publicAnalysis.sessionStartMs
     });
 
-    const guardCost = computeGuardrailSavedUsd(savings.session, analysis.model, cfg);
+    const pluginCost = computePluginSavedUsd(savingEvents, _costTimeline, publicAnalysis.model, cfg);
     const mergedCost = {
-      ...analysis.cost,
-      guardrailSavedUsd: guardCost.guardrailSavedUsd,
-      savedTotalUsd: Number(((analysis.cost?.cacheSavedUsd || 0) + guardCost.guardrailSavedUsd).toFixed(4)),
-      hasFallbackPricing: Boolean(analysis.cost?.hasFallbackPricing || guardCost.hasFallback),
-      remoteFetchPending: Boolean(analysis.cost?.remoteFetchPending || guardCost.remotePending)
+      ...publicAnalysis.cost,
+      directSavedUsd: pluginCost.directSavedUsd,
+      reuseSavedUsd: pluginCost.reuseSavedUsd,
+      savedTotalUsd: pluginCost.savedTotalUsd,
+      hasFallbackPricing: Boolean(publicAnalysis.cost?.hasFallbackPricing || pluginCost.hasFallback),
+      remoteFetchPending: Boolean(publicAnalysis.cost?.remoteFetchPending || pluginCost.remotePending)
     };
 
     return {
       ok: true,
       empty: false,
-      ...analysis,
+      ...publicAnalysis,
       cost: mergedCost,
       savings,
       recentSessions,
