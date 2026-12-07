@@ -22,8 +22,7 @@
       </div>
 
       <div class="pop-toolbar" id="pop-toolbar" role="toolbar" focusgroup="toolbar wrap" aria-label="Monitor controls">
-        <div class="toolbar-group" id="tb-group-session" role="group" aria-label="Session and overlay">
-          <button type="button" class="pop-btn" id="btn-lock" aria-pressed="false" title="Lock current session">Auto Follow</button>
+        <div class="toolbar-group" id="tb-group-session" role="group" aria-label="Overlay control">
           <button type="button" class="pop-btn" id="btn-island" aria-pressed="false" title="Toggle Dynamic Island">Island</button>
         </div>
 
@@ -53,12 +52,25 @@
       </div>
     </section>
 
-    <section class="inspector" id="sec-inspector" aria-label="12-turn cache spectrum">
+    <section class="cost-strip" id="sec-cost" aria-label="Estimated API cost and savings">
+      <div class="cost-cell">
+        <span class="dual-k" id="lbl-cost-spent">API Spent</span>
+        <span class="cost-v mono" id="pop-cost-spent">≈ $0.00</span>
+        <span class="dual-sub mono" id="pop-cost-spent-sub">Session total</span>
+      </div>
+      <div class="cost-cell">
+        <span class="dual-k" id="lbl-cost-saved">Total Saved</span>
+        <span class="cost-v mono jade" id="pop-cost-saved">≈ $0.00</span>
+        <span class="dual-sub mono" id="pop-cost-saved-sub">Cache $0.00 + Guard $0.00</span>
+      </div>
+    </section>
+
+    <section class="inspector" id="sec-inspector" aria-label="20-turn cache spectrum">
       <div class="insp-head">
-        <h2 id="lbl-spectrum">12-Turn Cache Spectrum</h2>
+        <h2 id="lbl-spectrum">20-Turn Cache Spectrum</h2>
         <span class="mono" id="insp-summary">0 busts</span>
       </div>
-      <div class="spectrum" id="spectrum" role="listbox" aria-label="Recent 12 turns cache hit bars"></div>
+      <div class="spectrum" id="spectrum" role="listbox" aria-label="Recent 20 turns cache hit bars"></div>
       <div class="spec-axis mono" id="spec-axis">
         <span>Older</span>
         <span>Mid</span>
@@ -90,12 +102,14 @@
       <div id="panel-savings" class="tab-panel hidden">
         <div class="savings-kpi mono">
           <div>
-            <span class="dual-k" id="lbl-sav-session">This Session</span>
-            <strong id="sav-session">0 tok</strong>
+            <span class="dual-k" id="lbl-sav-cache">Cache Reuse Saved</span>
+            <strong id="sav-cache-usd">≈ $0.00</strong>
+            <span class="sav-sub" id="sav-cache-sub">KV-Cache hits</span>
           </div>
           <div>
-            <span class="dual-k" id="lbl-sav-lifetime">Lifetime Saved</span>
-            <strong id="sav-lifetime">0 tok</strong>
+            <span class="dual-k" id="lbl-sav-guard">Guardrails Saved</span>
+            <strong id="sav-guard-usd">≈ $0.00</strong>
+            <span class="sav-sub" id="sav-guard-sub">0 tok · Life 0</span>
           </div>
         </div>
         <div class="tbl-list" id="savings-list"></div>

@@ -123,7 +123,8 @@ export class StateStore {
           path TEXT NOT NULL DEFAULT '',
           raw_bytes INTEGER NOT NULL DEFAULT 0,
           returned_bytes INTEGER NOT NULL DEFAULT 0,
-          saved_bytes INTEGER NOT NULL DEFAULT 0
+          saved_bytes INTEGER NOT NULL DEFAULT 0,
+          model TEXT NOT NULL DEFAULT ''
         );
         CREATE INDEX IF NOT EXISTS idx_savings_session_ts ON savings_events(session_id, ts_ms DESC);
         CREATE INDEX IF NOT EXISTS idx_savings_ts ON savings_events(ts_ms DESC);
@@ -140,6 +141,14 @@ export class StateStore {
           updated_at_ms INTEGER NOT NULL
         );
       `);
+      } else {
+        // Forward-compatible migration: ensure savings_events.model exists
+        try {
+          const cols = db.prepare("PRAGMA table_info(savings_events)").all();
+          if (!cols.some((c) => c.name === "model")) {
+            db.exec("ALTER TABLE savings_events ADD COLUMN model TEXT NOT NULL DEFAULT '';");
+          }
+        } catch {}
       }
       this.db = db;
       return this.db;
@@ -219,6 +228,16 @@ export class StateStore {
 
   getSessionContextTokens(sessionId) {
     return safeInt(this.getMeta(`ctx_tokens:${sessionId || "default"}`, 0), 0);
+  }
+
+  setSessionModel(sessionId, model) {
+    const m = String(model || "").trim();
+    if (m) this.setMeta(`model:${sessionId || "default"}`, m);
+  }
+
+  getSessionModel(sessionId) {
+    const v = this.getMeta(`model:${sessionId || "default"}`, "");
+    return typeof v === "string" ? v.trim() : "";
   }
 
   rememberSessionWorkspace(sessionId, cwd) {
@@ -393,16 +412,17 @@ export class StateStore {
       .run(key, JSON.stringify({ mtimeMs, fileSize, outline }), Date.now());
   }
 
-  recordSaving({ sessionId = "default", worktree = "", kind, tool = "", filePath = "", rawBytes = 0, returnedBytes = 0 }) {
+  recordSaving({ sessionId = "default", worktree = "", kind, tool = "", filePath = "", rawBytes = 0, returnedBytes = 0, model = "" }) {
     this.open();
     const raw = safeInt(rawBytes);
     const ret = safeInt(returnedBytes);
     const saved = Math.max(0, raw - ret);
     if (saved <= 0) return;
+    const effModel = String(model || "").trim() || this.getSessionModel(sessionId);
     this.db
       .prepare(
-        `INSERT INTO savings_events (ts_ms, session_id, worktree, kind, tool, path, raw_bytes, returned_bytes, saved_bytes)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO savings_events (ts_ms, session_id, worktree, kind, tool, path, raw_bytes, returned_bytes, saved_bytes, model)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         Date.now(),
@@ -413,13 +433,14 @@ export class StateStore {
         String(filePath || ""),
         raw,
         ret,
-        saved
+        saved,
+        effModel
       );
   }
 
   getSavingsSummary(sessionId = null, { extraSessionIds = [], workspaceSessionId = "", sessionStartMs = 0 } = {}) {
     this.open();
-    const aggregateRows = (rows) => {
+    const aggregateRows = (rows, modelRows = []) => {
       let rawBytes = 0;
       let returnedBytes = 0;
       let savedBytes = 0;
@@ -440,6 +461,15 @@ export class StateStore {
         byKind[k].estSavedTokens = Math.round(byKind[k].savedBytes / 4);
         byKind[k].count += cnt;
       }
+      const byModel = {};
+      for (const r of modelRows) {
+        const sb = safeInt(r.saved_bytes);
+        if (sb <= 0) continue;
+        const m = String(r.model || "").trim();
+        if (!byModel[m]) byModel[m] = { savedBytes: 0, estSavedTokens: 0 };
+        byModel[m].savedBytes += sb;
+        byModel[m].estSavedTokens = Math.round(byModel[m].savedBytes / 4);
+      }
       return {
         rawBytes,
         returnedBytes,
@@ -447,7 +477,8 @@ export class StateStore {
         estSavedTokens: Math.round(savedBytes / 4),
         reductionPct: rawBytes > 0 ? Number(((savedBytes / rawBytes) * 100).toFixed(1)) : 0,
         eventCount,
-        byKind
+        byKind,
+        byModel
       };
     };
 
@@ -455,6 +486,9 @@ export class StateStore {
       .prepare(
         "SELECT kind, SUM(raw_bytes) AS raw_bytes, SUM(returned_bytes) AS returned_bytes, SUM(saved_bytes) AS saved_bytes, COUNT(*) AS cnt FROM savings_events GROUP BY kind"
       )
+      .all();
+    const lifeModelRows = this.db
+      .prepare("SELECT COALESCE(model, '') AS model, SUM(saved_bytes) AS saved_bytes FROM savings_events GROUP BY model")
       .all();
 
     const sids = [];
@@ -464,6 +498,7 @@ export class StateStore {
     }
 
     let sessRows = [];
+    let sessModelRows = [];
     if (sids.length > 0 || workspaceSessionId) {
       const clauses = [];
       const params = [];
@@ -480,17 +515,24 @@ export class StateStore {
           params.push(workspaceSessionId);
         }
       }
+      const whereClause = clauses.join(" OR ");
       sessRows = this.db
         .prepare(
           `SELECT kind, SUM(raw_bytes) AS raw_bytes, SUM(returned_bytes) AS returned_bytes, SUM(saved_bytes) AS saved_bytes, COUNT(*) AS cnt
-           FROM savings_events WHERE ${clauses.join(" OR ")} GROUP BY kind`
+           FROM savings_events WHERE ${whereClause} GROUP BY kind`
+        )
+        .all(...params);
+      sessModelRows = this.db
+        .prepare(
+          `SELECT COALESCE(model, '') AS model, SUM(saved_bytes) AS saved_bytes
+           FROM savings_events WHERE ${whereClause} GROUP BY model`
         )
         .all(...params);
     }
 
     return {
-      session: aggregateRows(sessRows),
-      lifetime: aggregateRows(lifeRows)
+      session: aggregateRows(sessRows, sessModelRows),
+      lifetime: aggregateRows(lifeRows, lifeModelRows)
     };
   }
 
@@ -524,7 +566,7 @@ export class StateStore {
     this.db.prepare("DELETE FROM savings_events WHERE ts_ms < ?").run(savingsCutoffMs);
     this.db
       .prepare(
-        "DELETE FROM meta WHERE updated_at_ms < ? AND key NOT IN ('last_active_conv','last_active_user_at_ms','last_prune_ms','locked_conv','island_panel_conv','island_panel_signal_ms')"
+        "DELETE FROM meta WHERE updated_at_ms < ? AND key NOT IN ('last_active_conv','last_active_user_at_ms','last_prune_ms','island_panel_conv','island_panel_signal_ms','island_manual_conv','island_manual_at_ms')"
       )
       .run(cutoffMs);
   }

@@ -3,7 +3,7 @@
   "args": ["server.mjs"],
   "restart_policy": "always",
   "display_name": "agy-pulse",
-  "description": "Dark/light native popover & cross-platform frosted-glass Dynamic Island for Google Antigravity: 12-turn KV-Cache spectrum, TTL countdown, synced session lock, EN/ZH language switch, and token savings. / 面向 Google Antigravity 的暗黑原生毛玻璃上下文监控面板与跨平台灵动岛：实时检视 12 轮 KV-Cache 命中柱谱、TTL 倒计时、会话锁定、英中切换与已省 Token 统计。",
+  "description": "Dark/light native popover & cross-platform frosted-glass Dynamic Island for Google Antigravity: 20-turn KV-Cache spectrum, estimated API spend & savings (USD), TTL countdown, multi-session island switcher, and EN/ZH language toggle. / 面向 Google Antigravity 的暗黑原生毛玻璃上下文监控面板与跨平台灵动岛：20 轮 KV-Cache 检视谱、API 已用与已省金额估算、TTL 倒计时、多会话快速切换与英中双语切换。",
   "has_web_ui": true,
   "agent_permissions": {
     "allows_user_interactions": false

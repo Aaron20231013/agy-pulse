@@ -348,7 +348,37 @@ button:focus-visible {
 .thin-fill.warn { background: var(--amber); }
 .thin-fill.critical { background: var(--coral); }
 
-/* Interactive 12-Turn Spectrum Inspector */
+/* API Cost & Savings Strip */
+.cost-strip {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-popover);
+}
+
+.cost-cell {
+  padding: 10px 14px;
+  border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.cost-cell:last-child {
+  border-right: none;
+}
+
+.cost-v {
+  font-size: 16.5px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+}
+
+.cost-v.jade { color: var(--jade); }
+
+/* Interactive 20-Turn Spectrum Inspector */
 .inspector {
   padding: 14px;
   border-bottom: 1px solid var(--border);
@@ -379,11 +409,11 @@ button:focus-visible {
 
 .spectrum {
   display: grid;
-  grid-template-columns: repeat(12, minmax(0, 1fr));
-  gap: 5px;
+  grid-template-columns: repeat(20, minmax(0, 1fr));
+  gap: 3px;
   height: 88px;
   align-items: end;
-  padding: 10px 8px 6px;
+  padding: 10px 7px 6px;
   border-radius: 10px;
   border: 1px solid var(--border);
   background:
@@ -396,7 +426,7 @@ button:focus-visible {
   display: flex;
   align-items: flex-end;
   cursor: pointer;
-  padding: 0 1px;
+  padding: 0;
   border: none;
   background: transparent;
 }
@@ -589,6 +619,14 @@ button:focus-visible {
 .savings-kpi strong {
   font-size: 15px;
   color: var(--jade);
+}
+
+.savings-kpi .sav-sub {
+  font-size: 11px;
+  color: var(--text-mute);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .subagent-wrap {

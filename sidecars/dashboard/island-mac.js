@@ -26,8 +26,10 @@ var COLLAPSED_H = 34;
 var COLLAPSED_R = 17;
 var EXPANDED_H = 112;
 var EXPANDED_R = 14;
-var MENU_H = 220;
+var MENU_H = 192;
 var MENU_R = 14;
+var desiredExpandedH = EXPANDED_H;
+var desiredMenuH = MENU_H;
 
 // Keep every ObjC delegate/target/timer retained for the lifetime of NSApp
 var retainedObjects = [];
@@ -286,9 +288,9 @@ function resizePanel(targetH, cornerRadius) {
 
 function updateDesiredSize() {
   if (isMenuOpen) {
-    resizePanel(MENU_H, MENU_R);
+    resizePanel(desiredMenuH, MENU_R);
   } else if (isExpanded) {
-    resizePanel(EXPANDED_H, EXPANDED_R);
+    resizePanel(desiredExpandedH, EXPANDED_R);
   } else {
     resizePanel(COLLAPSED_H, COLLAPSED_R);
   }
@@ -356,6 +358,12 @@ ObjC.registerSubclass({
           if (payload.type === "setHoverState") {
             isExpanded = Boolean(payload.expanded);
             isMenuOpen = Boolean(payload.menuOpen);
+            if (typeof payload.expandedH === "number" && isFinite(payload.expandedH)) {
+              desiredExpandedH = Math.max(104, Math.min(180, Math.round(payload.expandedH)));
+            }
+            if (typeof payload.menuH === "number" && isFinite(payload.menuH)) {
+              desiredMenuH = Math.max(170, Math.min(340, Math.round(payload.menuH)));
+            }
             updateDesiredSize();
           } else if (payload.type === "setHostOnly") {
             HOST_ONLY = Boolean(payload.value);
