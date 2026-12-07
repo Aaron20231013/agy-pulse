@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { compactCliOutput } from "../core/cli-rules.mjs";
 import { getEffectiveConfig } from "../core/config.mjs";
-import { redactSecrets } from "../core/security.mjs";
+import { clipUtf8, redactSecrets } from "../core/security.mjs";
 
 const HARD_MAX_CHARS = 8800;
 
@@ -16,7 +16,7 @@ function spawnShell(command, cwd, timeoutMs) {
           "-NoProfile",
           "-NonInteractive",
           "-Command",
-          `try { ${command}; if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE } elseif (-not $?) { exit 1 } else { exit 0 } } catch { Write-Error $_; exit 1 }`
+          `$global:LASTEXITCODE = $null\n$__ok = $true\ntry {\n  & {\n${command}\n    if (-not $?) { $script:__ok = $false }\n  } | Out-Default\n} catch { Write-Error $_; $__ok = $false }\nif ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE } elseif (-not $__ok) { exit 1 } else { exit 0 }`
         ]
       : ["-c", command];
 
@@ -129,9 +129,7 @@ export async function executeRunChecks(args = {}) {
   if (cfg.secretRedaction !== false) {
     text = redactSecrets(text).text;
   }
-  if (text.length > maxChars) {
-    text = `${text.slice(0, maxChars - 38)}\n...[truncated by agy-pulse run_checks]`;
-  }
+  text = clipUtf8(text, maxChars, "\n...[truncated by agy-pulse run_checks]");
   const returnedBytes = Buffer.byteLength(text, "utf8");
   return {
     text,

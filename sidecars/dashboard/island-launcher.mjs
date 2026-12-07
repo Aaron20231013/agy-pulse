@@ -28,11 +28,18 @@ export class IslandLauncher {
     return Boolean(this.child && this.child.exitCode === null && !this.child.killed);
   }
 
-  _cleanMacLock() {
+  _cleanMacLock(expectedPid = 0) {
     if (process.platform !== "darwin") return;
     try {
       const lockPath = path.join(this.dataDir, "island-mac.lock");
-      if (fs.existsSync(lockPath)) fs.unlinkSync(lockPath);
+      if (!fs.existsSync(lockPath)) return;
+      if (expectedPid > 0) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+          if (parsed?.pid && Number(parsed.pid) !== expectedPid) return;
+        } catch {}
+      }
+      fs.unlinkSync(lockPath);
     } catch {}
   }
 
@@ -92,19 +99,24 @@ export class IslandLauncher {
         });
       }
       child.on("error", (err) => {
-        logDiagError("island", "spawn_error", err, { platform: process.platform });
+        logDiagError("island", "spawn_error", err, { platform: process.platform }, { dataDir: this.dataDir });
         if (this.child === child) this.child = null;
       });
       child.on("exit", (code, signal) => {
         if (this.child === child) this.child = null;
         if (code && code !== 0) {
-          logDiag("island", "nonzero_exit", { code, signal: signal || "", stderr: errText.trim() }, { level: "warn" });
+          logDiag(
+            "island",
+            "nonzero_exit",
+            { code, signal: signal || "", stderr: errText.trim() },
+            { level: "warn", dataDir: this.dataDir }
+          );
         }
       });
-      logDiag("island", "launched", { platform: process.platform, childPid: child.pid });
+      logDiag("island", "launched", { platform: process.platform, childPid: child.pid }, { dataDir: this.dataDir });
       return { ok: true, pid: child.pid };
     } catch (err) {
-      logDiagError("island", "launch_exception", err);
+      logDiagError("island", "launch_exception", err, {}, { dataDir: this.dataDir });
       return { ok: false, reason: err?.message || "spawn_failed" };
     }
   }
@@ -112,13 +124,14 @@ export class IslandLauncher {
   stop({ markDismissed = false } = {}) {
     if (markDismissed) this.dismissed = true;
     const child = this.child;
+    const pid = Number(child?.pid || 0);
     this.child = null;
     if (child && child.exitCode === null) {
       try {
         child.kill("SIGTERM");
       } catch {}
     }
-    this._cleanMacLock();
+    this._cleanMacLock(pid);
     return { ok: true };
   }
 }

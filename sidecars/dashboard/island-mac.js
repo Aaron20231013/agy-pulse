@@ -15,11 +15,17 @@ var HOST_ONLY = getEnv("AGY_PULSE_ISLAND_HOST_ONLY", "1") !== "0";
 var THEME_MODE = getEnv("AGY_PULSE_THEME_MODE", "dark");
 var LOCALE = getEnv("AGY_PULSE_LOCALE", "") === "zh" ? "zh" : "en";
 
+if (!BRIDGE_URL || !BRIDGE_TOKEN || !/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d+$/i.test(BRIDGE_URL)) {
+  $.exit(0);
+}
+
 if (!DATA_DIR) {
   DATA_DIR = ObjC.unwrap($.NSHomeDirectory()) + "/.agy-pulse";
 }
 var LOCK_PATH = DATA_DIR + "/island-mac.lock";
 var POS_PATH = DATA_DIR + "/island-pos.json";
+var CFG_PATH = DATA_DIR + "/config.json";
+var lastCfgMtime = 0;
 
 var WIDTH = 278;
 var COLLAPSED_H = 34;
@@ -206,11 +212,30 @@ function isPidAlive(pid) {
   return Boolean(running && !running.isNil());
 }
 
-// Single-instance lock cleanup
+function isIslandMacProcess(pid) {
+  if (!pid || pid <= 1) return false;
+  try {
+    var task = $.NSTask.alloc.init;
+    var pipe = $.NSPipe.pipe;
+    task.launchPath = $("/bin/ps");
+    task.arguments = $(["-p", String(pid), "-o", "args="]);
+    task.standardOutput = pipe;
+    task.launch;
+    task.waitUntilExit;
+    var data = pipe.fileHandleForReading.readDataToEndOfFile;
+    if (!data || data.isNil()) return false;
+    var str = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding);
+    return Boolean(str && !str.isNil() && ObjC.unwrap(str).indexOf("island-mac.js") !== -1);
+  } catch (e) {
+    return false;
+  }
+}
+
+// Single-instance lock cleanup (verify process identity before signaling to avoid PID-reuse kills)
 ensureDataDir();
 var myPid = $.NSProcessInfo.processInfo.processIdentifier;
 var prevLock = readJsonFile(LOCK_PATH);
-if (prevLock && prevLock.pid && prevLock.pid !== myPid && isPidAlive(prevLock.pid)) {
+if (prevLock && prevLock.pid && prevLock.pid !== myPid && isPidAlive(prevLock.pid) && isIslandMacProcess(prevLock.pid)) {
   try {
     var killTask = $.NSTask.alloc.init;
     killTask.launchPath = $("/bin/kill");
@@ -855,7 +880,9 @@ function applyStatus(st) {
   var pctText = pctVal + "%";
   var hitText = Number(st.turnCount || 0) > 0 ? Math.round(weightedHit * 100) + "%" : "--";
   var ttlText = Number(st.turnCount || 0) > 0 ? fmtSec(st.ttlRemainingSec) : d.idle;
-  var titleText = st.workspaceName && st.title ? st.workspaceName + " / " + st.title : (st.title || "agy-pulse");
+  var titleText = st.workspaceName && st.title
+    ? st.workspaceName + " / " + st.title
+    : (st.title || st.workspaceName || "agy-pulse");
   var spentUsd = Number(st.cost && st.cost.spentUsd ? st.cost.spentUsd : 0);
   var savedUsd = Number(st.cost && st.cost.savedTotalUsd ? st.cost.savedTotalUsd : 0);
   var costText = "≈ " + fmtUsd(spentUsd);
@@ -866,13 +893,18 @@ function applyStatus(st) {
     ? fmtUsd(savedUsd)
     : fmtTok(st.savings && st.savings.session ? st.savings.session.estSavedTokens : 0);
   var savedText = d.savedFmt(savedRaw);
+  var hitToneKey = (Number(st.turnCount || 0) <= 0 || !hasSample || weightedHit < 0.7)
+    ? "muted"
+    : weightedHit < 0.85
+      ? "amber"
+      : "jade";
 
   var sessKey = visibleSessions.map(function (s) {
     return (s.conversationId || "") + ":" + Math.round(s.usagePct || 0) + ":" + (s.workspaceName || s.title || "");
   }).join("|");
   var renderKey = [
     activeTheme, LOCALE, st.conversationId || "", st.watermark || "", st.ttlStatus || "",
-    isCold ? 1 : 0, hasSample ? 1 : 0, ctxText, pctText, hitText, ttlText,
+    isCold ? 1 : 0, hasSample ? 1 : 0, hitToneKey, ctxText, pctText, hitText, ttlText,
     titleText, costText, turnText, savedText, sessKey
   ].join("\t");
   if (renderKey === lastRenderKey) return;
@@ -941,12 +973,29 @@ function sendAction(payload) {
   }
 }
 
+function syncConfigHostOnlyIfChanged() {
+  try {
+    var attrs = fm.attributesOfItemAtPathError($(CFG_PATH), $());
+    if (!attrs || attrs.isNil()) return;
+    var mod = attrs.fileModificationDate;
+    var ms = mod && !mod.isNil() ? Math.floor(mod.timeIntervalSince1970 * 1000) : 0;
+    if (ms && ms !== lastCfgMtime) {
+      lastCfgMtime = ms;
+      var cfg = readJsonFile(CFG_PATH);
+      if (cfg && typeof cfg.islandHostOnly === "boolean") {
+        HOST_ONLY = cfg.islandHostOnly;
+      }
+    }
+  } catch (e) {}
+}
+
 function pollNow() {
   if (PARENT_PID > 1 && !isPidAlive(PARENT_PID)) {
     removeLock();
     app.terminate($());
     return;
   }
+  if (isHiddenByHost) syncConfigHostOnlyIfChanged();
   syncHostVisibility();
   if (isHiddenByHost) return;
   var st = httpRequestJson("GET", "/api/status", null);
@@ -1097,7 +1146,7 @@ ObjC.registerSubclass({
           var payload = JSON.parse(raw);
           if (!payload || !payload.action) return;
           if (payload.action === "close") {
-            httpRequestJson("POST", "/api/island", { action: "dismiss" });
+            httpRequestJson("POST", "/api/island", { action: "dismiss", selfDismiss: true });
             removeLock();
             app.terminate($());
             return;

@@ -12,9 +12,14 @@ function extractEditedPaths(toolInput, cwd) {
       if (norm) paths.add(norm);
     }
   }
-  if (Array.isArray(toolInput.edits)) {
+  const rawEdits = Array.isArray(toolInput.edits)
+    ? toolInput.edits
+    : typeof toolInput.edits === "string"
+      ? (() => { try { return JSON.parse(toolInput.edits); } catch { return []; } })()
+      : [];
+  if (Array.isArray(rawEdits) && rawEdits.length > 0) {
     const base = typeof toolInput.cwd === "string" && toolInput.cwd.trim() ? toolInput.cwd : cwd;
-    for (const item of toolInput.edits) {
+    for (const item of rawEdits) {
       if (item && typeof item.path === "string" && item.path.trim()) {
         const norm = normalizeUserPath(item.path, base);
         if (norm) paths.add(norm);
@@ -24,11 +29,24 @@ function extractEditedPaths(toolInput, cwd) {
   return [...paths];
 }
 
+function isCancelledResponse(toolResponse, raw) {
+  if (raw?.cancelled === true || raw?.canceled === true) return true;
+  const text = typeof toolResponse === "string" ? toolResponse : toolResponse ? JSON.stringify(toolResponse) : "";
+  return /(?:user cancelled operation|cancelled by user|canceled by user|operation cancelled)/i.test(text);
+}
+
 function isFailedResponse(toolResponse, raw) {
-  if (raw?.is_error || raw?.isError || raw?.error) return true;
+  if (raw?.is_error || raw?.isError || raw?.error || String(raw?.status || "").toUpperCase() === "ERROR") return true;
   if (!toolResponse) return false;
   if (typeof toolResponse === "object") {
-    if (toolResponse.isError || toolResponse.error || toolResponse.ok === false) return true;
+    if (
+      toolResponse.isError ||
+      toolResponse.error ||
+      toolResponse.ok === false ||
+      String(toolResponse.status || "").toUpperCase() === "ERROR"
+    ) {
+      return true;
+    }
     const text = JSON.stringify(toolResponse);
     return /(?:target not found|no match|failed|aborted atomic|could not find|mismatch)/i.test(text);
   }
@@ -42,7 +60,7 @@ async function main() {
   const payload = await readHookStdin();
   const ctx = resolveHookContext(payload);
 
-  if (ctx.toolInput?.dryRun === true || payload?.cancelled === true) {
+  if (ctx.toolInput?.dryRun === true || isCancelledResponse(ctx.toolResponse, payload)) {
     writeHookOutput({});
     return;
   }

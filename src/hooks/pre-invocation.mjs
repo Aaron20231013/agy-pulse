@@ -15,7 +15,7 @@ async function main() {
     store = new StateStore({ hookMode: true });
     store.bumpSessionTurnSeq(ctx.sessionId);
 
-    if (!ctx.conversationId || ctx.subagentId) {
+    if (!ctx.conversationId || ctx.isSubagent) {
       writeHookOutput({ decision: "allow" });
       return;
     }

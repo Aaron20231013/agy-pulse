@@ -48,7 +48,7 @@ async function main() {
     store = new StateStore({ hookMode: true });
     maybePruneDaily(store);
 
-    let isSubagent = Boolean(ctx.subagentId);
+    let isSubagent = Boolean(ctx.isSubagent);
     if (!isSubagent && ctx.conversationId) {
       const found = findTranscriptForConversation(ctx.conversationId, { exactOnly: true });
       const meta = readConversationMeta(ctx.conversationId, { transcriptPath: found?.transcriptPath || "" });

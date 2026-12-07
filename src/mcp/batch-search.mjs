@@ -3,11 +3,27 @@ import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import { getEffectiveConfig } from "../core/config.mjs";
-import { redactSecrets } from "../core/security.mjs";
+import { clipUtf8, detectSensitiveFile, redactSecrets } from "../core/security.mjs";
 
 const execFileAsync = promisify(execFile);
 const HARD_MAX_CHARS = 8800;
 const SKIP_DIRS = new Set([".git", "node_modules", "dist", "build", "target", ".next", ".nuxt", ".venv", "__pycache__"]);
+const RG_SENSITIVE_EXCLUDES = [
+  "!.env", "!.env.*", "!*.env", "!.envrc",
+  "!*.pem", "!*.key", "!*.p12", "!*.pfx", "!*.jks", "!*.keystore",
+  "!id_rsa", "!id_ed25519", "!id_ecdsa", "!id_dsa",
+  "!credentials.json", "!service_account*.json", "!service-account*.json",
+  "!.npmrc", "!.pypirc", "!.netrc", "!_netrc", "!.git-credentials"
+];
+const GIT_SAFE_PREFIX = [
+  "--no-pager",
+  "--no-optional-locks",
+  "-c", "core.fsmonitor=false",
+  "-c", "core.hooksPath=",
+  "-c", "diff.external=",
+  "-c", "credential.helper="
+];
+const GIT_EXTDIFF_SUBCMDS = new Set(["diff", "show", "log"]);
 const READONLY_GIT_SUBCMDS = new Set([
   "status",
   "log",
@@ -107,19 +123,50 @@ function walkFilesNode(rootDir, maxFiles = 2000) {
 }
 
 function globToRegex(glob) {
-  const escaped = String(glob || "*")
+  let s = String(glob || "*").replace(/\\/g, "/");
+  // Convert simple single-level {a,b} groups before escaping
+  const braces = [];
+  s = s.replace(/\{([^{}]+)\}/g, (_, inner) => {
+    const idx = braces.length;
+    braces.push(inner.split(",").map((p) => p.replace(/[.+^${}()|[\]\\]/g, "\\$&")).join("|"));
+    return `__BRACE_${idx}__`;
+  });
+  let escaped = s
     .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+    .replace(/\*\*\//g, "__DBL_STAR_SLASH__")
     .replace(/\*\*/g, "__DBL_STAR__")
     .replace(/\*/g, "[^/]*")
+    .replace(/__DBL_STAR_SLASH__/g, "(?:.*/)?")
     .replace(/__DBL_STAR__/g, ".*")
     .replace(/\?/g, ".");
+  for (let i = 0; i < braces.length; i++) {
+    escaped = escaped.replace(`__BRACE_${i}__`, `(?:${braces[i]})`);
+  }
   return new RegExp(`(?:^|/)${escaped}$`, "i");
 }
 
-async function runSingleQuery(q, baseCwd, rgBin) {
+function isSafeFallbackRegex(pattern) {
+  if (pattern.length > 256) return false;
+  // Reject classic catastrophic backtracking nested quantifiers like (a+)+ or (.*a){20}
+  if (/\([^)]*[+*?]\s*\)[^)]*[+*{]/.test(pattern)) return false;
+  return true;
+}
+
+function filterSensitiveRgLines(lines, targetDir, denySensitive) {
+  if (!denySensitive) return lines;
+  return lines.filter((line) => {
+    const colon = line.indexOf(":");
+    const rel = colon > 0 ? line.slice(0, colon) : line;
+    const candidate = path.resolve(targetDir, rel);
+    return !detectSensitiveFile(candidate, targetDir).sensitive;
+  });
+}
+
+async function runSingleQuery(q, baseCwd, rgBin, cfg = {}) {
   const type = String(q?.type || "text").toLowerCase();
   const pattern = String(q?.pattern || "");
   if (!pattern) return { label: `${type}:(empty)`, output: "(empty pattern)", rawBytes: 0 };
+  const denySensitive = cfg.sensitiveFileGuard === "deny";
 
   const targetPath = q?.path ? path.resolve(baseCwd, q.path) : baseCwd;
   if (!fs.existsSync(targetPath)) {
@@ -127,6 +174,12 @@ async function runSingleQuery(q, baseCwd, rgBin) {
   }
   const targetStat = fs.statSync(targetPath);
   const isSingleFile = targetStat.isFile();
+  if (denySensitive && isSingleFile) {
+    const sens = detectSensitiveFile(targetPath, baseCwd);
+    if (sens.sensitive) {
+      return { label: `${type}:${pattern}`, output: `(blocked by sensitiveFileGuard: ${sens.reason})`, rawBytes: 0 };
+    }
+  }
   const targetDir = isSingleFile ? path.dirname(targetPath) : targetPath;
   const rgTargetArg = isSingleFile ? path.basename(targetPath) : ".";
   const maxResults = Math.min(200, Math.max(1, Number(q?.maxResults || 40)));
@@ -140,7 +193,7 @@ async function runSingleQuery(q, baseCwd, rgBin) {
     }
     const restArgs = argv.slice(1);
     const mutatingFlagRe =
-      /^--?(?:output|ext-diff|exec|delete|force|move|copy|set-upstream|track|unset-upstream|edit-description|sign|annotate|message|file)(?:=|$)/i;
+      /^--?(?:output|ext-diff|textconv|no-index|contents|git-dir|work-tree|upload-pack|receive-pack|config|config-env|exec|delete|force|move|copy|set-upstream|track|unset-upstream|edit-description|sign|annotate|message|file)(?:=|$)/i;
     const shortMutating = new Set(["-d", "-D", "-f", "-m", "-M", "-c", "-C", "-s", "-u", "-o"]);
     if (restArgs.some((a) => mutatingFlagRe.test(a) || shortMutating.has(a))) {
       return { label: `git:${pattern}`, output: "Blocked mutating git flag in batch_search.", rawBytes: 0 };
@@ -160,8 +213,9 @@ async function runSingleQuery(q, baseCwd, rgBin) {
         };
       }
     }
+    const safeSubArgs = GIT_EXTDIFF_SUBCMDS.has(sub) ? [sub, "--no-ext-diff", "--no-textconv", ...restArgs] : argv;
     try {
-      const { stdout, stderr } = await execFileAsync("git", argv, {
+      const { stdout, stderr } = await execFileAsync("git", [...GIT_SAFE_PREFIX, ...safeSubArgs], {
         cwd: targetDir,
         timeout: 8000,
         maxBuffer: 2 * 1024 * 1024,
@@ -179,13 +233,16 @@ async function runSingleQuery(q, baseCwd, rgBin) {
     if (rgBin) {
       try {
         const args = ["--files", "--glob", pattern];
+        if (denySensitive) {
+          for (const ex of RG_SENSITIVE_EXCLUDES) args.push("--glob", ex);
+        }
         const { stdout } = await execFileAsync(rgBin, args, {
           cwd: targetDir,
           timeout: 8000,
           maxBuffer: 2 * 1024 * 1024,
           windowsHide: true
         });
-        const lines = stdout.trim().split(/\r?\n/).filter(Boolean);
+        const lines = filterSensitiveRgLines(stdout.trim().split(/\r?\n/).filter(Boolean), targetDir, denySensitive);
         const clipped = lines.slice(0, maxResults).join("\n");
         const suffix = lines.length > maxResults ? `\n...(${lines.length - maxResults} more files)` : "";
         return {
@@ -199,6 +256,7 @@ async function runSingleQuery(q, baseCwd, rgBin) {
     }
     const re = globToRegex(pattern);
     const files = walkFilesNode(targetDir)
+      .filter((f) => !denySensitive || !detectSensitiveFile(f, targetDir).sensitive)
       .map((f) => path.relative(targetDir, f).replace(/\\/g, "/"))
       .filter((rel) => re.test(rel));
     const clipped = files.slice(0, maxResults).join("\n");
@@ -218,6 +276,9 @@ async function runSingleQuery(q, baseCwd, rgBin) {
     else args.push("--smart-case");
     if (q.multiline) args.push("-U");
     if (q.glob) args.push("--glob", String(q.glob));
+    if (denySensitive) {
+      for (const ex of RG_SENSITIVE_EXCLUDES) args.push("--glob", ex);
+    }
     if (q.fileType) args.push("--type", String(q.fileType));
     if (outputMode === "files_with_matches") args.push("--files-with-matches");
     else if (outputMode === "count") args.push("--count");
@@ -235,7 +296,7 @@ async function runSingleQuery(q, baseCwd, rgBin) {
         maxBuffer: 2 * 1024 * 1024,
         windowsHide: true
       });
-      const lines = stdout.trim().split(/\r?\n/).filter(Boolean);
+      const lines = filterSensitiveRgLines(stdout.trim().split(/\r?\n/).filter(Boolean), targetDir, denySensitive);
       const shown = lines.slice(0, maxResults * 2).join("\n");
       const extra = lines.length > maxResults * 2 ? `\n...(${lines.length - maxResults * 2} more lines)` : "";
       return {
@@ -252,6 +313,9 @@ async function runSingleQuery(q, baseCwd, rgBin) {
 
   // Pure Node fallback when rg is unavailable
   const flags = q.caseSensitive ? "" : "i";
+  if (type === "regex" && !isSafeFallbackRegex(pattern)) {
+    return { label: `${type}:${pattern}`, output: "Blocked unsafe/complex regex in fallback search.", rawBytes: 0 };
+  }
   let matcher;
   try {
     matcher =
@@ -267,6 +331,7 @@ async function runSingleQuery(q, baseCwd, rgBin) {
   let rawBytes = 0;
 
   for (const abs of files) {
+    if (denySensitive && detectSensitiveFile(abs, targetDir).sensitive) continue;
     const rel = path.relative(targetDir, abs).replace(/\\/g, "/");
     if (globRe && !globRe.test(rel)) continue;
     let st;
@@ -318,7 +383,7 @@ export async function executeBatchSearch(args = {}) {
   const rgBin = resolveRgBinary();
   const cfg = getEffectiveConfig();
 
-  const results = await Promise.all(queries.map((q) => runSingleQuery(q, cwd, rgBin)));
+  const results = await Promise.all(queries.map((q) => runSingleQuery(q, cwd, rgBin, cfg)));
   let totalRawBytes = 0;
   const sections = [];
   for (const r of results) {
@@ -330,9 +395,7 @@ export async function executeBatchSearch(args = {}) {
   if (cfg.secretRedaction !== false) {
     text = redactSecrets(text).text;
   }
-  if (text.length > maxChars) {
-    text = `${text.slice(0, maxChars - 42)}\n...[truncated by agy-pulse batch_search]`;
-  }
+  text = clipUtf8(text, maxChars, "\n...[truncated by agy-pulse batch_search]");
   const returnedBytes = Buffer.byteLength(text, "utf8");
   return {
     text,

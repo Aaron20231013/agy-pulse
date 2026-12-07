@@ -10,6 +10,10 @@ public static class PulseWin32 {
   public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")]
   public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+  [DllImport("user32.dll", SetLastError = true)]
+  public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+  [DllImport("user32.dll", SetLastError = true)]
+  public static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
 }
 "@
 
@@ -19,16 +23,37 @@ $parentPid = 0
 [int]::TryParse($env:AGY_PULSE_ISLAND_PARENT_PID, [ref]$parentPid) | Out-Null
 $dataDir = if ($env:AGY_PULSE_DATA_DIR) { $env:AGY_PULSE_DATA_DIR } else { Join-Path $env:USERPROFILE ".agy-pulse" }
 $posPath = Join-Path $dataDir "island-pos.json"
-$hostOnly = $env:AGY_PULSE_ISLAND_HOST_ONLY -ne "0"
+$cfgPath = Join-Path $dataDir "config.json"
+$script:hostOnly = $env:AGY_PULSE_ISLAND_HOST_ONLY -ne "0"
+$script:autoLaunch = $true
+$script:themeMode = if ($env:AGY_PULSE_THEME_MODE) { [string]$env:AGY_PULSE_THEME_MODE } else { "dark" }
 $script:locale = if ($env:AGY_PULSE_LOCALE -eq "zh") { "zh" } else { "en" }
+$script:lastCfgTicks = 0L
+$script:lastSessionsSig = ""
 
 if (-not $bridgeUrl -or -not $bridgeToken) { exit 0 }
+if ($bridgeUrl -notmatch '^http://(?:127\.0\.0\.1|localhost|\[::1\]):\d+$') { exit 0 }
+
+# Single-instance mutex scoped by dataDir (wait briefly across host restarts for dying instance to release)
+$sha = [System.Security.Cryptography.SHA256]::Create()
+$hashBytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($dataDir.ToLowerInvariant()))
+$sha.Dispose()
+$mutexKey = "Local\AgyPulseIsland_" + ([BitConverter]::ToString($hashBytes, 0, 8) -replace '-', '')
+$createdNew = $false
+$mutex = New-Object System.Threading.Mutex($false, $mutexKey, [ref]$createdNew)
+$hasMutex = $false
+try {
+  $hasMutex = $mutex.WaitOne(2500)
+} catch [System.Threading.AbandonedMutexException] {
+  $hasMutex = $true
+}
+if (-not $hasMutex) { $mutex.Dispose(); exit 0 }
 
 $xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         WindowStyle="None" AllowsTransparency="True" Background="Transparent"
-        Topmost="True" ShowInTaskbar="False" ResizeMode="NoResize"
+        Topmost="True" ShowInTaskbar="False" ShowActivated="False" ResizeMode="NoResize"
         Width="296" SizeToContent="Height">
   <Border x:Name="Card" Margin="6" CornerRadius="17" Background="#D9141720" BorderBrush="#30FFFFFF" BorderThickness="1">
     <Border.Effect>
@@ -46,7 +71,7 @@ $xaml = @"
         </Grid.ColumnDefinitions>
         <Ellipse x:Name="Dot" Width="7" Height="7" Fill="#34D399" VerticalAlignment="Center" Margin="0,0,6,0"/>
         <TextBlock x:Name="TxtCtx" Grid.Column="1" Text="--" Foreground="#F3F4F6" FontFamily="Consolas" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center"/>
-        <Border Grid.Column="2" Background="#1AFFFFFF" CornerRadius="8" Padding="5,1" Margin="6,0,0,0" VerticalAlignment="Center">
+        <Border x:Name="PctPill" Grid.Column="2" Background="#1AFFFFFF" CornerRadius="8" Padding="5,1" Margin="6,0,0,0" VerticalAlignment="Center">
           <TextBlock x:Name="TxtPct" Text="0%" Foreground="#D1D5DB" FontFamily="Consolas" FontSize="10.5"/>
         </Border>
         <TextBlock x:Name="TxtHit" Grid.Column="4" Text="--" Foreground="#34D399" FontFamily="Consolas" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,6,0"/>
@@ -55,7 +80,7 @@ $xaml = @"
         </Border>
       </Grid>
       <StackPanel x:Name="DetailPanel" Visibility="Collapsed" Margin="11,0,11,9">
-        <Border Height="1" Background="#1FFFFFFF" Margin="0,0,0,6"/>
+        <Border x:Name="Divider" Height="1" Background="#1FFFFFFF" Margin="0,0,0,6"/>
         <Grid Margin="0,0,0,5">
           <Grid.ColumnDefinitions>
             <ColumnDefinition Width="*"/>
@@ -65,8 +90,8 @@ $xaml = @"
           <TextBlock x:Name="TxtCost" Grid.Column="1" Text="≈ $0.00" Foreground="#9CA3AF" FontFamily="Consolas" FontSize="10" Margin="6,0,0,0"/>
         </Grid>
         <Grid Height="3" Margin="0,0,0,5">
-          <Border CornerRadius="1.5" Background="#1AFFFFFF"/>
-          <Border x:Name="BarFill" CornerRadius="1.5" Background="#34D399" HorizontalAlignment="Left" Width="12"/>
+          <Border x:Name="BarTrack" CornerRadius="1.5" Background="#1AFFFFFF"/>
+          <Border x:Name="BarFill" CornerRadius="1.5" Background="#34D399" HorizontalAlignment="Left" Width="0"/>
         </Grid>
         <Grid>
           <Grid.ColumnDefinitions>
@@ -84,39 +109,59 @@ $xaml = @"
 
 $reader = New-Object System.Xml.XmlNodeReader ([xml]$xaml)
 $win = [Windows.Markup.XamlReader]::Load($reader)
+$win.Add_SourceInitialized({
+  try {
+    $hwnd = (New-Object System.Windows.Interop.WindowInteropHelper($win)).Handle
+    $exStyle = [PulseWin32]::GetWindowLong($hwnd, -20)
+    [void][PulseWin32]::SetWindowLong($hwnd, -20, ($exStyle -bor 0x08000000 -bor 0x00000080))
+  } catch {}
+})
 
 $card = $win.FindName("Card")
 $dot = $win.FindName("Dot")
 $txtCtx = $win.FindName("TxtCtx")
+$pctPill = $win.FindName("PctPill")
 $txtPct = $win.FindName("TxtPct")
 $txtHit = $win.FindName("TxtHit")
 $txtTtl = $win.FindName("TxtTtl")
 $ttlPill = $win.FindName("TtlPill")
 $detail = $win.FindName("DetailPanel")
+$divider = $win.FindName("Divider")
 $txtTitle = $win.FindName("TxtTitle")
 $txtCost = $win.FindName("TxtCost")
+$barTrack = $win.FindName("BarTrack")
 $barFill = $win.FindName("BarFill")
 $txtTurn = $win.FindName("TxtTurn")
 $txtSaved = $win.FindName("TxtSaved")
 
 $script:lastStatus = $null
+$inv = [System.Globalization.CultureInfo]::InvariantCulture
 $http = New-Object System.Net.Http.HttpClient
 $http.Timeout = [TimeSpan]::FromSeconds(3)
 $http.DefaultRequestHeaders.Add("X-Pulse-Token", $bridgeToken)
 
 function Is-Zh() { return $script:locale -eq "zh" }
 
+function Resolve-IsLight([string]$mode) {
+  if ($mode -eq "light") { return $true }
+  if ($mode -eq "dark") { return $false }
+  try {
+    $v = Get-ItemPropertyValue -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize" -Name "AppsUseLightTheme" -ErrorAction Stop
+    return ([int]$v -eq 1)
+  } catch { return $false }
+}
+
 function Format-Tok([double]$n) {
-  if ($n -ge 1000000) { return ("{0:0.0}M" -f ($n / 1000000.0)) }
-  if ($n -ge 1000) { return ("{0:0.1}k" -f ($n / 1000.0)) }
-  return [string][int]$n
+  if ($n -ge 1000000) { return [string]::Format($inv, "{0:0.0}M", $n / 1000000.0) }
+  if ($n -ge 1000) { return [string]::Format($inv, "{0:0.0}k", $n / 1000.0) }
+  return [string][int][math]::Round($n)
 }
 
 function Format-Usd([double]$n) {
   if ($n -le 0) { return '$0.00' }
-  if ($n -lt 0.01) { return ('$' + ("{0:0.000}" -f $n)) }
-  if ($n -lt 100) { return ('$' + ("{0:0.00}" -f $n)) }
-  return ('$' + ("{0:0.0}" -f $n))
+  if ($n -lt 0.01) { return ('$' + [string]::Format($inv, "{0:0.000}", $n)) }
+  if ($n -lt 100) { return ('$' + [string]::Format($inv, "{0:0.00}", $n)) }
+  return ('$' + [string]::Format($inv, "{0:0.0}", $n))
 }
 
 function Format-Sec([int]$s) {
@@ -127,26 +172,47 @@ function Format-Sec([int]$s) {
   return ("{0}s" -f $r)
 }
 
+function Escape-MenuHeader([string]$s) {
+  if (-not $s) { return "" }
+  return $s.Replace("_", "__")
+}
+
 function Invoke-IslandAction([string]$action, $extra = @{}) {
+  $content = $null
+  $resp = $null
   try {
     $payload = @{ action = $action }
     foreach ($k in $extra.Keys) { $payload[$k] = $extra[$k] }
     $json = $payload | ConvertTo-Json -Compress
     $content = New-Object System.Net.Http.StringContent($json, [Text.Encoding]::UTF8, "application/json")
-    $null = $http.PostAsync("$bridgeUrl/api/island", $content).GetAwaiter().GetResult()
-  } catch {}
+    $resp = $http.PostAsync("$bridgeUrl/api/island", $content).GetAwaiter().GetResult()
+    if ($resp -and $resp.IsSuccessStatusCode) {
+      $body = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+      if ($body) {
+        $parsed = $body | ConvertFrom-Json
+        if ($parsed -and $parsed.status) { Apply-Status $parsed.status }
+      }
+    }
+  } catch {} finally {
+    if ($resp) { $resp.Dispose() }
+    if ($content) { $content.Dispose() }
+  }
 }
 
-# Position restore
+# Position restore (virtual screen aware for multi-monitor setups)
 $wa = [System.Windows.SystemParameters]::WorkArea
+$vLeft = [System.Windows.SystemParameters]::VirtualScreenLeft
+$vTop = [System.Windows.SystemParameters]::VirtualScreenTop
+$vRight = $vLeft + [System.Windows.SystemParameters]::VirtualScreenWidth
+$vBottom = $vTop + [System.Windows.SystemParameters]::VirtualScreenHeight
 $win.Left = [math]::Round($wa.Left + ($wa.Width - $win.Width) / 2)
 $win.Top = $wa.Top + 14
 if (Test-Path $posPath) {
   try {
     $saved = Get-Content $posPath -Raw | ConvertFrom-Json
     if ($null -ne $saved.left -and $null -ne $saved.top) {
-      $win.Left = [math]::Max($wa.Left + 8, [math]::Min($wa.Right - $win.Width - 8, [double]$saved.left))
-      $win.Top = [math]::Max($wa.Top + 8, [math]::Min($wa.Bottom - 60, [double]$saved.top))
+      $win.Left = [math]::Max($vLeft + 8, [math]::Min($vRight - $win.Width - 8, [double]$saved.left))
+      $win.Top = [math]::Max($vTop + 8, [math]::Min($vBottom - 60, [double]$saved.top))
     }
   } catch {}
 }
@@ -164,22 +230,45 @@ $win.Add_MouseEnter({
   $card.CornerRadius = "14"
 })
 $win.Add_MouseLeave({
-  $detail.Visibility = "Collapsed"
-  $card.CornerRadius = "17"
+  if (-not $menu.IsOpen) {
+    $detail.Visibility = "Collapsed"
+    $card.CornerRadius = "17"
+  }
 })
 
 # Context menu
 $menu = New-Object System.Windows.Controls.ContextMenu
+$menu.Add_Closed({
+  if (-not $win.IsMouseOver) {
+    $detail.Visibility = "Collapsed"
+    $card.CornerRadius = "17"
+  }
+})
 $miSessions = New-Object System.Windows.Controls.MenuItem
 $miSessions.Header = "Switch session"
 $miSessions.Visibility = "Collapsed"
 $miHost = New-Object System.Windows.Controls.MenuItem
 $miHost.Header = "Antigravity only"
 $miHost.IsCheckable = $true
-$miHost.IsChecked = $hostOnly
+$miHost.IsChecked = $script:hostOnly
 $miHost.Add_Click({
   $script:hostOnly = [bool]$miHost.IsChecked
   Invoke-IslandAction "setHostOnly" @{ value = $script:hostOnly }
+})
+$miAuto = New-Object System.Windows.Controls.MenuItem
+$miAuto.Header = "Auto-launch"
+$miAuto.IsCheckable = $true
+$miAuto.IsChecked = $script:autoLaunch
+$miAuto.Add_Click({
+  $script:autoLaunch = [bool]$miAuto.IsChecked
+  Invoke-IslandAction "setAutoLaunch" @{ value = $script:autoLaunch }
+})
+$miTheme = New-Object System.Windows.Controls.MenuItem
+$miTheme.Header = "Switch to light glass"
+$miTheme.Add_Click({
+  $nextTheme = if (Resolve-IsLight $script:themeMode) { "dark" } else { "light" }
+  $script:themeMode = $nextTheme
+  Invoke-IslandAction "setTheme" @{ value = $nextTheme }
 })
 $miLang = New-Object System.Windows.Controls.MenuItem
 $miLang.Header = "Language: 中文"
@@ -191,11 +280,13 @@ $miLang.Add_Click({
 $miClose = New-Object System.Windows.Controls.MenuItem
 $miClose.Header = "Close floating island"
 $miClose.Add_Click({
-  Invoke-IslandAction "dismiss"
+  Invoke-IslandAction "dismiss" @{ selfDismiss = $true }
   $win.Close()
 })
 [void]$menu.Items.Add($miSessions)
 [void]$menu.Items.Add($miHost)
+[void]$menu.Items.Add($miAuto)
+[void]$menu.Items.Add($miTheme)
 [void]$menu.Items.Add($miLang)
 [void]$menu.Items.Add((New-Object System.Windows.Controls.Separator))
 [void]$menu.Items.Add($miClose)
@@ -203,22 +294,50 @@ $win.ContextMenu = $menu
 
 $bc = [System.Windows.Media.BrushConverter]::new()
 $brushJade = $bc.ConvertFromString("#34D399")
+$brushJadeLight = $bc.ConvertFromString("#15805B")
 $brushAmber = $bc.ConvertFromString("#FBBF24")
+$brushAmberLight = $bc.ConvertFromString("#B07818")
 $brushHigh = $bc.ConvertFromString("#E69A5C")
 $brushHighLight = $bc.ConvertFromString("#B8652A")
 $brushMuted = $bc.ConvertFromString("#9CA3AF")
 $brushMutedLight = $bc.ConvertFromString("#64748B")
 $brushJadeSoft = $bc.ConvertFromString("#2434D399")
+$brushJadeSoftLight = $bc.ConvertFromString("#2215805B")
 $brushAmberSoft = $bc.ConvertFromString("#24FBBF24")
+$brushAmberSoftLight = $bc.ConvertFromString("#24B07818")
 $brushMutedSoft = $bc.ConvertFromString("#1F9CA3AF")
+$brushMutedSoftLight = $bc.ConvertFromString("#18182030")
 $brushDarkBg = $bc.ConvertFromString("#D9141720")
 $brushDarkBorder = $bc.ConvertFromString("#30FFFFFF")
+$brushDarkPill = $bc.ConvertFromString("#1AFFFFFF")
+$brushDarkDivider = $bc.ConvertFromString("#1FFFFFFF")
+$brushDarkTrack = $bc.ConvertFromString("#1AFFFFFF")
 $brushDarkText = $bc.ConvertFromString("#F3F4F6")
+$brushDarkPctText = $bc.ConvertFromString("#D1D5DB")
 $brushDarkSub = $bc.ConvertFromString("#9CA3AF")
-$brushLightBg = $bc.ConvertFromString("#E8F6F8FC")
+$brushLightBg = $bc.ConvertFromString("#EBF6F8FC")
 $brushLightBorder = $bc.ConvertFromString("#30182030")
+$brushLightPill = $bc.ConvertFromString("#14182030")
+$brushLightDivider = $bc.ConvertFromString("#1C182030")
+$brushLightTrack = $bc.ConvertFromString("#18182030")
 $brushLightText = $bc.ConvertFromString("#182030")
+$brushLightPctText = $bc.ConvertFromString("#334155")
 $brushLightSub = $bc.ConvertFromString("#526074")
+
+function Sync-ConfigHostOnly() {
+  try {
+    if (-not (Test-Path $cfgPath)) { return }
+    $ticks = (Get-Item $cfgPath).LastWriteTimeUtc.Ticks
+    if ($ticks -ne $script:lastCfgTicks) {
+      $script:lastCfgTicks = $ticks
+      $cfgObj = Get-Content $cfgPath -Raw | ConvertFrom-Json
+      if ($null -ne $cfgObj.islandHostOnly) {
+        $script:hostOnly = [bool]$cfgObj.islandHostOnly
+        $miHost.IsChecked = $script:hostOnly
+      }
+    }
+  } catch {}
+}
 
 function Test-HostVisible() {
   if (-not $script:hostOnly) { return $true }
@@ -229,93 +348,149 @@ function Test-HostVisible() {
     [void][PulseWin32]::GetWindowThreadProcessId($hwnd, [ref]$fgPid)
     if ($fgPid -eq $PID) { return $true }
     $proc = Get-Process -Id $fgPid -ErrorAction SilentlyContinue
-    if ($proc -and $proc.ProcessName -match "antigravity") { return $true }
+    if ($proc) {
+      $matched = $proc.ProcessName -match "antigravity"
+      $proc.Dispose()
+      return $matched
+    }
     return $false
   } catch { return $true }
 }
 
-$refreshBlock = {
-  if ($parentPid -gt 1) {
-    try { [void][System.Diagnostics.Process]::GetProcessById($parentPid) } catch { $win.Close(); return }
-  }
-  $shouldShow = Test-HostVisible
-  if ($shouldShow -and $win.Visibility -ne "Visible") { $win.Visibility = "Visible" }
-  elseif (-not $shouldShow -and $win.Visibility -eq "Visible") { $detail.Visibility = "Collapsed"; $win.Visibility = "Hidden"; return }
-  try {
-    $resp = $http.GetStringAsync("$bridgeUrl/api/status").GetAwaiter().GetResult()
-    $st = $resp | ConvertFrom-Json
-    $script:lastStatus = $st
-    if ($st.locale -eq "zh" -or $st.locale -eq "en") { $script:locale = [string]$st.locale }
-    if ($null -ne $st.island -and $null -ne $st.island.hostOnly) {
+function Apply-Status($st) {
+  if ($null -eq $st) { return }
+  $script:lastStatus = $st
+  if ($st.locale -eq "zh" -or $st.locale -eq "en") { $script:locale = [string]$st.locale }
+  if ($null -ne $st.island) {
+    if ($null -ne $st.island.hostOnly) {
       $script:hostOnly = [bool]$st.island.hostOnly
       $miHost.IsChecked = $script:hostOnly
     }
-    $isLight = ($st.themeMode -eq "light")
-    $card.Background = if ($isLight) { $brushLightBg } else { $brushDarkBg }
-    $card.BorderBrush = if ($isLight) { $brushLightBorder } else { $brushDarkBorder }
-    $txtCtx.Foreground = if ($isLight) { $brushLightText } else { $brushDarkText }
-    $txtTitle.Foreground = if ($isLight) { $brushLightText } else { $brushDarkText }
-    $txtTurn.Foreground = if ($isLight) { $brushLightSub } else { $brushDarkSub }
-    $txtCost.Foreground = if ($isLight) { $brushLightSub } else { $brushDarkSub }
-    $zh = Is-Zh
+    if ($null -ne $st.island.autoLaunch) {
+      $script:autoLaunch = [bool]$st.island.autoLaunch
+      $miAuto.IsChecked = $script:autoLaunch
+    }
+  }
+  if ($st.themeMode) { $script:themeMode = [string]$st.themeMode }
+  $isLight = Resolve-IsLight $script:themeMode
+  $card.Background = if ($isLight) { $brushLightBg } else { $brushDarkBg }
+  $card.BorderBrush = if ($isLight) { $brushLightBorder } else { $brushDarkBorder }
+  $pctPill.Background = if ($isLight) { $brushLightPill } else { $brushDarkPill }
+  $txtPct.Foreground = if ($isLight) { $brushLightPctText } else { $brushDarkPctText }
+  $divider.Background = if ($isLight) { $brushLightDivider } else { $brushDarkDivider }
+  $barTrack.Background = if ($isLight) { $brushLightTrack } else { $brushDarkTrack }
+  $txtCtx.Foreground = if ($isLight) { $brushLightText } else { $brushDarkText }
+  $txtTitle.Foreground = if ($isLight) { $brushLightText } else { $brushDarkText }
+  $txtTurn.Foreground = if ($isLight) { $brushLightSub } else { $brushDarkSub }
+  $txtCost.Foreground = if ($isLight) { $brushLightSub } else { $brushDarkSub }
+  $zh = Is-Zh
 
-    $txtCtx.Text = Format-Tok ([double]$st.currentContextTokens)
-    $pct = [math]::Round([double]$st.usagePct)
-    $txtPct.Text = "$pct%"
-    $hitPct = [math]::Round([double]$st.weightedHitRate * 100)
-    $txtHit.Text = if ([int]$st.turnCount -gt 0) { "$hitPct%" } else { "--" }
-    $txtTtl.Text = if ([int]$st.turnCount -le 0) { if ($zh) { "待机" } else { "Idle" } } else { Format-Sec ([int]$st.ttlRemainingSec) }
-    $txtTitle.Text = if ($st.workspaceName -and $st.title) { "$($st.workspaceName) / $($st.title)" } elseif ($st.title) { [string]$st.title } else { "agy-pulse" }
-    $spentUsd = if ($st.cost) { [double]$st.cost.spentUsd } else { 0.0 }
-    $savedUsd = if ($st.cost) { [double]$st.cost.savedTotalUsd } else { 0.0 }
-    $txtCost.Text = "≈ $(Format-Usd $spentUsd)"
+  $txtCtx.Text = Format-Tok ([double]$st.currentContextTokens)
+  $pct = [math]::Round([double]$st.usagePct)
+  $txtPct.Text = "$pct%"
+  $hitPct = [math]::Round([double]$st.weightedHitRate * 100)
+  $txtHit.Text = if ([int]$st.turnCount -gt 0) { "$hitPct%" } else { "--" }
+  $txtTtl.Text = if ([int]$st.turnCount -le 0) { if ($zh) { "待机" } else { "Idle" } } else { Format-Sec ([int]$st.ttlRemainingSec) }
+  $txtTitle.Text = if ($st.workspaceName -and $st.title) { "$($st.workspaceName) / $($st.title)" } elseif ($st.title) { [string]$st.title } elseif ($st.workspaceName) { [string]$st.workspaceName } else { "agy-pulse" }
+  $spentUsd = if ($st.cost) { [double]$st.cost.spentUsd } else { 0.0 }
+  $savedUsd = if ($st.cost) { [double]$st.cost.savedTotalUsd } else { 0.0 }
+  $txtCost.Text = "≈ $(Format-Usd $spentUsd)"
+
+  if (-not $menu.IsOpen) {
     $miSessions.Header = if ($zh) { "切换活跃会话" } else { "Switch session" }
-    $miSessions.Items.Clear()
-    if ($st.recentSessions -and $st.recentSessions.Count -ge 2) {
-      $miSessions.Visibility = "Visible"
-      foreach ($rs in ($st.recentSessions | Select-Object -First 3)) {
-        $subItem = New-Object System.Windows.Controls.MenuItem
-        $isCur = ([string]$rs.conversationId -eq [string]$st.conversationId)
-        $rLabel = if ($rs.workspaceName -and $rs.title) { "$($rs.workspaceName) / $($rs.title)" } elseif ($rs.title) { [string]$rs.title } else { [string]$rs.conversationId }
-        $subItem.Header = "$(if ($isCur) { '✓ ' } else { '' })$rLabel ($([math]::Round([double]$rs.usagePct))%)"
-        $targetCid = [string]$rs.conversationId
-        $subItem.Add_Click({ Invoke-IslandAction "selectConversation" @{ conversationId = $targetCid } }.GetNewClosure())
-        [void]$miSessions.Items.Add($subItem)
+    $sessList = if ($st.recentSessions -and $st.recentSessions.Count -ge 2) { @($st.recentSessions | Select-Object -First 3) } else { @() }
+    $sigParts = @($zh, [string]$st.conversationId)
+    foreach ($rs in $sessList) { $sigParts += "$([string]$rs.conversationId):$([math]::Round([double]$rs.usagePct)):$([string]$rs.title):$([string]$rs.workspaceName)" }
+    $sig = $sigParts -join "|"
+    if ($sig -ne $script:lastSessionsSig) {
+      $script:lastSessionsSig = $sig
+      $miSessions.Items.Clear()
+      if ($sessList.Count -ge 2) {
+        $miSessions.Visibility = "Visible"
+        foreach ($rs in $sessList) {
+          $subItem = New-Object System.Windows.Controls.MenuItem
+          $isCur = ([string]$rs.conversationId -eq [string]$st.conversationId)
+          $rLabel = if ($rs.workspaceName -and $rs.title) { "$($rs.workspaceName) / $($rs.title)" } elseif ($rs.title) { [string]$rs.title } elseif ($rs.workspaceName) { [string]$rs.workspaceName } else { [string]$rs.conversationId }
+          $subItem.Header = Escape-MenuHeader "$(if ($isCur) { '✓ ' } else { '' })$rLabel ($([math]::Round([double]$rs.usagePct))%)"
+          $targetCid = [string]$rs.conversationId
+          $subItem.Add_Click({ Invoke-IslandAction "selectConversation" @{ conversationId = $targetCid } }.GetNewClosure())
+          [void]$miSessions.Items.Add($subItem)
+        }
+      } else {
+        $miSessions.Visibility = "Collapsed"
       }
-    } else {
-      $miSessions.Visibility = "Collapsed"
     }
     $miHost.Header = if ($zh) { "仅在 Antigravity 内显示" } else { "Antigravity only" }
+    $miAuto.Header = if ($zh) { "随 Antigravity 自动启动" } else { "Auto-launch" }
+    $miTheme.Header = if ($zh) { if ($isLight) { "切换暗黑毛玻璃" } else { "切换浅色毛玻璃" } } else { if ($isLight) { "Switch to dark glass" } else { "Switch to light glass" } }
     $miLang.Header = if ($zh) { "语言：English" } else { "Language: 中文" }
     $miClose.Header = if ($zh) { "关闭本次悬浮条" } else { "Close floating island" }
-    $barFill.Width = [math]::Max(4, [math]::Min(260, 260 * ($pct / 100.0)))
-    $txtTurn.Text = if ([int]$st.turnCount -gt 0) {
-      if ($zh) { "命中 $(Format-Tok ([double]$st.lastTurnCachedTokens)) / +$(Format-Tok ([double]$st.lastTurnUncachedTokens))" }
-      else { "Hit $(Format-Tok ([double]$st.lastTurnCachedTokens)) / +$(Format-Tok ([double]$st.lastTurnUncachedTokens))" }
-    } else {
-      if ($zh) { "等待对话数据" } else { "Waiting for turns" }
-    }
-    $savedText = if ($savedUsd -gt 0) { Format-Usd $savedUsd } else { Format-Tok ([double]$st.savings.session.estSavedTokens) }
-    $txtSaved.Text = if ($zh) { "省 $savedText" } else { "Saved $savedText" }
+  }
 
-    $mutedInk = if ($isLight) { $brushMutedLight } else { $brushMuted }
-    $highInk = if ($isLight) { $brushHighLight } else { $brushHigh }
-    $isCold = ([int]$st.turnCount -le 0) -or ($st.ttlStatus -eq "expired") -or ($st.ttlStatus -eq "cold")
-    $hasSample = if ($null -ne $st.hasCacheSample) { [bool]$st.hasCacheSample } else { [int]$st.turnCount -gt 0 }
-    $wmBrush = if ($st.watermark -eq "critical") { $highInk } elseif ($st.watermark -eq "warn") { $brushAmber } else { $brushJade }
-    $dot.Fill = if ($st.watermark -eq "critical") { $highInk } elseif ($st.watermark -eq "warn" -or $st.ttlStatus -eq "expiring") { $brushAmber } elseif ($isCold) { $mutedInk } else { $brushJade }
-    $barFill.Background = $wmBrush
-    $txtHit.Foreground = if ([int]$st.turnCount -le 0 -or -not $hasSample -or [double]$st.weightedHitRate -lt 0.7) { $mutedInk } elseif ([double]$st.weightedHitRate -lt 0.85) { $brushAmber } else { $brushJade }
-    if ($isCold) {
-      $txtTtl.Foreground = $mutedInk
-      $ttlPill.Background = $brushMutedSoft
-    } elseif ($st.ttlStatus -eq "expiring") {
-      $txtTtl.Foreground = $brushAmber
-      $ttlPill.Background = $brushAmberSoft
-    } else {
-      $txtTtl.Foreground = $brushJade
-      $ttlPill.Background = $brushJadeSoft
+  $barFill.Width = if ($pct -le 0) { 0 } else { [math]::Max(4, [math]::Min(260, 260 * ($pct / 100.0))) }
+  $txtTurn.Text = if ([int]$st.turnCount -gt 0) {
+    if ($zh) { "命中 $(Format-Tok ([double]$st.lastTurnCachedTokens)) / +$(Format-Tok ([double]$st.lastTurnUncachedTokens))" }
+    else { "Hit $(Format-Tok ([double]$st.lastTurnCachedTokens)) / +$(Format-Tok ([double]$st.lastTurnUncachedTokens))" }
+  } else {
+    if ($zh) { "等待对话数据" } else { "Waiting for turns" }
+  }
+  $savedText = if ($savedUsd -gt 0) { Format-Usd $savedUsd } else { Format-Tok ([double]$st.savings.session.estSavedTokens) }
+  $txtSaved.Text = if ($zh) { "省 $savedText" } else { "Saved $savedText" }
+
+  $jadeInk = if ($isLight) { $brushJadeLight } else { $brushJade }
+  $amberInk = if ($isLight) { $brushAmberLight } else { $brushAmber }
+  $mutedInk = if ($isLight) { $brushMutedLight } else { $brushMuted }
+  $highInk = if ($isLight) { $brushHighLight } else { $brushHigh }
+  $jadeSoft = if ($isLight) { $brushJadeSoftLight } else { $brushJadeSoft }
+  $amberSoft = if ($isLight) { $brushAmberSoftLight } else { $brushAmberSoft }
+  $mutedSoft = if ($isLight) { $brushMutedSoftLight } else { $brushMutedSoft }
+
+  $isCold = ([int]$st.turnCount -le 0) -or ($st.ttlStatus -eq "expired") -or ($st.ttlStatus -eq "cold")
+  $hasSample = if ($null -ne $st.hasCacheSample) { [bool]$st.hasCacheSample } else { [int]$st.turnCount -gt 0 }
+  $wmBrush = if ($st.watermark -eq "critical") { $highInk } elseif ($st.watermark -eq "warn") { $amberInk } else { $jadeInk }
+  $dot.Fill = if ($st.watermark -eq "critical") { $highInk } elseif ($st.watermark -eq "warn" -or $st.ttlStatus -eq "expiring") { $amberInk } elseif ($isCold) { $mutedInk } else { $jadeInk }
+  $barFill.Background = $wmBrush
+  $txtSaved.Foreground = $jadeInk
+  $txtHit.Foreground = if ([int]$st.turnCount -le 0 -or -not $hasSample -or [double]$st.weightedHitRate -lt 0.7) { $mutedInk } elseif ([double]$st.weightedHitRate -lt 0.85) { $amberInk } else { $jadeInk }
+  if ($isCold) {
+    $txtTtl.Foreground = $mutedInk
+    $ttlPill.Background = $mutedSoft
+  } elseif ($st.ttlStatus -eq "expiring") {
+    $txtTtl.Foreground = $amberInk
+    $ttlPill.Background = $amberSoft
+  } else {
+    $txtTtl.Foreground = $jadeInk
+    $ttlPill.Background = $jadeSoft
+  }
+}
+
+$refreshBlock = {
+  if ($parentPid -gt 1) {
+    $pp = $null
+    try {
+      $pp = [System.Diagnostics.Process]::GetProcessById($parentPid)
+    } catch {
+      $win.Close()
+      return
+    } finally {
+      if ($pp) { $pp.Dispose() }
     }
+  }
+  if ($win.Visibility -ne "Visible") { Sync-ConfigHostOnly }
+  $shouldShow = Test-HostVisible
+  if (-not $shouldShow) {
+    if ($win.Visibility -eq "Visible") {
+      $detail.Visibility = "Collapsed"
+      $card.CornerRadius = "17"
+      $win.Visibility = "Hidden"
+    }
+    return
+  }
+  if ($win.Visibility -ne "Visible") { $win.Visibility = "Visible" }
+  try {
+    $resp = $http.GetStringAsync("$bridgeUrl/api/status").GetAwaiter().GetResult()
+    $st = $resp | ConvertFrom-Json
+    Apply-Status $st
   } catch {}
 }
 
@@ -325,6 +500,11 @@ $timer.Add_Tick($refreshBlock)
 $win.Add_Loaded({ & $refreshBlock })
 $timer.Start()
 
-$win.ShowDialog() | Out-Null
-$timer.Stop()
-$http.Dispose()
+try {
+  $win.ShowDialog() | Out-Null
+} finally {
+  $timer.Stop()
+  $http.Dispose()
+  try { $mutex.ReleaseMutex() } catch {}
+  $mutex.Dispose()
+}

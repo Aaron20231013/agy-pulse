@@ -333,14 +333,19 @@
     axis.appendChild(cell);
   }
 
+  let lastSpectrumKey = "";
+
   function renderSpectrum(turns, convId = lastRenderedConvId) {
     const dict = t();
     const container = document.getElementById("spectrum");
-    container.textContent = "";
     const SLOTS = 20;
     const list = Array.isArray(turns) ? turns.slice(-SLOTS) : [];
 
     if (list.length === 0) {
+      const emptyKey = `empty|${currentLocale}|${convId || ""}`;
+      if (emptyKey === lastSpectrumKey) return;
+      lastSpectrumKey = emptyKey;
+      container.textContent = "";
       selectedStepIndex = null;
       lastRenderedConvId = convId || "";
       lastRenderedLatestStep = null;
@@ -348,6 +353,8 @@
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "spec-col empty";
+        btn.disabled = true;
+        btn.setAttribute("aria-hidden", "true");
         btn.tabIndex = -1;
         const bar = document.createElement("span");
         bar.className = "spec-bar placeholder";
@@ -376,11 +383,20 @@
         ? selectedStepIndex
         : newestStep;
 
+    const specKey =
+      `${currentLocale}|${convId || ""}|${effectiveStep}|` +
+      list.map((x) => `${x.stepIndex}:${Math.round((x.hitRate || 0) * 100)}:${x.isBust ? 1 : 0}:${x.isColdStart ? 1 : 0}:${x.afterCompaction ? 1 : 0}`).join(",");
+    if (specKey === lastSpectrumKey) return;
+    lastSpectrumKey = specKey;
+    container.textContent = "";
+
     const padCount = Math.max(0, SLOTS - list.length);
     for (let p = 0; p < padCount; p++) {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "spec-col empty";
+      btn.disabled = true;
+      btn.setAttribute("aria-hidden", "true");
       btn.tabIndex = -1;
       const bar = document.createElement("span");
       bar.className = "spec-bar placeholder";
@@ -424,10 +440,10 @@
     const lastSlot = SLOTS - 1;
     const first = list[0];
     const last = list[list.length - 1];
-    if (lastSlot - firstSlot >= 4) {
+    if (lastSlot - firstSlot >= 5) {
       appendAxisTick(axis, `#${first.stepIndex}`, firstSlot + 1, "tick-left");
     }
-    if (list.length >= 9) {
+    if (list.length >= 10) {
       const midIdx = Math.floor((list.length - 1) / 2);
       const midSlot = padCount + midIdx;
       if (midSlot - firstSlot >= 4 && lastSlot - midSlot >= 4) {
@@ -581,7 +597,11 @@
             : dict.ttlIdle;
     const ttlSrc = st.ttlSource === "config" ? dict.ttlCfg : dict.ttlAuto;
     document.getElementById("pop-ttl").textContent =
-      st.turnCount > 0 ? `${ttlPrefix} ${fmtSec(st.ttlRemainingSec)} · ${ttlSrc}` : dict.ttlIdleFmt(ttlSrc);
+      st.turnCount <= 0
+        ? dict.ttlIdleFmt(ttlSrc)
+        : st.ttlStatus === "expired" && Number(st.ttlRemainingSec || 0) <= 0
+          ? `${dict.ttlExpired} · ${ttlSrc}`
+          : `${ttlPrefix} ${fmtSec(st.ttlRemainingSec)} · ${ttlSrc}`;
 
     // Cost strip (total API spend across all models + subagents; plugin-only saved USD vs. no plugin)
     const cost = st.cost || {};

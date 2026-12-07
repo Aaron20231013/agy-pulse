@@ -50,15 +50,19 @@
 - **Bilingual UI (`EN / 中`)**: instant English / Chinese switching from the side pane toolbar or the floating island context menu, synced across both windows and persisted in `~/.agy-pulse/config.json` (defaults to `"auto"` based on system locale).
 - **Estimated API Spend & Plugin Savings (USD)**: sums per-turn API spend across the full session (including turns before `/compact`, mid-session model switches, and child subagents) and estimates how much `agy-pulse` itself saved vs. running without it (direct first-turn input trimmed + avoided repeated cache reads across remaining turns in the same window, without claiming baseline cloud cache discounts). Known models resolve from the built-in pricing table with zero network delay; unrecognized new models trigger a non-blocking remote pricing lookup cached in `~/.agy-pulse/pricing-cache.json` (or override via `modelPricing` in `config.json`).
 - **Interactive 20-Turn Cache Spectrum**: click any bar in the side pane to inspect step index, model, hit rate, idle gap, cached/uncached split, and exact bust attribution (`ttl_expired`, `model_switch`, `prefix_change`, `context_reset`).
-- **Stable Multi-Session Following & Quick Switcher**: the floating island follows only genuine human-initiated activity (latest user message, side-pane activation, or manual selection) so parallel background tool loops never hijack the pill, and surfaces recent active sessions directly inside the hover card and context menu for one-click switching.
+- **Stable Multi-Session Following & Quick Switcher**: the floating island follows only genuine human-initiated activity (latest user message, side-pane activation, or manual selection) so parallel background tool loops never hijack the pill, and surfaces recent active sessions for one-click switching (hover card + context menu on macOS; context menu on Windows).
 - **Native Cross-Platform Dynamic Island**:
-  - **macOS**: sleek `278×34` non-activating floating `NSPanel` built with pure native AppKit (`NSVisualEffectView` + `NSBox`/`NSTextField`/`NSMenu`, zero `WKWebView`/WebKit XPC processes) with an exact rounded `maskImage` (zero corner artifacts), native `NSTrackingArea` hover auto-collapse, event-driven Antigravity-only visibility, and smooth drag persistence.
-  - **Windows**: translucent WPF pill bar (`296px`) with hover detail drawer, drag persistence, and bilingual right-click controls.
+  - **macOS**: sleek `278×34` non-activating floating `NSPanel` built with pure native AppKit (`NSVisualEffectView` + `NSBox`/`NSTextField`/`NSMenu`, zero `WKWebView`/WebKit XPC processes) with an exact rounded `maskImage` (zero corner artifacts), native `NSTrackingArea` hover auto-collapse, event-driven Antigravity-only visibility, PID-verified single-instance locking, and smooth drag persistence.
+  - **Windows**: non-activating (`WS_EX_NOACTIVATE`) translucent WPF pill bar (`296px`) with single-instance `Mutex` handoff, full dark/light/system-auto themes, idle-pause when hidden, multi-monitor drag persistence, hover detail drawer, and bilingual right-click controls.
 - **4 Eager Batched MCP Tools (`pulse`)**:
-  - `batch_search` — batch text/regex/glob/read-only git searches (`rg` accelerated with pure-Node fallback)
-  - `read_slices` — cached symbol outlines and targeted multi-range line reads
-  - `apply_edits` — atomic multi-file hunk edits / file creation with `dryRun`, `bestEffort`, and optional `verify`
-  - `run_checks` — concurrent short shell checks with output compaction and secret redaction
+  - `batch_search` — batch text/regex/glob/hardened read-only git searches (`rg` accelerated with pure-Node fallback and `sensitiveFileGuard` filtering)
+  - `read_slices` — cached symbol outlines and targeted multi-range line reads with UTF-8 byte-safe truncation
+  - `apply_edits` — atomic multi-file hunk edits / file creation with automatic rollback on write failure, CRLF/LF preservation, `dryRun`, `bestEffort`, and optional `verify`
+  - `run_checks` — concurrent short shell checks with PowerShell pipeline flushing, output compaction, and secret redaction
+- **Hardened Local Security**:
+  - Loopback-only HTTP bridge & standalone preview enforcing `Host`/`Origin`/`Sec-Fetch-Site`, constant-time token comparison, and JSON `Content-Type` checks; desktop islands verify loopback bridge URLs and single-instance ownership.
+  - Read-only git searches disable `core.fsmonitor`/`core.hooksPath`/`diff.external` and block `--no-index`/`--git-dir`/`--config`; remote pricing fetches block private/metadata IPs and redirects with streaming size caps.
+  - Built-in secret redaction (API keys, private keys, JWT, Bearer/URL credentials), symlink & Windows NTFS ADS sensitive-file checks, conversation ID / UNC path traversal guards, and safe installer directory assertions with Windows in-place update fallback.
 
 ## Quick Start
 
@@ -115,10 +119,10 @@ Example `~/.agy-pulse/config.json`:
 | `diagLog` | `true` | Write redacted JSONL diagnostic logs (`~/.agy-pulse/logs/runtime.jsonl`, auto-rotated at 2 MB) covering hook guardrails, CLI compaction, MCP calls, pricing fetches, and island session switches. |
 | `pricingAutoFetch` | `true` | Auto-fetch latest official/LiteLLM pricing JSON in the background when encountering an unrecognized model (`~/.agy-pulse/pricing-cache.json`). |
 | `modelPricing` | `{}` | Optional per-model USD/1M token overrides (`{ "model-key": { "in": 3, "out": 15, "cacheRead": 0.15 } }`). |
-| `sensitiveFileGuard` | `"off"` | Protection on `.env` / private keys / credential paths: `"off"`, `"warn"`, or `"deny"`. |
-| `idleWakeupGuard` | `"block"` | Guard against isolated cold-cache system wake-ups at `>=120k` tokens: `"off"`, `"warn"`, or `"block"`. |
+| `sensitiveFileGuard` | `"off"` | Protection on `.env` / private keys / credential paths across `read_file`, shell dumps, and MCP tools (symlink & NTFS ADS aware): `"off"`, `"warn"`, or `"deny"`. |
+| `idleWakeupGuard` | `"block"` | Guard against isolated cold-cache system idle notices at `>=120k` tokens (never blocks subagent replies or background task completions): `"off"`, `"warn"`, or `"block"`. |
 
-Every key can also be overridden via `AGY_PULSE_*` environment variables (see [`src/core/config.mjs`](./src/core/config.mjs)).
+Scalar keys can also be overridden via `AGY_PULSE_*` environment variables (object/array keys such as `modelPricing`, `exemptExtensions`, and `exemptPaths` are configured via `config.json`; see [`src/core/config.mjs`](./src/core/config.mjs)).
 
 ## Resource Footprint
 

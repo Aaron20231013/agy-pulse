@@ -1,4 +1,5 @@
 import path from "node:path";
+import { clipUtf8 } from "./security.mjs";
 
 export const CLI_MAX_BYTES = 8800;
 
@@ -23,8 +24,8 @@ export function shouldFilterCommand(cmd) {
   if (/\|\s*(?:head|tail|grep|rg|awk|sed|wc|Select-Object|Select-String)\b/i.test(trimmed)) {
     return { match: false, rule: "" };
   }
-  // Allow targeted single-file `git diff -- <file>` as suggested by compactGitDiff tip
-  if (/(?:^|\s)git\s+(?:-C\s+\S+\s+)?diff\b[^\n]*\s--\s+\S+/i.test(trimmed)) {
+  // Allow targeted single-file `git diff -- <file>` and already-compact stat/name summaries
+  if (/(?:^|\s)git\s+(?:-C\s+\S+\s+)?diff\b[^\n]*(?:\s--\s+\S+|\s--(?:stat|shortstat|numstat|name-only|name-status)\b)/i.test(trimmed)) {
     return { match: false, rule: "" };
   }
   for (const p of FILTERABLE_PATTERNS) {
@@ -37,12 +38,18 @@ function stripAnsi(text) {
   return String(text || "").replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "");
 }
 
-function clipUtf8(str, maxBytes) {
-  if (Buffer.byteLength(str, "utf8") <= maxBytes) return str;
-  const buf = Buffer.from(str, "utf8");
-  let end = Math.max(0, maxBytes - 48);
-  while (end > 0 && (buf[end] & 0xc0) === 0x80) end -= 1;
-  return `${buf.subarray(0, end).toString("utf8")}\n...[truncated by agy-pulse cli-filter]`;
+function clipCliUtf8(str, maxBytes) {
+  return clipUtf8(str, maxBytes, "\n...[truncated by agy-pulse cli-filter]");
+}
+
+function compactHeadTail(text, maxBytes, label) {
+  const lines = text.split(/\r?\n/);
+  const head = lines.slice(0, 40);
+  const tail = lines.length > 55 ? lines.slice(-15) : [];
+  const omitted = Math.max(0, lines.length - head.length - tail.length);
+  const out = [`[agy-pulse cli-filter: ${label} compacted ${lines.length} lines -> <=${maxBytes}B]`, ...head];
+  if (omitted > 0) out.push(`...(${omitted} lines omitted)...`, ...tail);
+  return clipCliUtf8(out.join("\n"), maxBytes);
 }
 
 function compactGitDiff(text, maxBytes) {
@@ -65,7 +72,7 @@ function compactGitDiff(text, maxBytes) {
       cur.removed += 1;
     }
   }
-  if (files.length === 0) return clipUtf8(text, maxBytes);
+  if (files.length === 0) return clipCliUtf8(text, maxBytes);
   const totalAdd = files.reduce((s, f) => s + f.added, 0);
   const totalDel = files.reduce((s, f) => s + f.removed, 0);
   const out = [`[agy-pulse cli-filter: git diff compacted — ${files.length} files, +${totalAdd}/-${totalDel}]`];
@@ -75,7 +82,7 @@ function compactGitDiff(text, maxBytes) {
   }
   if (files.length > 60) out.push(`  ...and ${files.length - 60} more files`);
   out.push("Tip: run `git diff -- <specific-file>` to inspect full hunks for one file.");
-  return clipUtf8(out.join("\n"), maxBytes);
+  return clipCliUtf8(out.join("\n"), maxBytes);
 }
 
 function compactTestOrBuildLog(text, maxBytes) {
@@ -112,7 +119,7 @@ function compactTestOrBuildLog(text, maxBytes) {
     out.push("--- Tail ---");
     out.push(...lines.slice(-45));
   }
-  return clipUtf8(out.join("\n"), maxBytes);
+  return clipCliUtf8(out.join("\n"), maxBytes);
 }
 
 export function compactCliOutput(rawOutput, { rule = "", maxBytes = CLI_MAX_BYTES } = {}) {
@@ -124,6 +131,8 @@ export function compactCliOutput(rawOutput, { rule = "", maxBytes = CLI_MAX_BYTE
   let text;
   if (rule === "git-diff" || /^diff --git /m.test(cleaned)) {
     text = compactGitDiff(cleaned, maxBytes);
+  } else if (rule === "git-log" || rule === "git-status") {
+    text = compactHeadTail(cleaned, maxBytes, rule);
   } else {
     text = compactTestOrBuildLog(cleaned, maxBytes);
   }
@@ -137,8 +146,18 @@ export function compactCliOutput(rawOutput, { rule = "", maxBytes = CLI_MAX_BYTE
  */
 export function detectUnboundedFileDump(cmd, cwd = process.cwd()) {
   if (typeof cmd !== "string") return null;
-  const trimmed = cmd.trim();
+  let trimmed = cmd.trim();
   if (!trimmed) return null;
+  let baseCwd = cwd || process.cwd();
+  // Unwrap a single leading directory switch such as `cd src && cat huge.js` or `Set-Location src; gc huge.js`
+  const cdLead = /^(?:cd|Set-Location|sl)\s+(?:"([^"]+)"|'([^']+)'|([^"'\s;&|]+))\s*(?:&&|;)\s*(.+)$/i.exec(trimmed);
+  if (cdLead) {
+    const dirArg = (cdLead[1] || cdLead[2] || cdLead[3] || "").trim();
+    if (dirArg && !/[*?{}[\]$@#]/.test(dirArg)) {
+      baseCwd = path.isAbsolute(dirArg) ? path.resolve(dirArg) : path.resolve(baseCwd, dirArg);
+      trimmed = cdLead[4].trim();
+    }
+  }
   // Ignore pipelines, redirects, multi-command chains, or bounded flags (-Head/-Tail/-TotalCount)
   if (/[|><]|&&|\|\||;|\$(?:\(|[A-Za-z_])/.test(trimmed)) return null;
   if (/(?:-Head|-Tail|-TotalCount|-First|-Last|\bhead\b|\btail\b)/i.test(trimmed)) return null;
@@ -148,7 +167,8 @@ export function detectUnboundedFileDump(cmd, cwd = process.cwd()) {
   if (!m) {
     // PowerShell `Get-Content` / `gc`, plus Windows `type` (never match POSIX shell builtin `type`)
     const winPrefix = process.platform === "win32" ? "(?:type|Get-Content|gc)" : "(?:Get-Content|gc)";
-    const re = new RegExp(`^${winPrefix}\\s+(?:-Raw\\s+|-Path\\s+)*(?:"([^"]+)"|'([^']+)'|([^"'\\s-][^"'\\s]*))\\s*$`, "i");
+    const psFlags = "(?:(?:-Raw|-ReadCount\\s+\\d+|-Encoding\\s+\\S+|-ErrorAction\\s+\\S+|-LiteralPath|-Path)\\s+)*";
+    const re = new RegExp(`^${winPrefix}\\s+${psFlags}(?:"([^"]+)"|'([^']+)'|([^"'\\s-][^"'\\s]*))\\s*$`, "i");
     m = re.exec(trimmed);
   }
   if (!m) return null;
@@ -159,6 +179,6 @@ export function detectUnboundedFileDump(cmd, cwd = process.cwd()) {
   return {
     tool: trimmed.split(/\s+/)[0],
     rawTarget: target,
-    resolvedPath: path.isAbsolute(target) ? path.resolve(target) : path.resolve(cwd || process.cwd(), target)
+    resolvedPath: path.isAbsolute(target) ? path.resolve(target) : path.resolve(baseCwd, target)
   };
 }

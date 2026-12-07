@@ -5,7 +5,6 @@ import path from "node:path";
 export const CONFIG_DEFAULTS = Object.freeze({
   dbPath: null,
   sessionStartSnapshot: true,
-  omitVolatileGit: true,
   cliFilter: true,
   readGuard: true,
   maxReadBytes: 46080,
@@ -47,7 +46,6 @@ export const CONFIG_DEFAULTS = Object.freeze({
 const FIELD_SPECS = Object.freeze({
   dbPath: { env: "AGY_PULSE_DB_PATH", type: "string" },
   sessionStartSnapshot: { env: "AGY_PULSE_SESSION_START_SNAPSHOT", type: "bool" },
-  omitVolatileGit: { env: "AGY_PULSE_OMIT_VOLATILE_GIT", type: "bool" },
   cliFilter: { env: "AGY_PULSE_CLI_FILTER", type: "bool" },
   readGuard: { env: "AGY_PULSE_READ_GUARD", type: "bool" },
   maxReadBytes: { env: "AGY_PULSE_MAX_READ_BYTES", type: "int", min: 4096, max: 524288 },
@@ -249,9 +247,18 @@ export function updateConfigFile(patch = {}, env = process.env) {
   const next = { ...existing, ...patch };
   fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
   const tmpPath = `${cfgPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const body = `${JSON.stringify(next, null, 2)}\n`;
   try {
-    fs.writeFileSync(tmpPath, `${JSON.stringify(next, null, 2)}\n`, "utf8");
-    fs.renameSync(tmpPath, cfgPath);
+    fs.writeFileSync(tmpPath, body, "utf8");
+    try {
+      fs.renameSync(tmpPath, cfgPath);
+    } catch (err) {
+      if (process.platform === "win32" && err && (err.code === "EPERM" || err.code === "EBUSY" || err.code === "EACCES")) {
+        fs.writeFileSync(cfgPath, body, "utf8");
+      } else {
+        throw err;
+      }
+    }
   } finally {
     try {
       if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);

@@ -51,21 +51,86 @@ function checkNodeVersion(verStr = process.versions.node) {
   return (maj === 22 && min >= 16) || maj >= 24;
 }
 
+function normComparePath(p) {
+  let r;
+  try {
+    r = fs.realpathSync(p);
+  } catch {
+    r = path.resolve(p);
+  }
+  return process.platform === "win32" ? r.toLowerCase() : r;
+}
+
+function isSameOrInside(parentDir, childDir) {
+  const a = normComparePath(parentDir);
+  const b = normComparePath(childDir);
+  if (a === b) return true;
+  const rel = path.relative(a, b);
+  return Boolean(rel && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+function assertSafeManagedDir(dirPath, { env = process.env, requirePluginManifest = false, label = "target" } = {}) {
+  const resolved = path.resolve(dirPath);
+  const parsed = path.parse(resolved);
+  if (resolved === parsed.root) {
+    throw new Error(`Refusing to modify filesystem root as ${label}: ${resolved}`);
+  }
+  const home =
+    process.platform === "win32"
+      ? env.USERPROFILE || env.HOME || os.homedir()
+      : env.HOME || os.homedir();
+  if (home && normComparePath(resolved) === normComparePath(home)) {
+    throw new Error(`Refusing to modify home directory as ${label}: ${resolved}`);
+  }
+  if (isSameOrInside(resolved, REPO_ROOT) || isSameOrInside(REPO_ROOT, resolved)) {
+    throw new Error(`Refusing to modify source repository path as ${label}: ${resolved}`);
+  }
+  if (requirePluginManifest && fs.existsSync(resolved)) {
+    const manifestPath = path.join(resolved, "plugin.json");
+    if (!fs.existsSync(manifestPath)) {
+      throw new Error(`Refusing to remove ${resolved}: missing plugin.json`);
+    }
+    let parsedManifest;
+    try {
+      parsedManifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    } catch {
+      throw new Error(`Refusing to remove ${resolved}: invalid plugin.json`);
+    }
+    if (parsedManifest?.name !== PLUGIN_NAME) {
+      throw new Error(`Refusing to remove ${resolved}: plugin.json name is "${parsedManifest?.name || ""}", expected "${PLUGIN_NAME}"`);
+    }
+  }
+}
+
 export function installPlugin({ env = process.env, silent = false } = {}) {
   const targetDir = resolvePluginInstallDir(env);
   const dataDir = getDataDir(env);
   const cfgPath = getConfigPath(env);
+  assertSafeManagedDir(targetDir, { env, label: "plugin install dir" });
+  assertSafeManagedDir(dataDir, { env, label: "data dir" });
+  if (isSameOrInside(targetDir, dataDir) || isSameOrInside(dataDir, targetDir)) {
+    throw new Error(`Plugin dir (${targetDir}) and data dir (${dataDir}) must not overlap.`);
+  }
 
   fs.mkdirSync(path.dirname(targetDir), { recursive: true });
   fs.mkdirSync(dataDir, { recursive: true });
 
   let backupDir = "";
+  let inPlaceFallback = false;
   if (fs.existsSync(targetDir)) {
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
     backupDir = path.join(dataDir, "backups", `${PLUGIN_NAME}-${stamp}`);
     fs.mkdirSync(path.dirname(backupDir), { recursive: true });
     fs.cpSync(targetDir, backupDir, { recursive: true });
-    fs.rmSync(targetDir, { recursive: true, force: true });
+    try {
+      fs.rmSync(targetDir, { recursive: true, force: true });
+    } catch (err) {
+      if (err && (err.code === "EBUSY" || err.code === "EPERM" || err.code === "EACCES")) {
+        inPlaceFallback = true;
+      } else {
+        throw err;
+      }
+    }
   }
 
   fs.mkdirSync(targetDir, { recursive: true });
@@ -73,7 +138,7 @@ export function installPlugin({ env = process.env, silent = false } = {}) {
     const src = path.join(REPO_ROOT, rel);
     const dst = path.join(targetDir, rel);
     if (!fs.existsSync(src)) continue;
-    fs.cpSync(src, dst, { recursive: true });
+    fs.cpSync(src, dst, { recursive: true, force: true });
   }
 
   if (!fs.existsSync(cfgPath)) {
@@ -81,18 +146,20 @@ export function installPlugin({ env = process.env, silent = false } = {}) {
   }
 
   if (!silent) {
-    console.log(`[agy-pulse] Installed plugin to: ${targetDir}`);
+    console.log(`[agy-pulse] Installed plugin to: ${targetDir}${inPlaceFallback ? " (in-place update)" : ""}`);
     if (backupDir) console.log(`[agy-pulse] Previous install backed up to: ${backupDir}`);
     console.log(`[agy-pulse] Data & config directory: ${dataDir}`);
     console.log("[agy-pulse] Restart Google Antigravity to activate the sidecar pane, hooks, and MCP tools.");
   }
 
-  return { ok: true, targetDir, backupDir, dataDir };
+  return { ok: true, targetDir, backupDir, dataDir, inPlaceFallback };
 }
 
 export function uninstallPlugin({ env = process.env, purge = false, silent = false } = {}) {
   const targetDir = resolvePluginInstallDir(env);
   const dataDir = getDataDir(env);
+  assertSafeManagedDir(targetDir, { env, requirePluginManifest: true, label: "plugin install dir" });
+  if (purge) assertSafeManagedDir(dataDir, { env, label: "data dir" });
   let removedPlugin = false;
   let removedData = false;
 

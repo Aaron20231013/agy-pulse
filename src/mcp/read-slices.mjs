@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { getEffectiveConfig } from "../core/config.mjs";
 import { buildOutline } from "../core/outline.mjs";
-import { detectSensitiveFile, normalizeUserPath, redactSecrets } from "../core/security.mjs";
+import { clipUtf8, detectSensitiveFile, normalizeUserPath, redactSecrets } from "../core/security.mjs";
 
 const HARD_MAX_CHARS = 8800;
 const MAX_READ_FILE_BYTES = 4 * 1024 * 1024;
@@ -57,7 +57,7 @@ export async function executeReadSlices(args = {}, { store = null } = {}) {
       chunks.push(`## Outline: ${rawPath}\n(file not found)`);
       continue;
     }
-    const sens = detectSensitiveFile(abs, cwd);
+    const sens = detectSensitiveFile(rawPath, cwd);
     if (sens.sensitive && cfg.sensitiveFileGuard === "deny") {
       chunks.push(`## Outline: ${rawPath}\n(blocked by sensitiveFileGuard: ${sens.reason})`);
       continue;
@@ -73,7 +73,7 @@ export async function executeReadSlices(args = {}, { store = null } = {}) {
     }
     totalRawBytes += st.size;
     let outline = null;
-    if (store && cfg.outlineDb !== false) {
+    if (store && cfg.outlineDb !== false && !sens.sensitive) {
       try {
         outline = store.getCachedOutline(abs, st.mtimeMs, st.size);
       } catch {}
@@ -81,11 +81,14 @@ export async function executeReadSlices(args = {}, { store = null } = {}) {
     if (!outline) {
       const content = fs.readFileSync(abs, "utf8");
       outline = buildOutline(content, abs);
-      if (store && cfg.outlineDb !== false) {
+      if (store && cfg.outlineDb !== false && !sens.sensitive) {
         try {
           store.setCachedOutline(abs, st.mtimeMs, st.size, outline);
         } catch {}
       }
+    }
+    if (sens.sensitive && cfg.sensitiveFileGuard === "warn") {
+      outline = `! Warning: ${sens.reason}\n${outline}`;
     }
     chunks.push(outline);
     fileItems.push({ path: abs, fileSize: st.size, chunkBytes: Buffer.byteLength(outline, "utf8") });
@@ -97,7 +100,7 @@ export async function executeReadSlices(args = {}, { store = null } = {}) {
       chunks.push(`### ${item.path}\n(file not found)`);
       continue;
     }
-    const sens = detectSensitiveFile(abs, cwd);
+    const sens = detectSensitiveFile(item.path, cwd);
     if (sens.sensitive && cfg.sensitiveFileGuard === "deny") {
       chunks.push(`### ${item.path}\n(blocked by sensitiveFileGuard: ${sens.reason})`);
       continue;
@@ -137,9 +140,7 @@ export async function executeReadSlices(args = {}, { store = null } = {}) {
   if (cfg.secretRedaction !== false) {
     text = redactSecrets(text).text;
   }
-  if (text.length > maxChars) {
-    text = `${text.slice(0, maxChars - 40)}\n...[truncated by agy-pulse read_slices]`;
-  }
+  text = clipUtf8(text, maxChars, "\n...[truncated by agy-pulse read_slices]");
   const returnedBytes = Buffer.byteLength(text, "utf8");
   const totalChunkBytes = fileItems.reduce((acc, it) => acc + it.chunkBytes, 0);
   const scaledItems = fileItems.map((it) => {
