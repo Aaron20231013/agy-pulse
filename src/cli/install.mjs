@@ -118,10 +118,23 @@ export function installPlugin({ env = process.env, silent = false } = {}) {
   let backupDir = "";
   let inPlaceFallback = false;
   if (fs.existsSync(targetDir)) {
+    const backupsRoot = path.join(dataDir, "backups");
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-    backupDir = path.join(dataDir, "backups", `${PLUGIN_NAME}-${stamp}`);
-    fs.mkdirSync(path.dirname(backupDir), { recursive: true });
+    backupDir = path.join(backupsRoot, `${PLUGIN_NAME}-${stamp}`);
+    fs.mkdirSync(backupsRoot, { recursive: true });
     fs.cpSync(targetDir, backupDir, { recursive: true });
+    // Keep only the 2 most recent install backups to avoid disk clutter
+    try {
+      const prevBackups = fs
+        .readdirSync(backupsRoot, { withFileTypes: true })
+        .filter((e) => e.isDirectory() && e.name.startsWith(`${PLUGIN_NAME}-`))
+        .map((e) => e.name)
+        .sort()
+        .reverse();
+      for (const oldName of prevBackups.slice(2)) {
+        fs.rmSync(path.join(backupsRoot, oldName), { recursive: true, force: true });
+      }
+    } catch {}
     try {
       fs.rmSync(targetDir, { recursive: true, force: true });
     } catch (err) {

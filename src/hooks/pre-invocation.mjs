@@ -45,7 +45,7 @@ async function main() {
     const prevActive = String(store.getMeta("last_active_conv", "") || "");
     const prevUserAtMs = Number(store.getMeta("last_active_user_at_ms", 0) || 0);
     if (!prevActive || prevActive === ctx.conversationId) {
-      store.setMeta("last_active_conv", ctx.conversationId);
+      if (!prevActive) store.setMeta("last_active_conv", ctx.conversationId);
       if (state.latestUserInputAtMs > prevUserAtMs) {
         store.setMeta("last_active_user_at_ms", state.latestUserInputAtMs);
       }
