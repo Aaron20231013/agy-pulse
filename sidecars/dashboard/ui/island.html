@@ -1,0 +1,604 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>agy-pulse Island</title>
+  <style>
+    :root {
+      --bg-pill: oklch(0.11 0.012 260 / 0.62);
+      --border: oklch(1 0 0 / 0.13);
+      --border-hi: oklch(1 0 0 / 0.20);
+      --text: oklch(0.96 0.005 260);
+      --text-sub: oklch(0.76 0.014 255);
+      --jade: oklch(0.76 0.13 162);
+      --jade-soft: oklch(0.76 0.13 162 / 0.18);
+      --amber: oklch(0.78 0.14 74);
+      --amber-soft: oklch(0.78 0.14 74 / 0.18);
+      --coral: oklch(0.69 0.18 24);
+      --coral-soft: oklch(0.69 0.18 24 / 0.20);
+      --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+      --font-mono: "JetBrains Mono", "SFMono-Regular", ui-monospace, Menlo, monospace;
+    }
+
+    html[data-theme="light"] {
+      --bg-pill: oklch(0.98 0.005 250 / 0.66);
+      --border: oklch(0.20 0.015 255 / 0.13);
+      --border-hi: oklch(0.20 0.015 255 / 0.22);
+      --text: oklch(0.18 0.016 258);
+      --text-sub: oklch(0.45 0.016 255);
+      --jade: oklch(0.52 0.13 162);
+      --jade-soft: oklch(0.52 0.13 162 / 0.14);
+      --amber: oklch(0.58 0.14 70);
+      --amber-soft: oklch(0.58 0.14 70 / 0.15);
+      --coral: oklch(0.55 0.18 24);
+      --coral-soft: oklch(0.55 0.18 24 / 0.15);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      background: transparent;
+      overflow: hidden;
+      font-family: var(--font-sans);
+      color: var(--text);
+      -webkit-font-smoothing: antialiased;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    .mono {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .island {
+      width: 100%;
+      height: 100%;
+      background: var(--bg-pill);
+      border: 1px solid var(--border-hi);
+      box-shadow: inset 0 0.5px 0 oklch(1 0 0 / 0.18);
+      border-radius: 17px;
+      display: flex;
+      flex-direction: column;
+      cursor: grab;
+      transition: border-radius 140ms ease;
+      position: relative;
+      overflow: hidden;
+    }
+
+    .island.expanded,
+    .island.menu-open {
+      border-radius: 14px;
+    }
+
+    .island.dragging {
+      cursor: grabbing;
+    }
+
+    .compact-bar {
+      height: 32px;
+      padding: 0 11px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .glow-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--jade);
+      box-shadow: 0 0 8px var(--jade);
+      flex-shrink: 0;
+    }
+
+    .glow-dot.warn {
+      background: var(--amber);
+      box-shadow: 0 0 8px var(--amber);
+    }
+
+    .glow-dot.critical {
+      background: var(--coral);
+      box-shadow: 0 0 8px var(--coral);
+    }
+
+    .ctx-val {
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+
+    .pct-pill {
+      font-size: 10.5px;
+      line-height: 1.3;
+      padding: 1px 5.5px;
+      border-radius: 999px;
+      background: oklch(1 0 0 / 0.10);
+      color: var(--text);
+    }
+
+    html[data-theme="light"] .pct-pill {
+      background: oklch(0.2 0.015 255 / 0.08);
+    }
+
+    .right-pack {
+      margin-left: auto;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+    }
+
+    .hit-val {
+      font-weight: 600;
+      color: var(--jade);
+    }
+
+    .hit-val.warn { color: var(--amber); }
+    .hit-val.critical { color: var(--coral); }
+
+    .ttl-pill {
+      font-size: 10.5px;
+      line-height: 1.3;
+      padding: 1.5px 6.5px;
+      border-radius: 999px;
+      background: var(--jade-soft);
+      color: var(--jade);
+      font-weight: 600;
+    }
+
+    .ttl-pill.warn {
+      background: var(--amber-soft);
+      color: var(--amber);
+    }
+
+    .ttl-pill.critical {
+      background: var(--coral-soft);
+      color: var(--coral);
+    }
+
+    .detail {
+      display: none;
+      padding: 7px 12px 9px;
+      border-top: 1px solid var(--border);
+      flex-direction: column;
+      gap: 6px;
+      font-size: 11px;
+    }
+
+    .island.expanded .detail {
+      display: flex;
+    }
+
+    .island.menu-open .detail {
+      display: none;
+    }
+
+    .row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .title {
+      font-size: 11.5px;
+      font-weight: 600;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .lock-tag {
+      font-size: 10px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: oklch(1 0 0 / 0.09);
+      color: var(--text-sub);
+      flex-shrink: 0;
+    }
+
+    .lock-tag.locked {
+      background: var(--jade-soft);
+      color: var(--jade);
+    }
+
+    .bar-track {
+      height: 3px;
+      border-radius: 999px;
+      background: var(--border);
+      overflow: hidden;
+    }
+
+    .bar-fill {
+      height: 100%;
+      width: 0%;
+      border-radius: 999px;
+      background: var(--jade);
+      transition: width 200ms ease, background 200ms ease;
+    }
+
+    .bar-fill.warn { background: var(--amber); }
+    .bar-fill.critical { background: var(--coral); }
+
+    .sub-txt {
+      color: var(--text-sub);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .sav-txt {
+      color: var(--jade);
+      font-weight: 600;
+      flex-shrink: 0;
+    }
+
+    .menu {
+      display: none;
+      padding: 5px 8px 8px;
+      border-top: 1px solid var(--border);
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .island.menu-open .menu {
+      display: flex;
+    }
+
+    .menu button {
+      font-family: var(--font-sans);
+      font-size: 11.5px;
+      text-align: left;
+      height: 27px;
+      padding: 0 8px;
+      border: none;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--text);
+      cursor: pointer;
+    }
+
+    .menu button:hover {
+      background: oklch(1 0 0 / 0.11);
+    }
+
+    html[data-theme="light"] .menu button:hover {
+      background: oklch(0.2 0.015 255 / 0.08);
+    }
+
+    .menu button.danger {
+      color: var(--coral);
+    }
+  </style>
+</head>
+<body>
+  <div class="island" id="island">
+    <div class="compact-bar">
+      <span class="glow-dot" id="dot"></span>
+      <span class="ctx-val mono" id="ctx">0</span>
+      <span class="pct-pill mono" id="pct">0%</span>
+      <div class="right-pack mono">
+        <span class="hit-val" id="hit">--</span>
+        <span class="ttl-pill" id="ttl">Idle</span>
+      </div>
+    </div>
+
+    <div class="detail">
+      <div class="row">
+        <span class="title" id="title">agy-pulse</span>
+        <span class="lock-tag" id="lock-tag">Auto</span>
+      </div>
+      <div class="bar-track"><div class="bar-fill" id="bar"></div></div>
+      <div class="row mono">
+        <span class="sub-txt" id="turn">Waiting for turns</span>
+        <span class="sav-txt" id="saved">Saved 0</span>
+      </div>
+    </div>
+
+    <div class="menu" id="menu" role="menu">
+      <button type="button" id="m-lock">Lock current session</button>
+      <button type="button" id="m-host">Antigravity only: On</button>
+      <button type="button" id="m-auto">Auto-launch: On</button>
+      <button type="button" id="m-theme">Switch to light glass</button>
+      <button type="button" id="m-lang">Language: 中文</button>
+      <button type="button" id="m-close" class="danger">Close floating island</button>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      const TOKEN = __PULSE_BRIDGE_TOKEN__;
+      const I18N = {
+        en: {
+          htmlLang: "en",
+          idle: "Idle",
+          cold: "Cold",
+          auto: "Auto",
+          locked: "Locked",
+          waiting: "Waiting for turns",
+          turnFmt: (c, u) => `Hit ${c} / +${u}`,
+          savedFmt: (s) => `Saved ${s}`,
+          mLock: "Lock current session",
+          mUnlock: "Unlock session",
+          mHost: (on) => `Antigravity only: ${on ? "On" : "Off"}`,
+          mAuto: (on) => `Auto-launch: ${on ? "On" : "Off"}`,
+          mThemeLight: "Switch to light glass",
+          mThemeDark: "Switch to dark glass",
+          mLang: "Language: 中文",
+          mClose: "Close floating island"
+        },
+        zh: {
+          htmlLang: "zh-CN",
+          idle: "待机",
+          cold: "已冷",
+          auto: "自动跟随",
+          locked: "已锁定",
+          waiting: "等待对话数据",
+          turnFmt: (c, u) => `命中 ${c} / +${u}`,
+          savedFmt: (s) => `省 ${s}`,
+          mLock: "锁定当前会话",
+          mUnlock: "解除会话锁定",
+          mHost: (on) => `仅在 Antigravity 内显示：${on ? "开" : "关"}`,
+          mAuto: (on) => `随 Antigravity 自动启动：${on ? "开" : "关"}`,
+          mThemeLight: "切换浅色毛玻璃",
+          mThemeDark: "切换暗黑毛玻璃",
+          mLang: "语言：English",
+          mClose: "关闭本次悬浮条"
+        }
+      };
+
+      const islandEl = document.getElementById("island");
+      let latest = null;
+      let locale = /^zh/i.test(navigator.language || "") ? "zh" : "en";
+      let lastNativeHostOnly = null;
+      let polling = false;
+      let hovered = false;
+      let menuOpen = false;
+      let dragging = false;
+      let activePointerId = null;
+
+      function dict() {
+        return I18N[locale] || I18N.en;
+      }
+
+      function postNative(payload) {
+        try {
+          if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.pulseIsland) {
+            window.webkit.messageHandlers.pulseIsland.postMessage(JSON.stringify(payload));
+          }
+        } catch {}
+      }
+
+      function syncLayout() {
+        islandEl.classList.toggle("expanded", hovered && !menuOpen);
+        islandEl.classList.toggle("menu-open", menuOpen);
+        postNative({ type: "setHoverState", expanded: hovered && !menuOpen, menuOpen });
+      }
+
+      window.__pulseIslandHover = function (isIn) {
+        if (dragging) return;
+        hovered = Boolean(isIn);
+        if (!hovered && menuOpen) {
+          menuOpen = false;
+        }
+        syncLayout();
+      };
+
+      islandEl.addEventListener("mouseenter", () => {
+        if (dragging) return;
+        hovered = true;
+        syncLayout();
+      });
+
+      islandEl.addEventListener("mouseleave", () => {
+        if (dragging || menuOpen) return;
+        hovered = false;
+        syncLayout();
+      });
+
+      islandEl.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        menuOpen = !menuOpen;
+        syncLayout();
+      });
+
+      islandEl.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0) return;
+        if (e.target && e.target.closest("#menu")) return;
+        if (menuOpen) {
+          menuOpen = false;
+          syncLayout();
+          return;
+        }
+        dragging = true;
+        activePointerId = e.pointerId;
+        islandEl.classList.add("dragging");
+        try { islandEl.setPointerCapture(e.pointerId); } catch {}
+        postNative({ type: "dragStart" });
+      });
+
+      islandEl.addEventListener("pointermove", (e) => {
+        if (!dragging || e.pointerId !== activePointerId) return;
+        postNative({ type: "dragMove" });
+      });
+
+      function endDrag() {
+        if (!dragging) return;
+        dragging = false;
+        islandEl.classList.remove("dragging");
+        try {
+          if (activePointerId !== null) islandEl.releasePointerCapture(activePointerId);
+        } catch {}
+        activePointerId = null;
+        postNative({ type: "dragEnd" });
+      }
+
+      islandEl.addEventListener("pointerup", endDrag);
+      islandEl.addEventListener("pointercancel", endDrag);
+
+      function fmtTok(n) {
+        const v = Number(n || 0);
+        if (v >= 1000000) return `${(v / 1000000).toFixed(1)}M`;
+        if (v >= 1000) return `${(v / 1000).toFixed(1)}k`;
+        return String(Math.round(v));
+      }
+
+      function fmtSec(sec) {
+        const s = Math.max(0, Math.round(Number(sec || 0)));
+        if (s <= 0) return dict().cold;
+        const m = Math.floor(s / 60);
+        const r = s % 60;
+        return m > 0 ? `${m}m${String(r).padStart(2, "0")}s` : `${r}s`;
+      }
+
+      function applyStatus(st) {
+        if (!st) return;
+        latest = st;
+        if (st.locale === "en" || st.locale === "zh") {
+          locale = st.locale;
+        }
+        const d = dict();
+        document.documentElement.lang = d.htmlLang;
+
+        const theme =
+          st.themeMode === "auto"
+            ? window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches
+              ? "light"
+              : "dark"
+            : st.themeMode === "light"
+              ? "light"
+              : "dark";
+        if (document.documentElement.getAttribute("data-theme") !== theme) {
+          document.documentElement.setAttribute("data-theme", theme);
+          postNative({ type: "setTheme", value: theme });
+        }
+
+        const curHostOnly = Boolean(st.island?.hostOnly);
+        if (lastNativeHostOnly !== null && lastNativeHostOnly !== curHostOnly) {
+          postNative({ type: "setHostOnly", value: curHostOnly });
+        }
+        lastNativeHostOnly = curHostOnly;
+
+        const isCrit = st.watermark === "critical" || st.ttlStatus === "expired";
+        const isWarn = !isCrit && (st.watermark === "warn" || st.ttlStatus === "expiring");
+        const tone = isCrit ? "critical" : isWarn ? "warn" : "";
+
+        for (const id of ["dot", "hit", "ttl", "bar"]) {
+          const el = document.getElementById(id);
+          el.classList.remove("warn", "critical");
+          if (tone) el.classList.add(tone);
+        }
+
+        document.getElementById("ctx").textContent = fmtTok(st.currentContextTokens);
+        document.getElementById("pct").textContent = `${Math.round(st.usagePct || 0)}%`;
+        document.getElementById("hit").textContent = st.turnCount > 0 ? `${Math.round((st.weightedHitRate || 0) * 100)}%` : "--";
+        document.getElementById("ttl").textContent = st.turnCount > 0 ? fmtSec(st.ttlRemainingSec) : d.idle;
+
+        const title = st.workspaceName && st.title ? `${st.workspaceName} / ${st.title}` : st.title || "agy-pulse";
+        document.getElementById("title").textContent = title;
+
+        const lockTag = document.getElementById("lock-tag");
+        lockTag.textContent = st.sessionLocked ? d.locked : d.auto;
+        lockTag.classList.toggle("locked", Boolean(st.sessionLocked));
+
+        document.getElementById("bar").style.width = `${Math.min(100, Math.max(0, Number(st.usagePct || 0)))}%`;
+        document.getElementById("turn").textContent =
+          st.turnCount > 0
+            ? d.turnFmt(fmtTok(st.lastTurnCachedTokens), fmtTok(st.lastTurnUncachedTokens))
+            : d.waiting;
+        document.getElementById("saved").textContent = d.savedFmt(fmtTok(st.savings?.session?.estSavedTokens || 0));
+
+        document.getElementById("m-lock").textContent = st.sessionLocked ? d.mUnlock : d.mLock;
+        document.getElementById("m-host").textContent = d.mHost(Boolean(st.island?.hostOnly));
+        document.getElementById("m-auto").textContent = d.mAuto(Boolean(st.island?.autoLaunch));
+        document.getElementById("m-theme").textContent = theme === "dark" ? d.mThemeLight : d.mThemeDark;
+        document.getElementById("m-lang").textContent = d.mLang;
+        document.getElementById("m-close").textContent = d.mClose;
+      }
+
+      async function sendAction(body) {
+        try {
+          const res = await fetch("/api/island", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Pulse-Token": TOKEN },
+            body: JSON.stringify(body)
+          });
+          if (res.ok) {
+            const data = await res.json();
+            if (data?.status) applyStatus(data.status);
+          }
+        } catch {}
+      }
+
+      document.getElementById("m-lock").addEventListener("click", () => {
+        if (!latest) return;
+        const nextId = latest.sessionLocked ? "" : latest.conversationId || "";
+        menuOpen = false;
+        syncLayout();
+        sendAction({ action: "setLock", conversationId: nextId });
+      });
+
+      document.getElementById("m-host").addEventListener("click", () => {
+        if (!latest) return;
+        const next = !latest.island?.hostOnly;
+        menuOpen = false;
+        syncLayout();
+        postNative({ type: "setHostOnly", value: next });
+        sendAction({ action: "setHostOnly", value: next });
+      });
+
+      document.getElementById("m-auto").addEventListener("click", () => {
+        if (!latest) return;
+        const next = !latest.island?.autoLaunch;
+        menuOpen = false;
+        syncLayout();
+        sendAction({ action: "setAutoLaunch", value: next });
+      });
+
+      document.getElementById("m-theme").addEventListener("click", () => {
+        const cur = document.documentElement.getAttribute("data-theme") || "dark";
+        const next = cur === "dark" ? "light" : "dark";
+        menuOpen = false;
+        syncLayout();
+        postNative({ type: "setTheme", value: next });
+        sendAction({ action: "setTheme", value: next });
+      });
+
+      document.getElementById("m-lang").addEventListener("click", () => {
+        const next = locale === "zh" ? "en" : "zh";
+        locale = next;
+        menuOpen = false;
+        syncLayout();
+        sendAction({ action: "setLocale", value: next });
+      });
+
+      document.getElementById("m-close").addEventListener("click", async () => {
+        await sendAction({ action: "dismiss" });
+        postNative({ type: "close" });
+      });
+
+      async function poll() {
+        if (polling) return;
+        polling = true;
+        try {
+          const res = await fetch("/api/status", {
+            headers: { "X-Pulse-Token": TOKEN }
+          });
+          if (res.ok) applyStatus(await res.json());
+        } catch {
+        } finally {
+          polling = false;
+        }
+      }
+
+      poll();
+      setInterval(poll, 1400);
+    })();
+  </script>
+</body>
+</html>

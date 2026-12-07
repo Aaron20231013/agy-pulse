@@ -1,0 +1,124 @@
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { getDataDir } from "../../src/core/config.mjs";
+import { logDiag, logDiagError } from "../../src/core/diag-log.mjs";
+
+const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
+const MAX_STDERR_BYTES = 2048;
+
+export class IslandLauncher {
+  constructor({ dataDir = null, env = process.env } = {}) {
+    this.dataDir = dataDir ? path.resolve(dataDir) : getDataDir(env);
+    this.env = env;
+    this.child = null;
+    this.dismissed = false;
+  }
+
+  get platform() {
+    return process.platform;
+  }
+
+  get supported() {
+    return process.platform === "darwin" || process.platform === "win32";
+  }
+
+  isRunning() {
+    return Boolean(this.child && this.child.exitCode === null && !this.child.killed);
+  }
+
+  _cleanMacLock() {
+    if (process.platform !== "darwin") return;
+    try {
+      const lockPath = path.join(this.dataDir, "island-mac.lock");
+      if (fs.existsSync(lockPath)) fs.unlinkSync(lockPath);
+    } catch {}
+  }
+
+  launch({ bridgeUrl, token, hostOnly = true, themeMode = "dark", locale = "en" } = {}) {
+    if (!this.supported) return { ok: false, reason: "unsupported_platform" };
+    if (this.isRunning()) {
+      this.dismissed = false;
+      return { ok: true, alreadyRunning: true };
+    }
+    this.dismissed = false;
+
+    const childEnv = {
+      ...this.env,
+      AGY_PULSE_ISLAND_URL: String(bridgeUrl || ""),
+      AGY_PULSE_ISLAND_TOKEN: String(token || ""),
+      AGY_PULSE_ISLAND_PARENT_PID: String(process.pid),
+      AGY_PULSE_DATA_DIR: this.dataDir,
+      AGY_PULSE_ISLAND_HOST_ONLY: hostOnly ? "1" : "0",
+      AGY_PULSE_THEME_MODE: String(themeMode || "dark"),
+      AGY_PULSE_LOCALE: String(locale || "en")
+    };
+
+    let cmd;
+    let args;
+    if (process.platform === "darwin") {
+      cmd = "/usr/bin/osascript";
+      args = ["-l", "JavaScript", path.join(THIS_DIR, "island-mac.js")];
+    } else {
+      cmd = "powershell.exe";
+      args = [
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-STA",
+        "-WindowStyle",
+        "Hidden",
+        "-File",
+        path.join(THIS_DIR, "island-win.ps1")
+      ];
+    }
+
+    try {
+      const child = spawn(cmd, args, {
+        cwd: THIS_DIR,
+        env: childEnv,
+        stdio: ["ignore", "ignore", "pipe"],
+        windowsHide: true
+      });
+      this.child = child;
+      let errText = "";
+      if (child.stderr) {
+        child.stderr.on("data", (buf) => {
+          if (errText.length < MAX_STDERR_BYTES) {
+            errText += buf.toString("utf8").slice(0, MAX_STDERR_BYTES - errText.length);
+          }
+        });
+      }
+      child.on("error", (err) => {
+        logDiagError("island", "spawn_error", err, { platform: process.platform });
+        if (this.child === child) this.child = null;
+      });
+      child.on("exit", (code, signal) => {
+        if (this.child === child) this.child = null;
+        if (code && code !== 0) {
+          logDiag("island", "nonzero_exit", { code, signal: signal || "", stderr: errText.trim() }, { level: "warn" });
+        }
+      });
+      logDiag("island", "launched", { platform: process.platform, childPid: child.pid });
+      return { ok: true, pid: child.pid };
+    } catch (err) {
+      logDiagError("island", "launch_exception", err);
+      return { ok: false, reason: err?.message || "spawn_failed" };
+    }
+  }
+
+  stop({ markDismissed = false } = {}) {
+    if (markDismissed) this.dismissed = true;
+    const child = this.child;
+    this.child = null;
+    if (child && child.exitCode === null) {
+      try {
+        child.kill("SIGTERM");
+      } catch {}
+    }
+    this._cleanMacLock();
+    return { ok: true };
+  }
+}

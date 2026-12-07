@@ -1,0 +1,8 @@
+# agy-pulse tool routing & cache hygiene
+
+Follow workspace rules first; get `/plan` approval before edits. Never call `apply_edits` or write-side `run_checks` in read-only Plan Mode.
+
+- `read_file` vs `agy-pulse_pulse`: 1-2 files `<=800` lines or known ranges -> parallel built-in `read_file` (45 KiB / 800 lines cap); large unknown files -> `read_slices({ outlines })` first; `>=2` searches -> `batch_search`; `>=2` hunks/files or edit+`verify` -> `apply_edits`; `>=2` short commands -> `run_checks` (`cwd` required, `<=8.8 KB`).
+- Reuse unchanged reads already in context; filter verbose logs/tests/diffs at source instead of dumping full files.
+- Multimodal cache hygiene: in `>150k`-token sessions or bulk screenshot audits, delegate image inspection to a subagent returning text-only findings (avoids KV-cache invalidation and TTFT spikes).
+- Cache stability: avoid unnecessary mid-session model/effort toggling; suggest `/compact` or a fresh window past ~150k-250k tokens.

@@ -1,0 +1,36 @@
+{
+  "name": "agy-pulse",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Zero-dependency KV-Cache guard, batched MCP toolkit, and native frosted-glass Dynamic Island context monitor for Google Antigravity.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Aaron20231013/agy-pulse.git"
+  },
+  "engines": {
+    "node": "^22.16.0 || >=24.0.0"
+  },
+  "bin": {
+    "agy-pulse": "./src/cli/install.mjs"
+  },
+  "scripts": {
+    "install:plugin": "node src/cli/install.mjs install",
+    "uninstall:plugin": "node src/cli/install.mjs uninstall",
+    "doctor": "node src/cli/install.mjs doctor",
+    "test": "node --test --test-concurrency=4 tests/*.test.mjs"
+  },
+  "files": [
+    "assets/",
+    "rules/",
+    "sidecars/",
+    "src/",
+    "hooks.json",
+    "mcp_config.json",
+    "package.json",
+    "plugin.json",
+    "README.md",
+    "README.zh-CN.md",
+    "LICENSE"
+  ]
+}

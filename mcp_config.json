@@ -1,0 +1,24 @@
+{
+  "mcpServers": {
+    "pulse": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/src/mcp/server.mjs"
+      ],
+      "tools": {
+        "apply_edits": {
+          "eager": true
+        },
+        "batch_search": {
+          "eager": true
+        },
+        "read_slices": {
+          "eager": true
+        },
+        "run_checks": {
+          "eager": true
+        }
+      }
+    }
+  }
+}

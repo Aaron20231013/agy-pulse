@@ -1,0 +1,743 @@
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { analyzeTranscriptCache, inspectTranscriptReadState } from "../src/core/cache-analyzer.mjs";
+import { compactCliOutput, detectUnboundedFileDump, shouldFilterCommand } from "../src/core/cli-rules.mjs";
+import { getEffectiveConfig, resolveEffectiveLocale, updateConfigFile } from "../src/core/config.mjs";
+import { buildOutline } from "../src/core/outline.mjs";
+import { detectSensitiveFile, redactSecrets } from "../src/core/security.mjs";
+import { getDatabaseSync, normalizePathKey, StateStore } from "../src/core/state-db.mjs";
+import { readConversationMeta } from "../src/core/summary-meta.mjs";
+import { buildCompactUnifiedDiff } from "../src/core/text-diff.mjs";
+import { createDashboardController } from "../sidecars/dashboard/server.mjs";
+import { installPlugin, runDoctor, uninstallPlugin } from "../src/cli/install.mjs";
+
+const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(THIS_DIR, "..");
+
+function makeSandbox(prefix = "agy-pulse-test-") {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const dataDir = path.join(root, "data");
+  const agyDir = path.join(root, "agy");
+  const cfgDir = path.join(root, "cfg");
+  const workDir = path.join(root, "work");
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(agyDir, { recursive: true });
+  fs.mkdirSync(cfgDir, { recursive: true });
+  fs.mkdirSync(workDir, { recursive: true });
+  const env = {
+    ...process.env,
+    AGY_PULSE_DATA_DIR: dataDir,
+    ANTIGRAVITY_APP_DATA_DIR: agyDir,
+    ANTIGRAVITY_CONFIG_DIR: cfgDir
+  };
+  return {
+    root,
+    dataDir,
+    agyDir,
+    cfgDir,
+    workDir,
+    env,
+    cleanup() {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  };
+}
+
+function writeFakeTranscript(agyDir, convId, lines) {
+  const logDir = path.join(agyDir, "brain", convId, ".system_generated", "logs");
+  fs.mkdirSync(logDir, { recursive: true });
+  const p = path.join(logDir, "transcript.jsonl");
+  fs.writeFileSync(p, `${lines.map((o) => JSON.stringify(o)).join("\n")}\n`, "utf8");
+  return p;
+}
+
+function runHookScript(scriptRel, payload, env) {
+  const res = spawnSync(process.execPath, [path.join(REPO_ROOT, scriptRel)], {
+    input: JSON.stringify(payload),
+    encoding: "utf8",
+    env,
+    timeout: 8000
+  });
+  assert.equal(res.status, 0, `Hook ${scriptRel} exited ${res.status}: ${res.stderr}`);
+  const out = res.stdout.trim();
+  return out ? JSON.parse(out) : {};
+}
+
+test("config defaults, env override, and atomic updateConfigFile", () => {
+  const sb = makeSandbox();
+  try {
+    const def = getEffectiveConfig(sb.env);
+    assert.equal(def.themeMode, "dark");
+    assert.equal(def.cacheTtlSec, null);
+    assert.equal(def.islandAutoLaunch, true);
+
+    const updated = updateConfigFile({ themeMode: "light", cacheTtlSec: 420 }, sb.env);
+    assert.equal(updated.themeMode, "light");
+    assert.equal(updated.cacheTtlSec, 420);
+
+    const overridden = getEffectiveConfig({ ...sb.env, AGY_PULSE_THEME_MODE: "dark", AGY_PULSE_CACHE_TTL_SEC: "auto", AGY_PULSE_LOCALE: "zh" });
+    assert.equal(overridden.themeMode, "dark");
+    assert.equal(overridden.cacheTtlSec, null);
+    assert.equal(overridden.locale, "zh");
+    assert.equal(resolveEffectiveLocale("en", {}), "en");
+    assert.equal(resolveEffectiveLocale("zh", {}), "zh");
+    assert.equal(resolveEffectiveLocale("auto", { LANG: "zh_CN.UTF-8" }), "zh");
+    assert.equal(resolveEffectiveLocale("auto", { LANG: "en_US.UTF-8" }), "en");
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("security redacts credentials and detects sensitive files", () => {
+  const raw = "Authorization: Bearer supersecret_token_1234567890 ghp_abcdefghijklmnopqrstuvwxyz123456 postgres://admin:pass1234@db.local/app";
+  const res = redactSecrets(raw);
+  assert.equal(res.count, 3);
+  assert.doesNotMatch(res.text, /supersecret_token/);
+  assert.doesNotMatch(res.text, /ghp_abcdef/);
+  assert.doesNotMatch(res.text, /pass1234/);
+  assert.match(res.text, /\[REDACTED\]/);
+
+  assert.equal(detectSensitiveFile("/repo/.env.production").sensitive, true);
+  assert.equal(detectSensitiveFile("/repo/.env.example").sensitive, false);
+  assert.equal(detectSensitiveFile("/Users/me/.ssh/id_ed25519").sensitive, true);
+});
+
+test("state-db tracks reads, snapshots, savings, symlink normalization, and prune", () => {
+  const sb = makeSandbox();
+  try {
+    const store = new StateStore({ dbPath: path.join(sb.dataDir, "pulse.db") });
+    store.open();
+
+    const realFile = path.join(sb.workDir, "sample.mjs");
+    fs.writeFileSync(realFile, "export const x = 1;\n", "utf8");
+    const linkFile = path.join(sb.workDir, "sample-link.mjs");
+    try {
+      fs.symlinkSync(realFile, linkFile);
+      if (process.platform === "darwin") {
+        assert.equal(normalizePathKey(realFile), normalizePathKey(linkFile));
+      }
+    } catch {}
+
+    store.upsertFileRead({
+      sessionId: "conv-1",
+      absPath: realFile,
+      mtimeMs: 12345,
+      fileSize: 5000,
+      isFull: true,
+      readBytes: 5000,
+      turnSeq: 1,
+      contextTokens: 20000
+    });
+    assert.ok(store.getFileRead("conv-1", realFile));
+    assert.equal(store.getFileRead("conv-1", realFile, "sub-a"), null);
+
+    store.recordSaving({
+      sessionId: "conv-1",
+      kind: "cli_filter",
+      tool: "git-diff",
+      rawBytes: 40000,
+      returnedBytes: 4000
+    });
+    const sav = store.getSavingsSummary("conv-1");
+    assert.equal(sav.session.savedBytes, 36000);
+    assert.equal(sav.session.estSavedTokens, 9000);
+    assert.equal(sav.session.byKind.cli_filter.count, 1);
+
+    store.setMeta("locked_conv", "conv-1");
+    store.pruneStale(1, 7);
+    assert.equal(store.getMeta("locked_conv"), "conv-1");
+    store.close();
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("outline extractor and compact unified diff generator", () => {
+  const code = [
+    "export class Engine {",
+    "  run(x) {",
+    "    return x + 1;",
+    "  }",
+    "}",
+    "export async function startServer() {",
+    "  return true;",
+    "}"
+  ].join("\n");
+  const outline = buildOutline(code, "engine.mjs");
+  assert.match(outline, /\[class\] Engine/);
+  assert.match(outline, /\[fn\] startServer/);
+
+  const oldText = Array.from({ length: 40 }, (_, i) => `const line${i} = ${i};`).join("\n");
+  const newText = oldText.replace("const line20 = 20;", "const line20 = 2000;");
+  const diff = buildCompactUnifiedDiff(oldText, newText, { label: "sample.js" });
+  assert.equal(diff.changed, true);
+  assert.equal(diff.truncated, false);
+  assert.match(diff.diff, /-const line20 = 20;/);
+  assert.match(diff.diff, /\+const line20 = 2000;/);
+
+  // Multi-hunk context preservation check (exact 2 trailing context lines on first hunk)
+  const multiNew = newText.replace("const line35 = 35;", "const line35 = 3500;");
+  const multiDiff = buildCompactUnifiedDiff(oldText, multiNew, { contextLines: 2, label: "multi.js" });
+  assert.equal(multiDiff.changed, true);
+  assert.match(multiDiff.diff, / const line21 = 21;\n const line22 = 22;/);
+});
+
+test("cli-rules identifies filterable commands, compacts diffs, and detects unbounded cat", () => {
+  assert.equal(shouldFilterCommand("git diff").match, true);
+  assert.equal(shouldFilterCommand("git diff -- src/app.js").match, false);
+  assert.equal(shouldFilterCommand("npm test").match, true);
+  assert.equal(shouldFilterCommand("git diff | head -n 20").match, false);
+  assert.equal(shouldFilterCommand("echo hello > out.txt").match, false);
+
+  const bigDiff =
+    "diff --git a/src/a.js b/src/a.js\n@@ -1,5 +1,5 @@\n" +
+    Array.from({ length: 500 }, (_, i) => `+const v${i} = "${"x".repeat(40)}";`).join("\n");
+  const compacted = compactCliOutput(bigDiff, { rule: "git-diff", maxBytes: 4000 });
+  assert.equal(compacted.compacted, true);
+  assert.ok(compacted.returnedBytes <= 4000);
+  assert.match(compacted.text, /src\/a\.js/);
+
+  assert.ok(detectUnboundedFileDump("cat big.js", "/tmp"));
+  assert.equal(detectUnboundedFileDump('cat "my big file.js"', "/tmp")?.rawTarget, "my big file.js");
+  assert.ok(detectUnboundedFileDump("Get-Content big.js", "/tmp"));
+  assert.equal(detectUnboundedFileDump("cat big.js | head -n 50", "/tmp"), null);
+  assert.equal(detectUnboundedFileDump("Get-Content big.js -TotalCount 20", "/tmp"), null);
+});
+
+test("cache-analyzer computes hit rate, bust causes, auto TTL, compaction slice, and top deltas", () => {
+  const sb = makeSandbox();
+  try {
+    const base = Date.now() - 120000;
+    const tPath = writeFakeTranscript(sb.agyDir, "conv-cache", [
+      { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(base).toISOString(), content: "check repo" },
+      {
+        step_index: 2,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: new Date(base + 2000).toISOString(),
+        model: "gemini-4-neon-xhigh",
+        input_tokens: 20000,
+        cache_read_tokens: 0,
+        output_tokens: 300,
+        tool_calls: [{ name: "read_file", args: { Path: "/repo/src/big.mjs" } }]
+      },
+      { step_index: 3, source: "MODEL", type: "GENERIC", created_at: new Date(base + 3000).toISOString(), content: "x".repeat(4000) },
+      {
+        step_index: 4,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: new Date(base + 20000).toISOString(),
+        model: "gemini-4-neon-xhigh",
+        input_tokens: 12000,
+        cache_read_tokens: 20000,
+        output_tokens: 200,
+        tool_calls: [{ name: "run_command", args: { CommandLine: "npm test" } }]
+      },
+      {
+        step_index: 5,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: new Date(base + 40000).toISOString(),
+        model: "gemini-4-neon-xhigh",
+        input_tokens: 2000,
+        cache_read_tokens: 32000,
+        output_tokens: 150
+      }
+    ]);
+
+    const res = analyzeTranscriptCache(tPath, { conversationId: "conv-cache", env: sb.env });
+    assert.equal(res.modelProfile.windowTokens, 512000);
+    assert.equal(res.currentContextTokens, 34000);
+    assert.equal(res.turnCount, 3);
+    assert.ok(res.weightedHitRate > 0.75);
+    assert.equal(res.topContextDeltas[0].label, "read_file(src/big.mjs)");
+    assert.equal(res.topContextDeltas[0].deltaTokens, 12000);
+    assert.equal(res.ttlSource, "auto");
+    assert.equal(res.recentTurns.length, 3);
+
+    // Regression: preserve model & windowTokens immediately after /compact CHECKPOINT
+    const compactPath = writeFakeTranscript(sb.agyDir, "conv-compact", [
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: new Date(base).toISOString(),
+        model: "gemini-4-neon-xhigh",
+        input_tokens: 15000,
+        cache_read_tokens: 180000,
+        output_tokens: 400
+      },
+      {
+        step_index: 2,
+        source: "SYSTEM",
+        type: "CHECKPOINT",
+        created_at: new Date(base + 5000).toISOString()
+      }
+    ]);
+    const postCompact = analyzeTranscriptCache(compactPath, { conversationId: "conv-compact", env: sb.env });
+    assert.equal(postCompact.model, "gemini-4-neon-xhigh");
+    assert.equal(postCompact.modelProfile.windowTokens, 512000);
+    assert.equal(postCompact.compactionCount, 1);
+
+    // Regression: JSON-array workspace_uris in conversation_summaries.db must not leave trailing '"]'
+    const DatabaseSync = getDatabaseSync();
+    const sumDb = new DatabaseSync(path.join(sb.agyDir, "conversation_summaries.db"));
+    sumDb.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT,
+        workspace_uris TEXT,
+        status TEXT,
+        parent_conversation_id TEXT,
+        nesting_depth INTEGER
+      );
+    `);
+    sumDb
+      .prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)")
+      .run("conv-compact", "Test Session", JSON.stringify(["file:///tmp/project-alpha"]), "IDLE", "", 0);
+    sumDb.close();
+
+    const meta = readConversationMeta("conv-compact", { env: sb.env, transcriptPath: compactPath });
+    assert.equal(meta.workspaceName, "project-alpha");
+    assert.equal(meta.title, "Test Session");
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("MCP stdio server serves initialize, tools/list, batch_search, read_slices, apply_edits, and run_checks", async () => {
+  const sb = makeSandbox();
+  try {
+    const samplePath = path.join(sb.workDir, "demo.mjs");
+    fs.writeFileSync(samplePath, "export function greet(name) {\n  return `hi ${name}`;\n}\n", "utf8");
+
+    const proc = spawn(process.execPath, [path.join(REPO_ROOT, "src/mcp/server.mjs")], {
+      env: sb.env,
+      stdio: ["pipe", "pipe", "pipe"]
+    });
+
+    const pending = new Map();
+    let buf = "";
+    proc.stdout.on("data", (chunk) => {
+      buf += chunk.toString("utf8");
+      while (buf.includes("\n")) {
+        const idx = buf.indexOf("\n");
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        if (msg.id !== undefined && pending.has(msg.id)) {
+          pending.get(msg.id)(msg);
+          pending.delete(msg.id);
+        }
+      }
+    });
+
+    const rpc = (id, method, params = {}) =>
+      new Promise((resolve, reject) => {
+        const t = setTimeout(() => reject(new Error(`RPC timeout: ${method}`)), 8000);
+        pending.set(id, (msg) => {
+          clearTimeout(t);
+          resolve(msg);
+        });
+        proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+      });
+
+    const init = await rpc(1, "initialize", { protocolVersion: "2024-11-05" });
+    assert.equal(init.result.serverInfo.name, "agy-pulse");
+
+    const list = await rpc(2, "tools/list");
+    const names = list.result.tools.map((t) => t.name).sort();
+    assert.deepEqual(names, ["apply_edits", "batch_search", "read_slices", "run_checks"]);
+
+    // Guard against Antigravity toolbox builder injecting duplicate "toolSummary" into required[]
+    for (const tool of list.result.tools) {
+      const schema = tool.inputSchema;
+      assert.equal(schema.type, "object");
+      assert.equal("toolSummary" in (schema.properties || {}), false, `${tool.name} must not declare toolSummary`);
+      const req = Array.isArray(schema.required) ? schema.required : [];
+      assert.equal(req.includes("toolSummary"), false, `${tool.name}.required must not include toolSummary`);
+      const simulatedHostReq = [...req, "toolSummary"];
+      assert.equal(new Set(simulatedHostReq).size, simulatedHostReq.length, `${tool.name} host-augmented required must be unique`);
+      for (const [k, prop] of Object.entries(schema.properties || {})) {
+        assert.ok(prop && Object.keys(prop).length > 0, `${tool.name}.properties.${k} must not be empty schema`);
+        assert.equal("oneOf" in prop, false, `${tool.name}.properties.${k} must avoid oneOf`);
+      }
+    }
+
+    const search = await rpc(3, "tools/call", {
+      name: "batch_search",
+      arguments: {
+        cwd: sb.workDir,
+        toolSummary: "Search greet",
+        queries: [
+          { type: "text", pattern: "greet" },
+          { type: "text", pattern: "greet", path: "demo.mjs" },
+          { type: "text", pattern: "greet", path: "does-not-exist" },
+          { type: "git", pattern: "diff --output=/tmp/evil.txt" },
+          { type: "git", pattern: "branch unauthorized-branch" }
+        ]
+      }
+    });
+    assert.match(search.result.content[0].text, /demo\.mjs/);
+    assert.match(search.result.content[0].text, /path not found: does-not-exist/);
+    assert.match(search.result.content[0].text, /Blocked mutating git flag/);
+    assert.match(search.result.content[0].text, /Blocked mutating git branch/);
+
+    const slice = await rpc(4, "tools/call", {
+      name: "read_slices",
+      arguments: {
+        cwd: sb.workDir,
+        toolSummary: "Outline and slice",
+        outlines: ["demo.mjs"],
+        lineRanges: ["demo.mjs:1-2"]
+      }
+    });
+    assert.match(slice.result.content[0].text, /\[fn\] greet/);
+    assert.match(slice.result.content[0].text, /1: export function greet/);
+
+    // Atomic rollback check
+    const badEdit = await rpc(5, "tools/call", {
+      name: "apply_edits",
+      arguments: {
+        cwd: sb.workDir,
+        toolSummary: "Should abort",
+        edits: [
+          { path: "demo.mjs", hunks: [{ target: "NON_EXISTENT", replacement: "x" }] }
+        ]
+      }
+    });
+    assert.equal(badEdit.result.isError, true);
+
+    // Real edit (multi-entry on same file) + verify
+    const goodEdit = await rpc(6, "tools/call", {
+      name: "apply_edits",
+      arguments: {
+        cwd: sb.workDir,
+        toolSummary: "Update greet",
+        edits: [
+          { path: "demo.mjs", hunks: [{ target: "hi ${name}", replacement: "hello ${name}" }] },
+          { path: "demo.mjs", hunks: [{ target: "export function greet", replacement: "export function greetUser" }] }
+        ],
+        verify: "node -e \"console.log('verify-ok')\""
+      }
+    });
+    assert.ok(!goodEdit.result.isError);
+    assert.match(goodEdit.result.content[0].text, /verify-ok/);
+    const updatedDemo = fs.readFileSync(samplePath, "utf8");
+    assert.match(updatedDemo, /hello \$\{name\}/);
+    assert.match(updatedDemo, /function greetUser/);
+
+    const check = await rpc(7, "tools/call", {
+      name: "run_checks",
+      arguments: {
+        cwd: sb.workDir,
+        toolSummary: "Echo test",
+        commands: [{ name: "c1", command: "node -e \"console.log('pong')\"" }]
+      }
+    });
+    assert.match(check.result.content[0].text, /\[PASS\] c1/);
+    assert.match(check.result.content[0].text, /pong/);
+
+    proc.stdin.end();
+    await new Promise((r) => proc.on("close", r));
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("hooks enforce dedup, diff-read, failed-edit unlock, large-file guard, and multi-session anti-hijack", () => {
+  const sb = makeSandbox();
+  try {
+    fs.writeFileSync(path.join(sb.workDir, "package.json"), JSON.stringify({ name: "demo", scripts: { test: "echo ok" } }));
+    const sess = runHookScript("src/hooks/session-start.mjs", { conversation_id: "conv-A", cwd: sb.workDir }, sb.env);
+    assert.match(sess.systemMessage, /\[agy-pulse scripts\] test/);
+
+    // 0. Antigravity native toolCall payload must return explicit decision:"allow" / "deny"
+    const nativeAllow = runHookScript(
+      "src/hooks/pre-tool-use.mjs",
+      { common: { conversationId: "conv-A", cwd: sb.workDir }, toolCall: { name: "run_command", args: { CommandLine: "echo hi" } } },
+      sb.env
+    );
+    assert.equal(nativeAllow.decision, "allow");
+
+    // 1. Medium/normal file read -> dedup -> edit -> State-3 diff-read
+    const fileA = path.join(sb.workDir, "module.js");
+    const linesA = Array.from({ length: 180 }, (_, i) => `export const item${i} = "value_${i}_${"a".repeat(20)}";`);
+    fs.writeFileSync(fileA, `${linesA.join("\n")}\n`, "utf8");
+
+    const r1 = runHookScript(
+      "src/hooks/pre-tool-use.mjs",
+      { conversation_id: "conv-A", cwd: sb.workDir, tool_name: "read_file", tool_input: { Path: fileA } },
+      sb.env
+    );
+    assert.equal(r1.hookSpecificOutput?.permissionDecision, undefined);
+
+    const r2 = runHookScript(
+      "src/hooks/pre-tool-use.mjs",
+      { conversation_id: "conv-A", cwd: sb.workDir, tool_name: "read_file", tool_input: { Path: fileA } },
+      sb.env
+    );
+    assert.equal(r2.hookSpecificOutput?.permissionDecision, "deny");
+    assert.match(r2.hookSpecificOutput.permissionDecisionReason, /Read dedup/);
+
+    // PostToolUse failed edit unlocks dedup
+    runHookScript(
+      "src/hooks/post-tool-use.mjs",
+      { conversation_id: "conv-A", cwd: sb.workDir, tool_name: "edit_file", tool_input: { Path: fileA }, tool_response: { error: "target not found" } },
+      sb.env
+    );
+    const r3 = runHookScript(
+      "src/hooks/pre-tool-use.mjs",
+      { conversation_id: "conv-A", cwd: sb.workDir, tool_name: "read_file", tool_input: { Path: fileA } },
+      sb.env
+    );
+    assert.equal(r3.hookSpecificOutput?.permissionDecision, undefined);
+
+    // Modify file -> State-3 compact diff-read
+    linesA[50] = 'export const item50 = "UPDATED_VALUE";';
+    fs.writeFileSync(fileA, `${linesA.join("\n")}\n`, "utf8");
+    const r4 = runHookScript(
+      "src/hooks/pre-tool-use.mjs",
+      { conversation_id: "conv-A", cwd: sb.workDir, tool_name: "read_file", tool_input: { Path: fileA } },
+      sb.env
+    );
+    assert.equal(r4.hookSpecificOutput?.permissionDecision, "deny");
+    assert.match(r4.hookSpecificOutput.permissionDecisionReason, /Compact diff/);
+    assert.match(r4.hookSpecificOutput.permissionDecisionReason, /UPDATED_VALUE/);
+
+    // Pagination safety: file <24KB but >800 lines must NOT block reading lines 801-850 or ByteOffset continuations
+    const longShortFile = path.join(sb.workDir, "long-short.txt");
+    fs.writeFileSync(longShortFile, Array.from({ length: 900 }, (_, i) => `l${i}`).join("\n"), "utf8");
+    const p1 = runHookScript(
+      "src/hooks/pre-tool-use.mjs",
+      { conversation_id: "conv-A", cwd: sb.workDir, tool_name: "read_file", tool_input: { Path: longShortFile } },
+      sb.env
+    );
+    assert.equal(p1.hookSpecificOutput?.permissionDecision, undefined);
+    const p2 = runHookScript(
+      "src/hooks/pre-tool-use.mjs",
+      { conversation_id: "conv-A", cwd: sb.workDir, tool_name: "read_file", tool_input: { Path: longShortFile, StartLine: 801, EndLine: 850 } },
+      sb.env
+    );
+    assert.equal(p2.hookSpecificOutput?.permissionDecision, undefined);
+    const p3 = runHookScript(
+      "src/hooks/pre-tool-use.mjs",
+      { conversation_id: "conv-A", cwd: sb.workDir, tool_name: "read_file", tool_input: { Path: longShortFile, ByteOffset: 4096 } },
+      sb.env
+    );
+    assert.equal(p3.hookSpecificOutput?.permissionDecision, undefined);
+
+    // Large file blind read blocked with outline
+    const bigFile = path.join(sb.workDir, "huge.mjs");
+    fs.writeFileSync(bigFile, `export function hugeEntry() {}\n${"// pad\n".repeat(9000)}`, "utf8");
+    const rBig = runHookScript(
+      "src/hooks/pre-tool-use.mjs",
+      { conversation_id: "conv-A", cwd: sb.workDir, tool_name: "read_file", tool_input: { Path: bigFile } },
+      sb.env
+    );
+    assert.equal(rBig.hookSpecificOutput?.permissionDecision, "deny");
+    assert.match(rBig.hookSpecificOutput.permissionDecisionReason, /hugeEntry/);
+
+    // Multi-session anti-hijack: conv-A has newer user input than conv-B
+    const now = Date.now();
+    writeFakeTranscript(sb.agyDir, "conv-A", [
+      { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(now - 5000).toISOString(), content: "hi" }
+    ]);
+    writeFakeTranscript(sb.agyDir, "conv-B", [
+      { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(now - 60000).toISOString(), content: "older" },
+      { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(now - 1000).toISOString(), input_tokens: 1000, cache_read_tokens: 9000 }
+    ]);
+    const preInvRes = runHookScript("src/hooks/pre-invocation.mjs", { conversation_id: "conv-A", cwd: sb.workDir }, sb.env);
+    assert.equal(preInvRes.decision, "allow");
+    runHookScript("src/hooks/pre-invocation.mjs", { conversation_id: "conv-B", cwd: sb.workDir }, sb.env);
+
+    const store = new StateStore({ dbPath: path.join(sb.dataDir, "pulse.db") });
+    assert.equal(store.getMeta("last_active_conv"), "conv-A");
+    store.close();
+
+    // Idle wake-up guard: never false-block when no pending SYSTEM_MESSAGE, but block isolated SYSTEM_MESSAGE past TTL
+    const oldTs = Date.now() - 600000;
+    writeFakeTranscript(sb.agyDir, "conv-idle-ok", [
+      { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(oldTs - 1000).toISOString(), content: "hi" },
+      { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(oldTs).toISOString(), model: "gemini-4-neon", input_tokens: 10000, cache_read_tokens: 140000 }
+    ]);
+    const idleAllow = runHookScript("src/hooks/pre-invocation.mjs", { conversation_id: "conv-idle-ok", cwd: sb.workDir }, sb.env);
+    assert.equal(idleAllow.decision, "allow");
+
+    writeFakeTranscript(sb.agyDir, "conv-idle-sys", [
+      { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(oldTs - 1000).toISOString(), content: "hi" },
+      { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(oldTs).toISOString(), model: "gemini-4-neon", input_tokens: 10000, cache_read_tokens: 140000 },
+      { step_index: 3, source: "SYSTEM", type: "SYSTEM_MESSAGE", created_at: new Date(Date.now() - 1000).toISOString(), content: "[Notice] server restarted" }
+    ]);
+    const idleBlock = runHookScript("src/hooks/pre-invocation.mjs", { conversation_id: "conv-idle-sys", cwd: sb.workDir }, sb.env);
+    assert.equal(idleBlock.decision, "block");
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("dashboard sidecar enforces loopback token, CSRF, 413, and synced session lock", async () => {
+  const sb = makeSandbox();
+  const now = Date.now();
+  writeFakeTranscript(sb.agyDir, "conv-1", [
+    { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(now - 30000).toISOString(), content: "one" },
+    { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(now - 20000).toISOString(), model: "gemini-4-neon", input_tokens: 5000, cache_read_tokens: 45000 }
+  ]);
+  writeFakeTranscript(sb.agyDir, "conv-2", [
+    { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(now - 10000).toISOString(), content: "two" },
+    { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(now - 5000).toISOString(), model: "gemini-4-neon", input_tokens: 8000, cache_read_tokens: 92000 }
+  ]);
+
+  const fakeLauncher = {
+    supported: true,
+    platform: process.platform,
+    dismissed: false,
+    isRunning: () => false,
+    launch: () => ({ ok: true }),
+    stop: () => ({ ok: true })
+  };
+
+  const ctrl = createDashboardController({ dataDir: sb.dataDir, env: sb.env, islandLauncher: fakeLauncher });
+  const bridge = await ctrl.startBridgeServer(0);
+  try {
+    // Missing token -> 401
+    const unauth = await fetch(`${bridge.url}/api/status`);
+    assert.equal(unauth.status, 401);
+
+    // Cross-site header -> 403
+    const csrf = await fetch(`${bridge.url}/api/status`, {
+      headers: { "X-Pulse-Token": bridge.token, "Sec-Fetch-Site": "cross-site" }
+    });
+    assert.equal(csrf.status, 403);
+
+    // Oversized body -> 413
+    const big = await fetch(`${bridge.url}/api/status`, {
+      method: "POST",
+      headers: { "X-Pulse-Token": bridge.token, "Content-Type": "application/json" },
+      body: JSON.stringify({ pad: "x".repeat(70000) })
+    });
+    assert.equal(big.status, 413);
+
+    // Lock conv-1 -> requesting conv-2 still returns conv-1 while locked
+    const lockRes = await fetch(`${bridge.url}/api/island`, {
+      method: "POST",
+      headers: { "X-Pulse-Token": bridge.token, "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "setLock", conversationId: "conv-1" })
+    });
+    const lockJson = await lockRes.json();
+    assert.equal(lockJson.status.sessionLocked, true);
+    assert.equal(lockJson.status.conversationId, "conv-1");
+
+    const stWhileLocked = await fetch(`${bridge.url}/api/status`, {
+      method: "POST",
+      headers: { "X-Pulse-Token": bridge.token, "Content-Type": "application/json" },
+      body: JSON.stringify({ conversationId: "conv-2", focused: true, visible: true })
+    });
+    const lockedBody = await stWhileLocked.json();
+    assert.equal(lockedBody.conversationId, "conv-1");
+    assert.equal(lockedBody.sessionLocked, true);
+
+    // Unlock -> follows conv-2
+    await fetch(`${bridge.url}/api/island`, {
+      method: "POST",
+      headers: { "X-Pulse-Token": bridge.token, "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "setLock", conversationId: "" })
+    });
+    const stUnlocked = await fetch(`${bridge.url}/api/status`, {
+      method: "POST",
+      headers: { "X-Pulse-Token": bridge.token, "Content-Type": "application/json" },
+      body: JSON.stringify({ conversationId: "conv-2", focused: true, visible: true })
+    });
+    const unlockedBody = await stUnlocked.json();
+    assert.equal(unlockedBody.conversationId, "conv-2");
+    assert.equal(unlockedBody.sessionLocked, false);
+
+    // Floating island anti-jump: stays bound to the active side-pane conversation even when background tasks update last_active_conv
+    const sig1 = Date.now() + 1000;
+    await fetch(`${bridge.url}/api/status`, {
+      method: "POST",
+      headers: { "X-Pulse-Token": bridge.token, "Content-Type": "application/json" },
+      body: JSON.stringify({ conversationId: "conv-1", focused: false, visible: true, signalAtMs: sig1 })
+    });
+    // Background hook overwrites last_active_conv -> conv-2, and an older unfocused pane polls conv-2
+    ctrl.store.setMeta("last_active_conv", "conv-2");
+    await fetch(`${bridge.url}/api/status`, {
+      method: "POST",
+      headers: { "X-Pulse-Token": bridge.token, "Content-Type": "application/json" },
+      body: JSON.stringify({ conversationId: "conv-2", focused: false, visible: true, signalAtMs: sig1 - 500 })
+    });
+    // Island query (no conversationId) MUST stay on conv-1 without jumping to conv-2
+    const islandStable = await (
+      await fetch(`${bridge.url}/api/status`, { headers: { "X-Pulse-Token": bridge.token } })
+    ).json();
+    assert.equal(islandStable.conversationId, "conv-1");
+
+    // Actively switching side pane to conv-2 (newer signalAtMs) smoothly moves island to conv-2
+    await fetch(`${bridge.url}/api/status`, {
+      method: "POST",
+      headers: { "X-Pulse-Token": bridge.token, "Content-Type": "application/json" },
+      body: JSON.stringify({ conversationId: "conv-2", focused: true, visible: true, signalAtMs: sig1 + 2000 })
+    });
+    const islandSwitched = await (
+      await fetch(`${bridge.url}/api/status`, { headers: { "X-Pulse-Token": bridge.token } })
+    ).json();
+    assert.equal(islandSwitched.conversationId, "conv-2");
+
+    // Locale switch syncs and persists across pane & island
+    const locEn = await fetch(`${bridge.url}/api/island`, {
+      method: "POST",
+      headers: { "X-Pulse-Token": bridge.token, "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "setLocale", value: "en" })
+    });
+    const locEnJson = await locEn.json();
+    assert.equal(locEnJson.locale, "en");
+    assert.equal(locEnJson.status.locale, "en");
+
+    const locZh = await fetch(`${bridge.url}/api/island`, {
+      method: "POST",
+      headers: { "X-Pulse-Token": bridge.token, "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "setLocale", value: "zh" })
+    });
+    const locZhJson = await locZh.json();
+    assert.equal(locZhJson.locale, "zh");
+    assert.equal(locZhJson.status.locale, "zh");
+
+    // Verify bundled HTML includes dedicated toolbar & EN/ZH switcher
+    const paneHtml = await (await fetch(`${bridge.url}/pane?token=${bridge.token}`)).text();
+    assert.match(paneHtml, /role="toolbar"/);
+    assert.match(paneHtml, /id="btn-lang-en"/);
+    assert.match(paneHtml, /id="btn-lang-zh"/);
+    const islandHtml = await (await fetch(`${bridge.url}/island.html?token=${bridge.token}`)).text();
+    assert.match(islandHtml, /id="m-lang"/);
+  } finally {
+    await ctrl.close();
+    sb.cleanup();
+  }
+});
+
+test("installer install, doctor, and uninstall lifecycle in isolated dirs", () => {
+  const sb = makeSandbox();
+  try {
+    const ins = installPlugin({ env: sb.env, silent: true });
+    assert.equal(ins.ok, true);
+    assert.ok(fs.existsSync(path.join(ins.targetDir, "plugin.json")));
+    assert.ok(fs.existsSync(path.join(ins.targetDir, "sidecars/dashboard/sidecar.json")));
+
+    const doc = runDoctor({ env: sb.env });
+    assert.equal(doc.ok, true);
+    assert.equal(doc.checks.find((c) => c.name === "plugin_install").ok, true);
+
+    const un = uninstallPlugin({ env: sb.env, purge: true, silent: true });
+    assert.equal(un.removedPlugin, true);
+    assert.equal(un.removedData, true);
+  } finally {
+    sb.cleanup();
+  }
+});

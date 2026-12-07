@@ -1,0 +1,366 @@
+#!/usr/bin/env node
+import { logDiag, logDiagError } from "../core/diag-log.mjs";
+import { StateStore } from "../core/state-db.mjs";
+import { executeApplyEdits } from "./apply-edits.mjs";
+import { executeBatchSearch } from "./batch-search.mjs";
+import { executeReadSlices } from "./read-slices.mjs";
+import { executeRunChecks } from "./run-checks.mjs";
+
+const SERVER_INFO = { name: "agy-pulse", version: "0.1.0" };
+
+const TOOLS = [
+  {
+    name: "batch_search",
+    description: "Batch file or read-only git searches (pass cwd; maxChars<=8800).",
+    inputSchema: {
+      type: "object",
+      required: ["queries"],
+      properties: {
+        cwd: { type: "string" },
+        maxChars: { type: "integer", minimum: 1 },
+        queries: {
+          type: "array",
+          minItems: 1,
+          items: {
+            type: "object",
+            required: ["type", "pattern"],
+            properties: {
+              type: { type: "string", enum: ["text", "regex", "glob", "git"] },
+              pattern: { type: "string" },
+              path: { type: "string" },
+              glob: { type: "string" },
+              fileType: { type: "string" },
+              caseSensitive: { type: "boolean" },
+              contextLines: { type: "integer", minimum: 0, maximum: 5 },
+              multiline: { type: "boolean" },
+              maxResults: { type: "integer", minimum: 1, maximum: 200 },
+              outputMode: { type: "string", enum: ["content", "files_with_matches", "count"] }
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    name: "read_slices",
+    description: "Outline files or read lineRanges like 'path:1-5,9-12' (pass cwd; maxChars<=8800).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        cwd: { type: "string" },
+        maxChars: { type: "integer", minimum: 1 },
+        outlines: { type: "array", maxItems: 40, items: { type: "string" } },
+        lineRanges: { type: "array", maxItems: 40, items: { type: "string" } },
+        slices: {
+          type: "array",
+          maxItems: 40,
+          items: {
+            type: "object",
+            required: ["path", "ranges"],
+            properties: {
+              path: { type: "string" },
+              ranges: { type: "array", items: { type: "array", items: { type: "integer" } } }
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    name: "apply_edits",
+    description: "Atomic multi-file edits (pass cwd). Supports dryRun, bestEffort, and optional verify command.",
+    inputSchema: {
+      type: "object",
+      required: ["edits"],
+      properties: {
+        cwd: { type: "string" },
+        dryRun: { type: "boolean" },
+        bestEffort: { type: "boolean" },
+        verify: { type: "string" },
+        verifyCwd: { type: "string" },
+        maxVerifyChars: { type: "integer", minimum: 1 },
+        verifyTimeoutSec: { type: "integer", minimum: 1, maximum: 170 },
+        edits: {
+          type: "array",
+          minItems: 1,
+          items: {
+            type: "object",
+            required: ["path"],
+            properties: {
+              path: { type: "string" },
+              create: { type: "string" },
+              overwrite: { type: "boolean" },
+              hunks: {
+                type: "array",
+                items: {
+                  type: "object",
+                  required: ["target", "replacement"],
+                  properties: {
+                    target: { type: "string" },
+                    replacement: { type: "string" },
+                    replaceAll: { type: "boolean" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    name: "run_checks",
+    description: "Run independent short shell checks concurrently (pass cwd; maxChars<=8800).",
+    inputSchema: {
+      type: "object",
+      required: ["commands"],
+      properties: {
+        cwd: { type: "string" },
+        concurrency: { type: "integer", minimum: 1, maximum: 6 },
+        maxChars: { type: "integer", minimum: 1 },
+        outputMode: { type: "string", enum: ["compact", "full"] },
+        timeoutSec: { type: "integer", minimum: 1, maximum: 180 },
+        commands: {
+          type: "array",
+          minItems: 1,
+          items: {
+            type: "object",
+            required: ["command"],
+            properties: {
+              name: { type: "string" },
+              command: { type: "string" },
+              cwd: { type: "string" },
+              timeoutSec: { type: "integer", minimum: 1, maximum: 180 }
+            }
+          }
+        }
+      }
+    }
+  }
+];
+
+let store = null;
+function getStore() {
+  if (!store) {
+    store = new StateStore();
+    store.open();
+  }
+  return store;
+}
+
+let useContentLengthFraming = false;
+
+function writeMessage(msg) {
+  const json = JSON.stringify(msg);
+  if (useContentLengthFraming) {
+    const len = Buffer.byteLength(json, "utf8");
+    process.stdout.write(`Content-Length: ${len}\r\n\r\n${json}`);
+  } else {
+    process.stdout.write(`${json}\n`);
+  }
+}
+
+function recordToolSavings(toolName, res, cwd) {
+  if (!res || !(res.rawBytes > res.returnedBytes)) return;
+  try {
+    const s = getStore();
+    const activeConv = s.getMeta("last_active_conv", "") || "mcp";
+    s.recordSaving({
+      sessionId: activeConv,
+      worktree: cwd || "",
+      kind: `mcp_${toolName}`,
+      tool: toolName,
+      rawBytes: res.rawBytes,
+      returnedBytes: res.returnedBytes
+    });
+  } catch {}
+}
+
+async function handleRequest(msg) {
+  const { id, method, params } = msg || {};
+  if (!method) return;
+
+  if (method === "notifications/initialized" || method === "notifications/cancelled") {
+    return;
+  }
+
+  if (method === "initialize") {
+    const proto = params?.protocolVersion || "2024-11-05";
+    writeMessage({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        protocolVersion: proto,
+        capabilities: { tools: {} },
+        serverInfo: SERVER_INFO
+      }
+    });
+    return;
+  }
+
+  if (method === "ping") {
+    writeMessage({ jsonrpc: "2.0", id, result: {} });
+    return;
+  }
+
+  if (method === "tools/list") {
+    writeMessage({ jsonrpc: "2.0", id, result: { tools: TOOLS } });
+    return;
+  }
+
+  if (method === "tools/call") {
+    const name = params?.name;
+    const toolArgs = params?.arguments || {};
+    try {
+      let res;
+      if (name === "batch_search") {
+        res = await executeBatchSearch(toolArgs);
+        recordToolSavings("batch_search", res, toolArgs.cwd);
+      } else if (name === "read_slices") {
+        res = await executeReadSlices(toolArgs, { store: getStore() });
+        recordToolSavings("read_slices", res, toolArgs.cwd);
+      } else if (name === "apply_edits") {
+        res = await executeApplyEdits(toolArgs, { store: getStore() });
+      } else if (name === "run_checks") {
+        res = await executeRunChecks(toolArgs);
+        recordToolSavings("run_checks", res, toolArgs.cwd);
+      } else {
+        writeMessage({
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32601, message: `Unknown tool: ${name}` }
+        });
+        return;
+      }
+
+      writeMessage({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [{ type: "text", text: res.text }],
+          ...(res.isError ? { isError: true } : {})
+        }
+      });
+    } catch (err) {
+      logDiagError("mcp", "tool_error", err, { tool: name });
+      writeMessage({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [{ type: "text", text: `Error in ${name}: ${err?.message || String(err)}` }],
+          isError: true
+        }
+      });
+    }
+    return;
+  }
+
+  if (id !== undefined) {
+    writeMessage({
+      jsonrpc: "2.0",
+      id,
+      error: { code: -32601, message: `Method not found: ${method}` }
+    });
+  }
+}
+
+let rxBuf = Buffer.alloc(0);
+const MAX_RX_BYTES = 16 * 1024 * 1024;
+let inFlight = 0;
+let stdinEnded = false;
+
+function maybeExitAfterDrain() {
+  if (stdinEnded && inFlight === 0) {
+    if (store) store.close();
+    process.exit(0);
+  }
+}
+
+function dispatchMessage(rawText) {
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch (err) {
+    logDiagError("mcp", "parse_err", err);
+    return;
+  }
+  inFlight += 1;
+  handleRequest(parsed)
+    .catch((err) => logDiagError("mcp", "handle_err", err))
+    .finally(() => {
+      inFlight -= 1;
+      maybeExitAfterDrain();
+    });
+}
+
+function drainBuffer() {
+  while (rxBuf.length > 0) {
+    // Trim leading whitespace/newlines between messages
+    let start = 0;
+    while (start < rxBuf.length && (rxBuf[start] === 0x0d || rxBuf[start] === 0x0a || rxBuf[start] === 0x20 || rxBuf[start] === 0x09)) {
+      start += 1;
+    }
+    if (start > 0) rxBuf = rxBuf.subarray(start);
+    if (rxBuf.length === 0) break;
+
+    if (rxBuf[0] !== 0x7b) {
+      // Header-framed LSP/MCP message (Content-Length / Content-Type in any order)
+      const headerEnd = rxBuf.indexOf("\r\n\r\n");
+      if (headerEnd === -1) {
+        if (rxBuf.length > 65536) rxBuf = Buffer.alloc(0);
+        break;
+      }
+      const header = rxBuf.subarray(0, headerEnd).toString("ascii");
+      const m = /content-length:\s*(\d+)/i.exec(header);
+      if (!m) {
+        rxBuf = rxBuf.subarray(headerEnd + 4);
+        continue;
+      }
+      useContentLengthFraming = true;
+      const bodyLen = parseInt(m[1], 10);
+      if (bodyLen > MAX_RX_BYTES) {
+        rxBuf = Buffer.alloc(0);
+        break;
+      }
+      if (rxBuf.length < headerEnd + 4 + bodyLen) break;
+      const body = rxBuf.subarray(headerEnd + 4, headerEnd + 4 + bodyLen).toString("utf8");
+      rxBuf = rxBuf.subarray(headerEnd + 4 + bodyLen);
+      dispatchMessage(body);
+    } else {
+      const nl = rxBuf.indexOf(0x0a);
+      if (nl === -1) {
+        if (rxBuf.length > MAX_RX_BYTES) rxBuf = Buffer.alloc(0);
+        break;
+      }
+      const line = rxBuf.subarray(0, nl).toString("utf8").trim();
+      rxBuf = rxBuf.subarray(nl + 1);
+      if (!line) continue;
+      dispatchMessage(line);
+    }
+  }
+}
+
+logDiag("mcp", "start", { version: SERVER_INFO.version });
+
+process.stdin.on("data", (chunk) => {
+  if (rxBuf.length + chunk.length > MAX_RX_BYTES) {
+    rxBuf = Buffer.alloc(0);
+    return;
+  }
+  rxBuf = Buffer.concat([rxBuf, chunk]);
+  drainBuffer();
+});
+
+process.stdin.on("end", () => {
+  stdinEnded = true;
+  maybeExitAfterDrain();
+});
+
+process.on("SIGINT", () => {
+  if (store) store.close();
+  process.exit(0);
+});
+process.on("SIGTERM", () => {
+  if (store) store.close();
+  process.exit(0);
+});
