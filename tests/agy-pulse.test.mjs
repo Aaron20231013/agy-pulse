@@ -56,7 +56,7 @@ function makeSandbox(prefix = "agy-pulse-test-") {
     workDir,
     env,
     cleanup() {
-      fs.rmSync(root, { recursive: true, force: true });
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   };
 }
@@ -1303,6 +1303,18 @@ test("audit regressions: security, pricing null/SSRF, idle-guard subagent safety
     stUnlock.upsertSnapshot({ sessionId: "conv-u", absPath: editTarget, mtimeMs: 1, fileSize: 100, sha256: "abc", content: "old", fullReadSeq: 1 });
     stUnlock.unlockFileReadForFailedEdit("conv-u", editTarget);
     assert.equal(stUnlock.getSnapshot("conv-u", editTarget), null);
+    // Savings events with empty model must never emit "" key in byModel (breaks PowerShell 5.1 ConvertFrom-Json)
+    stUnlock.recordSaving({ sessionId: "conv-empty-model", kind: "mcp_run_checks", tool: "run_checks", rawBytes: 4000, returnedBytes: 1000, model: "" });
+    const emptyModelSummary = stUnlock.getSavingsSummary("conv-empty-model");
+    assert.equal(Object.prototype.hasOwnProperty.call(emptyModelSummary.lifetime.byModel, ""), false);
+    assert.ok(emptyModelSummary.lifetime.byModel.unknown);
+    // WAL autocheckpoint tightened to 200 pages and unchanged session meta skips redundant writes
+    assert.equal(stUnlock.db.prepare("PRAGMA wal_autocheckpoint").get().wal_autocheckpoint, 200);
+    stUnlock.setSessionModel("conv-dedup-meta", "gemini-4-neon");
+    const m1 = stUnlock.getTimedMeta("model:conv-dedup-meta");
+    stUnlock.setSessionModel("conv-dedup-meta", "gemini-4-neon");
+    const m2 = stUnlock.getTimedMeta("model:conv-dedup-meta");
+    assert.equal(m1.updatedAtMs, m2.updatedAtMs);
     stUnlock.close();
 
     // 6. batch_search blocks --no-index and hides .env under sensitiveFileGuard=deny
@@ -1357,6 +1369,9 @@ test("audit regressions: security, pricing null/SSRF, idle-guard subagent safety
     assert.match(winIslandSrc, /WaitOne\(2500\)/);
     assert.match(winIslandSrc, /0x08000000/);
     assert.match(winIslandSrc, /AppsUseLightTheme/);
+    assert.doesNotMatch(winIslandSrc, /ShowDialog\(/);
+    assert.match(winIslandSrc, /OnExplicitShutdown/);
+    assert.match(winIslandSrc, /JavaScriptSerializer/);
 
     // 10. apply_edits must match LF hunks on CRLF files and preserve CRLF endings
     const crlfFile = path.join(sb.workDir, "crlf.txt");

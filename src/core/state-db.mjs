@@ -124,7 +124,7 @@ export class StateStore {
           db.exec("PRAGMA journal_mode = WAL;");
         } catch {}
       }
-      db.exec("PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -1024; PRAGMA mmap_size = 0;");
+      db.exec("PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -1024; PRAGMA mmap_size = 0; PRAGMA wal_autocheckpoint = 200; PRAGMA journal_size_limit = 1048576;");
       const hasMeta = db
         .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta' LIMIT 1")
         .get();
@@ -271,7 +271,9 @@ export class StateStore {
 
   setSessionContextTokens(sessionId, tokens) {
     const n = safeInt(tokens, 0);
-    if (n > 0) this.setMeta(`ctx_tokens:${sessionId || "default"}`, n);
+    if (n <= 0) return;
+    if (this.getSessionContextTokens(sessionId) === n) return;
+    this.setMeta(`ctx_tokens:${sessionId || "default"}`, n);
   }
 
   getSessionContextTokens(sessionId) {
@@ -280,7 +282,9 @@ export class StateStore {
 
   setSessionModel(sessionId, model) {
     const m = String(model || "").trim();
-    if (m) this.setMeta(`model:${sessionId || "default"}`, m);
+    if (!m) return;
+    if (this.getSessionModel(sessionId) === m) return;
+    this.setMeta(`model:${sessionId || "default"}`, m);
   }
 
   getSessionModel(sessionId) {
@@ -290,7 +294,9 @@ export class StateStore {
 
   rememberSessionWorkspace(sessionId, cwd) {
     if (!sessionId || !cwd) return;
-    this.setMeta(`workspace:${sessionId}`, path.resolve(cwd));
+    const resolved = path.resolve(cwd);
+    if (this.resolveSessionWorkspace(sessionId) === resolved) return;
+    this.setMeta(`workspace:${sessionId}`, resolved);
   }
 
   resolveSessionWorkspace(sessionId) {
@@ -580,7 +586,7 @@ export class StateStore {
         returnedBytes += retb;
         savedBytes += sb;
         eventCount += cnt;
-        const k = String(r.kind || "other");
+        const k = String(r.kind || "").trim() || "other";
         if (!byKind[k]) byKind[k] = { savedBytes: 0, estSavedTokens: 0, count: 0 };
         byKind[k].savedBytes += sb;
         byKind[k].estSavedTokens = Math.round(byKind[k].savedBytes / 4);
@@ -590,7 +596,7 @@ export class StateStore {
       for (const r of modelRows) {
         const sb = safeInt(r.saved_bytes);
         if (sb <= 0) continue;
-        const m = String(r.model || "").trim();
+        const m = String(r.model || "").trim() || "unknown";
         if (!byModel[m]) byModel[m] = { savedBytes: 0, estSavedTokens: 0 };
         byModel[m].savedBytes += sb;
         byModel[m].estSavedTokens = Math.round(byModel[m].savedBytes / 4);
@@ -734,5 +740,8 @@ export class StateStore {
         "DELETE FROM meta WHERE updated_at_ms < ? AND key NOT IN ('last_active_conv','last_active_user_at_ms','last_prune_ms','island_panel_conv','island_panel_signal_ms','island_manual_conv','island_manual_at_ms')"
       )
       .run(cutoffMs);
+    try {
+      this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    } catch {}
   }
 }

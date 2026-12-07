@@ -2,6 +2,7 @@
 Add-Type -AssemblyName PresentationCore
 Add-Type -AssemblyName WindowsBase
 Add-Type -AssemblyName System.Net.Http
+Add-Type -AssemblyName System.Web.Extensions
 Add-Type @"
 using System;
 using System.Runtime.InteropServices;
@@ -133,6 +134,12 @@ $txtSaved = $win.FindName("TxtSaved")
 
 $script:lastStatus = $null
 $inv = [System.Globalization.CultureInfo]::InvariantCulture
+$jsonSer = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+$jsonSer.MaxJsonLength = 16777216
+function Parse-Json([string]$raw) {
+  if (-not $raw) { return $null }
+  return $jsonSer.DeserializeObject($raw)
+}
 $http = New-Object System.Net.Http.HttpClient
 $http.Timeout = [TimeSpan]::FromSeconds(3)
 $http.DefaultRequestHeaders.Add("X-Pulse-Token", $bridgeToken)
@@ -186,7 +193,7 @@ function Invoke-IslandAction([string]$action, $extra = @{}) {
     if ($resp -and $resp.IsSuccessStatusCode) {
       $body = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
       if ($body) {
-        $parsed = $body | ConvertFrom-Json
+        $parsed = Parse-Json $body
         if ($parsed -and $parsed.status) { Apply-Status $parsed.status }
       }
     }
@@ -206,7 +213,7 @@ $win.Left = [math]::Round($wa.Left + ($wa.Width - $win.Width) / 2)
 $win.Top = $wa.Top + 14
 if (Test-Path $posPath) {
   try {
-    $saved = Get-Content $posPath -Raw | ConvertFrom-Json
+    $saved = Parse-Json (Get-Content $posPath -Raw)
     if ($null -ne $saved.left -and $null -ne $saved.top) {
       $win.Left = [math]::Max($vLeft + 8, [math]::Min($vRight - $win.Width - 8, [double]$saved.left))
       $win.Top = [math]::Max($vTop + 8, [math]::Min($vBottom - 60, [double]$saved.top))
@@ -327,7 +334,7 @@ function Sync-ConfigHostOnly() {
     $ticks = (Get-Item $cfgPath).LastWriteTimeUtc.Ticks
     if ($ticks -ne $script:lastCfgTicks) {
       $script:lastCfgTicks = $ticks
-      $cfgObj = Get-Content $cfgPath -Raw | ConvertFrom-Json
+      $cfgObj = Parse-Json (Get-Content $cfgPath -Raw)
       if ($null -ne $cfgObj.islandHostOnly) {
         $script:hostOnly = [bool]$cfgObj.islandHostOnly
         $miHost.IsChecked = $script:hostOnly
@@ -486,10 +493,14 @@ $refreshBlock = {
   if ($win.Visibility -ne "Visible") { $win.Visibility = "Visible" }
   try {
     $resp = $http.GetStringAsync("$bridgeUrl/api/status").GetAwaiter().GetResult()
-    $st = $resp | ConvertFrom-Json
+    $st = Parse-Json $resp
     Apply-Status $st
   } catch {}
 }
+
+$app = New-Object System.Windows.Application
+$app.ShutdownMode = [System.Windows.ShutdownMode]::OnExplicitShutdown
+$win.Add_Closed({ $app.Shutdown() })
 
 $timer = New-Object System.Windows.Threading.DispatcherTimer
 $timer.Interval = [TimeSpan]::FromMilliseconds(1500)
@@ -498,7 +509,7 @@ $win.Add_Loaded({ & $refreshBlock })
 $timer.Start()
 
 try {
-  $win.ShowDialog() | Out-Null
+  $app.Run($win) | Out-Null
 } finally {
   $timer.Stop()
   $http.Dispose()
