@@ -10,6 +10,40 @@
 2. **Stop Context Bloat Before It Enters the Window** — compacts verbose CLI output (`git diff`, test runners, builds), blocks blind reads on huge or generated files while returning free symbol outlines, deduplicates unchanged re-reads, and serves compact unified diffs when a previously read file changes.
 3. **Make Cache Health & API Cost Visible at a Glance** — pairs a dark/light native popover side pane (with a two-row header toolbar, instant `EN / 中` language switch, live session API spend & savings in USD, and an interactive 20-turn cache hit spectrum) with a native macOS frosted-glass Dynamic Island (`NSVisualEffectView`) and Windows WPF floating bar.
 
+## Preview
+
+### Side Pane (Dark & Light · Instant `EN / 中` Switch)
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="./docs/images/pane-dark-en.jpg" alt="agy-pulse side pane dark theme (EN)" width="330" /><br />
+      <sub>Dark Native Popover (EN)</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="./docs/images/pane-light-en.jpg" alt="agy-pulse side pane light theme (EN)" width="330" /><br />
+      <sub>Light Native Popover (EN)</sub>
+    </td>
+  </tr>
+</table>
+
+### Frosted-Glass Dynamic Island (Collapsed Pill & Hover Multi-Session Card)
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="./docs/images/island-dark-collapsed.png" alt="Dark frosted-glass island collapsed" width="300" /><br /><br />
+      <img src="./docs/images/island-dark-expanded.png" alt="Dark frosted-glass island expanded with session switcher" width="300" /><br />
+      <sub>Dark Glass (HUDWindow)</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="./docs/images/island-light-collapsed.png" alt="Light frosted-glass island collapsed" width="300" /><br /><br />
+      <img src="./docs/images/island-light-expanded.png" alt="Light frosted-glass island expanded with session switcher" width="300" /><br />
+      <sub>Light Glass (Popover)</sub>
+    </td>
+  </tr>
+</table>
+
 ## Highlights
 
 - **Zero Third-Party Dependencies**: pure ESM running on Node.js built-in `node:sqlite` (`^22.16.0 || >=24.0.0`).
@@ -94,10 +128,11 @@ agy-pulse/
 ├── rules/AGENTS.md                              # Concise tool-routing & cache hygiene rules
 ├── src/
 │   ├── cli/install.mjs                          # Local installer, uninstaller & doctor
-│   ├── core/                                    # Config, SQLite state, cache analyzer, outline, diff, CLI rules, security
+│   ├── core/                                    # Config, SQLite state, cache analyzer, hybrid pricing, outline, diff, CLI rules, security
 │   ├── hooks/                                   # SessionStart, PreToolUse, PostToolUse, PreInvocation, CLI filter
 │   └── mcp/                                     # Zero-dependency stdio MCP server + 4 batched tools
 ├── sidecars/dashboard/                          # Sidecar HTTP/SDK controller, bilingual UI, macOS JXA & Windows WPF islands
+├── docs/images/                                 # README screenshots (excluded from local plugin install)
 └── tests/agy-pulse.test.mjs                     # Isolated unit & integration test suite
 ```
 

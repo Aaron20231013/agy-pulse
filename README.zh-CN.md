@@ -10,6 +10,40 @@
 2. **在进入上下文前拦截膨胀**：自动压缩冗长终端输出（`git diff`、测试与构建日志），拦截大文件/锁文件盲读并免费返回符号大纲，支持同会话未改文件读去重（State-2）与修改后紧凑差异读（State-3）。
 3. **让缓存健康度与 API 成本一眼可见**：侧边栏采用原生系统浮层风格，配备双行顶栏、一键 **英/中（EN / 中）切换**、**API 已用与已省金额估算（美元）** 与可点击的 **近 20 轮缓存检视谱**；桌面悬浮条在 macOS 下基于原生 `NSVisualEffectView` 呈现毛玻璃药丸灵动岛，在 Windows 下提供半透明 WPF 悬浮药丸。
 
+## 效果预览
+
+### 辅助侧边栏（暗黑 / 浅色 · 一键 `EN / 中` 切换）
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="./docs/images/pane-dark-zh.jpg" alt="agy-pulse 侧边栏暗黑主题（中文）" width="330" /><br />
+      <sub>暗黑原生浮层（简体中文）</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="./docs/images/pane-light-zh.jpg" alt="agy-pulse 侧边栏浅色主题（中文）" width="330" /><br />
+      <sub>浅色原生浮层（简体中文）</sub>
+    </td>
+  </tr>
+</table>
+
+### 桌面原生毛玻璃灵动岛（折叠药丸 & 悬停多会话切换卡片）
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="./docs/images/island-dark-collapsed.png" alt="暗黑毛玻璃灵动岛折叠态" width="300" /><br /><br />
+      <img src="./docs/images/island-dark-expanded.png" alt="暗黑毛玻璃灵动岛展开态与多会话切换" width="300" /><br />
+      <sub>暗黑毛玻璃（HUDWindow）</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="./docs/images/island-light-collapsed.png" alt="浅色毛玻璃灵动岛折叠态" width="300" /><br /><br />
+      <img src="./docs/images/island-light-expanded.png" alt="浅色毛玻璃灵动岛展开态与多会话切换" width="300" /><br />
+      <sub>浅色毛玻璃（Popover）</sub>
+    </td>
+  </tr>
+</table>
+
 ## 核心特性
 
 - **零第三方依赖**：纯 ESM + Node.js 内置 `node:sqlite`（支持 `^22.16.0 || >=24.0.0`）。
@@ -94,10 +128,11 @@ agy-pulse/
 ├── rules/AGENTS.md                              # 精简工具路由与缓存卫生规则
 ├── src/
 │   ├── cli/install.mjs                          # 本地安装、卸载与 doctor 体检命令
-│   ├── core/                                    # 配置、SQLite 状态库、缓存分析、符号大纲、差异读、CLI 压缩、安全脱敏
+│   ├── core/                                    # 配置、SQLite 状态库、缓存分析、混合模型定价、符号大纲、差异读、CLI 压缩、安全脱敏
 │   ├── hooks/                                   # SessionStart、PreToolUse、PostToolUse、PreInvocation、CLI 过滤包装器
 │   └── mcp/                                     # 零依赖 stdio MCP 服务与 4 个批处理工具
 ├── sidecars/dashboard/                          # 侧边栏控制器、英中双语界面、macOS JXA 与 Windows WPF 灵动岛
+├── docs/images/                                 # README 效果截图（不打进本地插件安装目录）
 └── tests/agy-pulse.test.mjs                     # 隔离沙盒单元与集成测试
 ```
 
