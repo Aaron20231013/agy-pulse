@@ -28,7 +28,7 @@
       costSubWithSub: (sub) => `Incl. subagents ${sub}`,
       costSubFetching: "Fetching latest model price…",
       costSavedEmpty: "No guardrails triggered",
-      costSavedTok: (tok, hasReuse) => (hasReuse ? `${tok} tok · incl. reuse` : `${tok} tok trimmed`),
+      costSavedTok: (tok, hasReuse) => (hasReuse ? `${tok} tok · +reuse` : `${tok} tok trimmed`),
       wmNormal: "Normal",
       wmWarn: "Warn",
       wmCritical: "High",
