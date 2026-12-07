@@ -328,6 +328,7 @@ button:focus-visible {
 .dual-v.jade { color: var(--jade); }
 .dual-v.amber { color: var(--amber); }
 .dual-v.coral { color: var(--coral); }
+.dual-v.muted { color: var(--text-mute); }
 
 .dual-sub {
   font-size: 11.5px;
@@ -445,6 +446,22 @@ button:focus-visible {
   cursor: default;
 }
 
+.spec-col.after-compact {
+  position: relative;
+}
+
+.spec-col.after-compact::before {
+  content: "";
+  position: absolute;
+  left: -2px;
+  top: 4px;
+  bottom: 0;
+  width: 1px;
+  border-left: 1px dashed var(--text-mute);
+  opacity: 0.55;
+  pointer-events: none;
+}
+
 .spec-bar {
   width: 100%;
   border-radius: 3px 3px 1px 1px;
@@ -460,6 +477,7 @@ button:focus-visible {
 
 .spec-bar.warn { background: var(--amber); }
 .spec-bar.cold { background: var(--coral); }
+.spec-bar.coldstart { background: var(--slate); opacity: 0.72; }
 
 .spec-col:not(.empty):hover .spec-bar,
 .spec-col.selected .spec-bar {
@@ -493,6 +511,11 @@ button:focus-visible {
   color: var(--text-sub);
   overflow-wrap: break-word;
 }
+
+#insp-rate.jade { color: var(--jade); }
+#insp-rate.amber { color: var(--amber); }
+#insp-rate.coral { color: var(--coral); }
+#insp-rate.muted { color: var(--text-mute); }
 
 /* Segmented Table */
 .table-sec {

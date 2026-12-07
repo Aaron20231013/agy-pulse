@@ -344,6 +344,8 @@ export class StateStore {
     if (clearSnapshots) {
       this.db.prepare("DELETE FROM file_snapshots WHERE session_id = ?").run(sid);
     }
+    const maxRow = this.db.prepare("SELECT COALESCE(MAX(id), 0) AS max_id FROM savings_events").get();
+    this.setMeta(`read_window_id:${sid}`, safeInt(maxRow?.max_id, 0));
   }
 
   upsertSnapshot({ sessionId, absPath, mtimeMs, fileSize, sha256, content, fullReadSeq = 0 }) {
@@ -438,6 +440,64 @@ export class StateStore {
       );
   }
 
+  /**
+   * Tracks per-file read savings within the active compaction window so sequential
+   * read_head_cap / read_guard_* / mcp_read_slices calls on the same unchanged file
+   * never double-count whole-file size as repeated savings; instead each follow-up
+   * slice deducts from the file's remaining unread budget down to 0.
+   */
+  recordFileReadSaving({ sessionId = "default", worktree = "", kind, tool = "", filePath = "", fileSize = 0, returnedBytes = 0, model = "" }) {
+    this.open();
+    const sid = String(sessionId || "default");
+    const normPath = normalizePathKey(filePath);
+    const raw = safeInt(fileSize);
+    const ret = safeInt(returnedBytes);
+    if (!normPath || raw <= 0) {
+      this.recordSaving({ sessionId: sid, worktree, kind, tool, filePath, rawBytes: raw, returnedBytes: ret, model });
+      return;
+    }
+
+    const windowId = safeInt(this.getMeta(`read_window_id:${sid}`, 0), 0);
+    const existing = this.db
+      .prepare(
+        `SELECT id, raw_bytes, returned_bytes, saved_bytes
+         FROM savings_events
+         WHERE session_id = ? AND path = ? AND raw_bytes = ? AND id > ?
+           AND kind IN ('read_head_cap', 'mcp_read_slices', 'read_guard_large', 'read_guard_noise')
+         ORDER BY id DESC LIMIT 1`
+      )
+      .get(sid, normPath, raw, windowId);
+
+    if (existing) {
+      const nextRet = safeInt(existing.returned_bytes) + ret;
+      const nextSaved = Math.max(0, safeInt(existing.raw_bytes) - nextRet);
+      this.db
+        .prepare("UPDATE savings_events SET returned_bytes = ?, saved_bytes = ? WHERE id = ?")
+        .run(nextRet, nextSaved, existing.id);
+      return;
+    }
+
+    const saved = Math.max(0, raw - ret);
+    const effModel = String(model || "").trim() || this.getSessionModel(sid);
+    this.db
+      .prepare(
+        `INSERT INTO savings_events (ts_ms, session_id, worktree, kind, tool, path, raw_bytes, returned_bytes, saved_bytes, model)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        Date.now(),
+        sid,
+        String(worktree || ""),
+        String(kind || "mcp_read_slices"),
+        String(tool || ""),
+        normPath,
+        raw,
+        ret,
+        saved,
+        effModel
+      );
+  }
+
   getSavingsSummary(sessionId = null, { extraSessionIds = [], workspaceSessionId = "", sessionStartMs = 0 } = {}) {
     this.open();
     const aggregateRows = (rows, modelRows = []) => {
@@ -484,11 +544,11 @@ export class StateStore {
 
     const lifeRows = this.db
       .prepare(
-        "SELECT kind, SUM(raw_bytes) AS raw_bytes, SUM(returned_bytes) AS returned_bytes, SUM(saved_bytes) AS saved_bytes, COUNT(*) AS cnt FROM savings_events GROUP BY kind"
+        "SELECT kind, SUM(raw_bytes) AS raw_bytes, SUM(returned_bytes) AS returned_bytes, SUM(saved_bytes) AS saved_bytes, COUNT(*) AS cnt FROM savings_events WHERE saved_bytes > 0 GROUP BY kind"
       )
       .all();
     const lifeModelRows = this.db
-      .prepare("SELECT COALESCE(model, '') AS model, SUM(saved_bytes) AS saved_bytes FROM savings_events GROUP BY model")
+      .prepare("SELECT COALESCE(model, '') AS model, SUM(saved_bytes) AS saved_bytes FROM savings_events WHERE saved_bytes > 0 GROUP BY model")
       .all();
 
     const sids = [];
@@ -519,13 +579,13 @@ export class StateStore {
       sessRows = this.db
         .prepare(
           `SELECT kind, SUM(raw_bytes) AS raw_bytes, SUM(returned_bytes) AS returned_bytes, SUM(saved_bytes) AS saved_bytes, COUNT(*) AS cnt
-           FROM savings_events WHERE ${whereClause} GROUP BY kind`
+           FROM savings_events WHERE (${whereClause}) AND saved_bytes > 0 GROUP BY kind`
         )
         .all(...params);
       sessModelRows = this.db
         .prepare(
           `SELECT COALESCE(model, '') AS model, SUM(saved_bytes) AS saved_bytes
-           FROM savings_events WHERE ${whereClause} GROUP BY model`
+           FROM savings_events WHERE (${whereClause}) AND saved_bytes > 0 GROUP BY model`
         )
         .all(...params);
     }
@@ -563,7 +623,7 @@ export class StateStore {
     return this.db
       .prepare(
         `SELECT ts_ms, kind, saved_bytes, COALESCE(model, '') AS model
-         FROM savings_events WHERE ${clauses.join(" OR ")} ORDER BY ts_ms ASC`
+         FROM savings_events WHERE (${clauses.join(" OR ")}) AND saved_bytes > 0 ORDER BY ts_ms ASC`
       )
       .all(...params)
       .map((r) => ({

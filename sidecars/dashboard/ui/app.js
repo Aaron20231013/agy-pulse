@@ -49,9 +49,12 @@
       noTurnsHint: "Start a conversation, then click any bar to inspect step index, idle gap, and bust cause.",
       stepLabel: (step, latest) => `Step #${step}${latest ? " (latest)" : ""}`,
       hitFmt: (pct) => `Hit ${pct}%`,
-      barTitle: (step, pct) => `Step #${step} · Hit ${pct}%`,
+      barTitle: (step, pct, afterCompact) =>
+        `Step #${step}${afterCompact ? " (/compact)" : ""} · Hit ${pct}%`,
       gapFmt: (sec) => `Gap ${sec}s`,
       warmReuse: "Warm cache reuse",
+      coldStart: "Initial cold start",
+      compactColdStart: "Cold start after /compact",
       cacheMiss: "Cache miss",
       hitNewFmt: (c, u) => `Hit ${c} / New ${u}`,
       tabBloat: "Breakdown & Top 3 Bloat",
@@ -138,9 +141,12 @@
       noTurnsHint: "开始对话后，可点击任意柱条检视步号、间隔秒数与失效归因。",
       stepLabel: (step, latest) => `步 #${step}${latest ? "（最新）" : ""}`,
       hitFmt: (pct) => `命中 ${pct}%`,
-      barTitle: (step, pct) => `步 #${step} · 命中 ${pct}%`,
+      barTitle: (step, pct, afterCompact) =>
+        `步 #${step}${afterCompact ? " (/compact)" : ""} · 命中 ${pct}%`,
       gapFmt: (sec) => `间隔 ${sec}s`,
       warmReuse: "热缓存复用",
+      coldStart: "首次冷启动",
+      compactColdStart: "压缩后冷启动",
       cacheMiss: "缓存未命中",
       hitNewFmt: (c, u) => `命中 ${c} / 新增 ${u}`,
       tabBloat: "构成与膨胀 Top 3",
@@ -299,11 +305,14 @@
     stepEl.textContent = dict.stepLabel(turn.stepIndex, isLatest);
     const pct = Math.round((turn.hitRate || 0) * 100);
     rateEl.textContent = dict.hitFmt(pct);
-    setTone(rateEl, turn.isBust ? "coral" : pct < 75 ? "amber" : "jade");
+    const isColdStart = Boolean(turn.isColdStart);
+    setTone(rateEl, isColdStart ? "muted" : turn.isBust ? "coral" : pct < 75 ? "amber" : "jade");
 
     const parts = [];
     if (turn.gapSec > 0) parts.push(dict.gapFmt(turn.gapSec));
-    if (turn.isBust) {
+    if (isColdStart) {
+      parts.push(turn.afterCompaction ? dict.compactColdStart : dict.coldStart);
+    } else if (turn.isBust) {
       parts.push(dict.causes[turn.bustCause] || dict.cacheMiss);
     } else {
       parts.push(dict.warmReuse);
@@ -376,7 +385,7 @@
       const pct = Math.round((turn.hitRate || 0) * 100);
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = "spec-col";
+      btn.className = turn.afterCompaction ? "spec-col after-compact" : "spec-col";
       btn.setAttribute("role", "option");
       const isSelected = turn.stepIndex === effectiveStep;
       btn.setAttribute("aria-selected", isSelected ? "true" : "false");
@@ -384,13 +393,15 @@
         btn.classList.add("selected");
         activeIdx = idx;
       }
-      btn.title = dict.barTitle(turn.stepIndex, pct);
-      btn.setAttribute("aria-label", dict.barTitle(turn.stepIndex, pct));
+      const titleText = dict.barTitle(turn.stepIndex, pct, Boolean(turn.afterCompaction));
+      btn.title = titleText;
+      btn.setAttribute("aria-label", titleText);
       const bar = document.createElement("span");
       bar.className = "spec-bar";
-      if (turn.isBust) bar.classList.add("cold");
+      if (turn.isColdStart) bar.classList.add("coldstart");
+      else if (turn.isBust) bar.classList.add("cold");
       else if (pct < 75) bar.classList.add("warn");
-      bar.style.height = `${Math.max(12, Math.min(100, pct))}%`;
+      bar.style.height = `${Math.max(turn.isColdStart ? 18 : 12, Math.min(100, pct))}%`;
       btn.appendChild(bar);
       btn.addEventListener("click", () => {
         selectedStepIndex = turn.stepIndex === newestStep || selectedStepIndex === turn.stepIndex ? null : turn.stepIndex;
@@ -525,10 +536,22 @@
     document.getElementById("pop-ctx-sub").textContent = `${Math.round(st.usagePct || 0)}% / ${winLabel} ${wmLabel}`;
 
     // Cache hit + TTL cell
+    const hasSample = st.hasCacheSample !== undefined ? Boolean(st.hasCacheSample) : st.turnCount > 0;
     const hitPct = st.turnCount > 0 ? `${(Number(st.weightedHitRate || 0) * 100).toFixed(1)}%` : "--";
     const hitEl = document.getElementById("pop-hit");
     hitEl.textContent = hitPct;
-    setTone(hitEl, st.turnCount === 0 ? "" : st.weightedHitRate < 0.7 ? "coral" : st.weightedHitRate < 0.85 ? "amber" : "jade");
+    setTone(
+      hitEl,
+      st.turnCount === 0
+        ? ""
+        : !hasSample
+          ? "muted"
+          : st.weightedHitRate < 0.7
+            ? "coral"
+            : st.weightedHitRate < 0.85
+              ? "amber"
+              : "jade"
+    );
 
     const ttlBar = document.getElementById("pop-ttl-bar");
     const ttlPct = st.cacheTtlSec > 0 ? Math.min(100, Math.round((Number(st.ttlRemainingSec || 0) / st.cacheTtlSec) * 100)) : 0;

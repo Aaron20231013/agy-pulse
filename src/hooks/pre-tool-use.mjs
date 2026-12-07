@@ -81,6 +81,34 @@ function isExempt(absPath, cfg) {
   return false;
 }
 
+function measureHeadBytes(absPath, maxLines, fileSize) {
+  const fallback = Math.min(fileSize, maxLines * 64);
+  if (!absPath || maxLines <= 0 || fileSize <= 0) return fallback;
+  const readCap = Math.min(fileSize, 128 * 1024);
+  let fd;
+  try {
+    fd = fs.openSync(absPath, "r");
+    const buf = Buffer.allocUnsafe(readCap);
+    const n = fs.readSync(fd, buf, 0, readCap, 0);
+    let lines = 0;
+    for (let i = 0; i < n; i++) {
+      if (buf[i] === 0x0a) {
+        lines += 1;
+        if (lines >= maxLines) return i + 1;
+      }
+    }
+    return n < fileSize ? Math.min(fileSize, n) : fileSize;
+  } catch {
+    return fallback;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+  }
+}
+
 function getOrBuildOutline(store, absPath, st, cfg) {
   if (cfg.outlineDb !== false) {
     try {
@@ -438,13 +466,13 @@ function handleReadFile(ctx, cfg, store) {
     if (isNoiseFile(absPath) && st.size > cfg.noiseMaxReadBytes) {
       const outline = getOrBuildOutline(store, absPath, st, cfg);
       const outBytes = Buffer.byteLength(outline, "utf8");
-      store.recordSaving({
+      store.recordFileReadSaving({
         sessionId: ctx.sessionId,
         worktree: ctx.cwd,
         kind: "read_guard_noise",
         tool: ctx.toolName,
         filePath: absPath,
-        rawBytes: st.size,
+        fileSize: st.size,
         returnedBytes: outBytes
       });
       logDiag("hook", "pre_tool_action", {
@@ -464,13 +492,13 @@ function handleReadFile(ctx, cfg, store) {
     if (st.size > cfg.maxReadBytes) {
       const outline = getOrBuildOutline(store, absPath, st, cfg);
       const outBytes = Buffer.byteLength(outline, "utf8");
-      store.recordSaving({
+      store.recordFileReadSaving({
         sessionId: ctx.sessionId,
         worktree: ctx.cwd,
         kind: "read_guard_large",
         tool: ctx.toolName,
         filePath: absPath,
-        rawBytes: st.size,
+        fileSize: st.size,
         returnedBytes: outBytes
       });
       logDiag("hook", "pre_tool_action", {
@@ -493,6 +521,7 @@ function handleReadFile(ctx, cfg, store) {
       const startKey = useLower ? "startLine" : "StartLine";
       const endKey = useLower ? "endLine" : "EndLine";
       const maxLines = cfg.readHeadMaxLines || 250;
+      const actualHeadBytes = measureHeadBytes(absPath, maxLines, st.size);
       store.upsertFileRead({
         sessionId: ctx.sessionId,
         subagentId: ctx.subagentId,
@@ -502,19 +531,18 @@ function handleReadFile(ctx, cfg, store) {
         startLine: 1,
         endLine: maxLines,
         isFull: false,
-        readBytes: Math.min(st.size, maxLines * 64),
+        readBytes: actualHeadBytes,
         turnSeq,
         contextTokens: latestContextTokens
       });
-      const estRet = Math.min(st.size, maxLines * 64);
-      store.recordSaving({
+      store.recordFileReadSaving({
         sessionId: ctx.sessionId,
         worktree: ctx.cwd,
         kind: "read_head_cap",
         tool: ctx.toolName,
         filePath: absPath,
-        rawBytes: st.size,
-        returnedBytes: estRet
+        fileSize: st.size,
+        returnedBytes: actualHeadBytes
       });
       logDiag("hook", "pre_tool_action", {
         action: "rewrite",
@@ -524,7 +552,7 @@ function handleReadFile(ctx, cfg, store) {
         target: path.basename(absPath),
         maxLines,
         rawBytes: st.size,
-        returnedBytes: estRet
+        returnedBytes: actualHeadBytes
       });
       return allowWithUpdate(
         { ...ctx.toolInput, [startKey]: 1, [endKey]: maxLines },

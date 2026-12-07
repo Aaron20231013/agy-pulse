@@ -526,43 +526,51 @@ export function analyzeTranscriptCache(
     }
   }
 
-  // Analyze the active window (since the most recent compaction checkpoint, if any)
-  const activeEntries = lastCheckpointIdx >= 0 ? entries.slice(lastCheckpointIdx + 1) : entries;
-
-  const rawTurns = [];
+  const allTurns = [];
+  const activeTurns = [];
   let peakContextTokens = 0;
   let latestModel = fallbackModel;
   let prevTurn = null;
-  let pendingTools = [];
+  let prevActiveTurn = null;
+  let pendingActiveTools = [];
+  let sawCheckpointSincePrevTurn = false;
   const categoryChars = { file: 0, terminal: 0, search: 0, dialogue: 0, other: 0 };
   const deltaSamples = [];
 
-  for (let i = 0; i < activeEntries.length; i++) {
-    const e = activeEntries[i];
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
     const type = String(e?.type || "");
     const ts = parseTimestampMs(e?.created_at);
+    const inActiveWindow = i > lastCheckpointIdx;
 
-    if (type === "USER_INPUT") {
-      categoryChars.dialogue += String(e.content || "").length;
+    if (type === "CHECKPOINT") {
+      sawCheckpointSincePrevTurn = true;
       continue;
     }
 
-    if (type === "GENERIC") {
-      const len = String(e.content || "").length;
-      if (pendingTools.length > 0) {
-        const share = len / pendingTools.length;
-        for (const tc of pendingTools) {
-          categoryChars[classifyToolCategory(tc.name)] += share;
-        }
-      } else {
-        categoryChars.other += len;
+    if (inActiveWindow) {
+      if (type === "USER_INPUT") {
+        categoryChars.dialogue += String(e.content || "").length;
+        continue;
       }
-      continue;
-    }
 
-    if (type === "SYSTEM_MESSAGE") {
-      categoryChars.other += String(e.content || "").length;
-      continue;
+      if (type === "GENERIC") {
+        const len = String(e.content || "").length;
+        if (pendingActiveTools.length > 0) {
+          const share = len / pendingActiveTools.length;
+          for (const tc of pendingActiveTools) {
+            categoryChars[classifyToolCategory(tc.name)] += share;
+          }
+        } else {
+          categoryChars.other += len;
+        }
+        continue;
+      }
+
+      if (type === "SYSTEM_MESSAGE") {
+        categoryChars.other += String(e.content || "").length;
+        continue;
+      }
     }
 
     if (type === "PLANNER_RESPONSE") {
@@ -570,31 +578,37 @@ export function analyzeTranscriptCache(
       if (counts.totalInput <= 0) continue;
 
       const model = String(e.model || latestModel || "");
-      if (model) latestModel = model;
-      if (counts.totalInput > peakContextTokens) peakContextTokens = counts.totalInput;
-
-      categoryChars.dialogue += String(e.thinking || "").length + String(e.content || "").length;
+      if (inActiveWindow && model) latestModel = model;
+      if (inActiveWindow && counts.totalInput > peakContextTokens) peakContextTokens = counts.totalInput;
+      if (inActiveWindow) {
+        categoryChars.dialogue += String(e.thinking || "").length + String(e.content || "").length;
+      }
 
       const hitRate = counts.totalInput > 0 ? counts.cached / counts.totalInput : 0;
       const gapSec = prevTurn && ts > 0 && prevTurn.tsMs > 0 ? Math.max(0, Math.round((ts - prevTurn.tsMs) / 1000)) : 0;
+      const afterCompaction = sawCheckpointSincePrevTurn;
+      sawCheckpointSincePrevTurn = false;
+      const isColdStart =
+        (allTurns.length === 0 && counts.cached === 0) ||
+        (afterCompaction && (counts.cached === 0 || hitRate < 0.7));
 
-      // Attribute growth since previous turn to pendingTools from previous turn
-      if (prevTurn) {
-        const growth = counts.totalInput - prevTurn.totalInput;
-        if (growth > 500 && pendingTools.length > 0) {
-          const primary = formatToolCallLabel(pendingTools[0]);
-          const suffix = pendingTools.length > 1 ? ` +${pendingTools.length - 1}` : "";
+      // Attribute growth since previous active-window turn to pendingActiveTools
+      if (inActiveWindow && prevActiveTurn) {
+        const growth = counts.totalInput - prevActiveTurn.totalInput;
+        if (growth > 500 && pendingActiveTools.length > 0) {
+          const primary = formatToolCallLabel(pendingActiveTools[0]);
+          const suffix = pendingActiveTools.length > 1 ? ` +${pendingActiveTools.length - 1}` : "";
           deltaSamples.push({
             label: `${primary}${suffix}`,
-            category: classifyToolCategory(pendingTools[0]?.name),
+            category: classifyToolCategory(pendingActiveTools[0]?.name),
             deltaTokens: growth,
-            stepIndex: Number(e.step_index ?? rawTurns.length + 1)
+            stepIndex: Number(e.step_index ?? allTurns.length + 1)
           });
         }
       }
 
       const turn = {
-        stepIndex: Number(e.step_index ?? rawTurns.length + 1),
+        stepIndex: Number(e.step_index ?? allTurns.length + 1),
         tsMs: ts,
         model,
         totalInput: counts.totalInput,
@@ -605,13 +619,20 @@ export function analyzeTranscriptCache(
         gapSec,
         isBust: false,
         bustCause: null,
+        isColdStart,
+        afterCompaction,
+        inActiveWindow,
         toolSummary: Array.isArray(e.tool_calls) && e.tool_calls.length > 0
           ? formatToolCallLabel(e.tool_calls[0]) + (e.tool_calls.length > 1 ? ` +${e.tool_calls.length - 1}` : "")
           : ""
       };
-      rawTurns.push(turn);
+      allTurns.push(turn);
       prevTurn = turn;
-      pendingTools = Array.isArray(e.tool_calls) ? e.tool_calls : [];
+      if (inActiveWindow) {
+        activeTurns.push(turn);
+        prevActiveTurn = turn;
+        pendingActiveTools = Array.isArray(e.tool_calls) ? e.tool_calls : [];
+      }
     }
   }
 
@@ -621,20 +642,17 @@ export function analyzeTranscriptCache(
       ? Math.floor(Number(config.cacheTtlSec))
       : null;
 
-  // First pass classification using initial TTL guess
+  // First pass classification across all visible turns (skipping cold-start & post-compaction resets)
   const initialTtl = configuredTtl || profile.defaultTtlSec;
   const classifyBusts = (ttlSec) => {
-    const bustsByCause = { ttl_expired: 0, prefix_change: 0, model_switch: 0, context_reset: 0 };
-    let bustCount = 0;
-    for (let i = 0; i < rawTurns.length; i++) {
-      const t = rawTurns[i];
-      const prev = i > 0 ? rawTurns[i - 1] : null;
+    for (let i = 0; i < allTurns.length; i++) {
+      const t = allTurns[i];
+      const prev = i > 0 ? allTurns[i - 1] : null;
       t.isBust = false;
       t.bustCause = null;
-      if (!prev) continue;
+      if (!prev || t.isColdStart || t.afterCompaction) continue;
       if (prev.totalInput >= 4000 && t.hitRate < 0.7 && t.uncachedTokens >= 4000) {
         t.isBust = true;
-        bustCount += 1;
         if (prev.model && t.model && prev.model !== t.model) {
           t.bustCause = "model_switch";
         } else if (t.gapSec > ttlSec) {
@@ -644,17 +662,25 @@ export function analyzeTranscriptCache(
         } else {
           t.bustCause = "prefix_change";
         }
-        bustsByCause[t.bustCause] = (bustsByCause[t.bustCause] || 0) + 1;
       }
     }
-    return { bustCount, bustsByCause };
   };
 
   classifyBusts(initialTtl);
-  const effectiveTtlSec = configuredTtl || estimateAutoTtl(rawTurns, profile.defaultTtlSec);
-  const { bustCount, bustsByCause } = classifyBusts(effectiveTtlSec);
+  const effectiveTtlSec = configuredTtl || estimateAutoTtl(allTurns, profile.defaultTtlSec);
+  classifyBusts(effectiveTtlSec);
 
-  const lastTurn = rawTurns[rawTurns.length - 1] || null;
+  const visibleSpectrumTurns = allTurns.slice(-20);
+  const bustsByCause = { ttl_expired: 0, prefix_change: 0, model_switch: 0, context_reset: 0 };
+  let bustCount = 0;
+  for (const t of visibleSpectrumTurns) {
+    if (t.isBust) {
+      bustCount += 1;
+      if (t.bustCause) bustsByCause[t.bustCause] = (bustsByCause[t.bustCause] || 0) + 1;
+    }
+  }
+
+  const lastTurn = activeTurns[activeTurns.length - 1] || null;
   const currentContextTokens = lastTurn ? lastTurn.totalInput : 0;
   const usagePct = profile.windowTokens > 0 ? Math.min(100, Number(((currentContextTokens / profile.windowTokens) * 100).toFixed(1))) : 0;
 
@@ -662,10 +688,11 @@ export function analyzeTranscriptCache(
   if (currentContextTokens >= profile.criticalTokens) watermark = "critical";
   else if (currentContextTokens >= profile.warnTokens) watermark = "warn";
 
-  // Weighted hit rate excluding turn 0 (cold start) when multiple turns exist
+  // Weighted hit rate excluding turn 0 (cold start) when multiple turns exist in the active window
+  const hasCacheSample = activeTurns.length > 1 || (activeTurns.length === 1 && activeTurns[0].cachedTokens > 0);
   let sumCached = 0;
   let sumTotal = 0;
-  const rateTurns = rawTurns.length > 1 ? rawTurns.slice(1) : rawTurns;
+  const rateTurns = activeTurns.length > 1 ? activeTurns.slice(1) : activeTurns;
   for (const t of rateTurns) {
     sumCached += t.cachedTokens;
     sumTotal += t.totalInput;
@@ -702,7 +729,7 @@ export function analyzeTranscriptCache(
     .sort((a, b) => b.deltaTokens - a.deltaTokens)
     .slice(0, 3);
 
-  const recentTurns = rawTurns.slice(-20).map((t) => ({
+  const recentTurns = visibleSpectrumTurns.map((t) => ({
     stepIndex: t.stepIndex,
     tsMs: t.tsMs,
     model: t.model,
@@ -713,6 +740,8 @@ export function analyzeTranscriptCache(
     gapSec: t.gapSec,
     isBust: t.isBust,
     bustCause: t.bustCause,
+    isColdStart: Boolean(t.isColdStart),
+    afterCompaction: Boolean(t.afterCompaction),
     toolSummary: t.toolSummary
   }));
 
@@ -762,8 +791,9 @@ export function analyzeTranscriptCache(
     parentConversationId: meta?.parentConversationId || "",
     model: latestModel || mainCost.latestModel || profile.model,
     modelProfile: profile,
-    turnCount: rawTurns.length,
+    turnCount: activeTurns.length,
     compactionCount,
+    hasCacheSample,
     sessionStartMs,
     latestUserInputAtMs,
     lastTurnAtMs: lastTurnTs,

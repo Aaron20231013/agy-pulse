@@ -115,7 +115,11 @@ child.on("close", (code) => {
         rawBytes: res.rawBytes,
         returnedBytes: res.returnedBytes
       });
-    } catch {
+    } catch (err) {
+      logDiagError("cli-filter", "record_saving_failed", err, {
+        rule: args.rule || "run_command",
+        sessionId: args.sid || "default"
+      });
     } finally {
       if (store) store.close();
     }
