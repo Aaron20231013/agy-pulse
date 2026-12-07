@@ -99,6 +99,46 @@ $xaml = @"
           <TextBlock x:Name="TxtTurn" Text="Waiting for turns" Foreground="#9CA3AF" FontFamily="Consolas" FontSize="10.5"/>
           <TextBlock x:Name="TxtSaved" Grid.Column="1" Text="Saved 0" Foreground="#34D399" FontFamily="Consolas" FontSize="10.5"/>
         </Grid>
+        <Border x:Name="SessDivider" Height="1" Background="#1FFFFFFF" Margin="0,6,0,6" Visibility="Collapsed"/>
+        <Grid x:Name="SessRow" Visibility="Collapsed">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition x:Name="SessCol0" Width="*"/>
+            <ColumnDefinition x:Name="SessGap0" Width="4"/>
+            <ColumnDefinition x:Name="SessCol1" Width="*"/>
+            <ColumnDefinition x:Name="SessGap1" Width="4"/>
+            <ColumnDefinition x:Name="SessCol2" Width="*"/>
+          </Grid.ColumnDefinitions>
+          <Border x:Name="Chip0" Grid.Column="0" CornerRadius="6" BorderThickness="1" Padding="5,2.5" Cursor="Hand" Visibility="Collapsed">
+            <Grid>
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+              </Grid.ColumnDefinitions>
+              <TextBlock x:Name="ChipName0" FontSize="10" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+              <TextBlock x:Name="ChipPct0" Grid.Column="1" FontFamily="Consolas" FontSize="9.5" Margin="3,0,0,0" VerticalAlignment="Center"/>
+            </Grid>
+          </Border>
+          <Border x:Name="Chip1" Grid.Column="2" CornerRadius="6" BorderThickness="1" Padding="5,2.5" Cursor="Hand" Visibility="Collapsed">
+            <Grid>
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+              </Grid.ColumnDefinitions>
+              <TextBlock x:Name="ChipName1" FontSize="10" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+              <TextBlock x:Name="ChipPct1" Grid.Column="1" FontFamily="Consolas" FontSize="9.5" Margin="3,0,0,0" VerticalAlignment="Center"/>
+            </Grid>
+          </Border>
+          <Border x:Name="Chip2" Grid.Column="4" CornerRadius="6" BorderThickness="1" Padding="5,2.5" Cursor="Hand" Visibility="Collapsed">
+            <Grid>
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+              </Grid.ColumnDefinitions>
+              <TextBlock x:Name="ChipName2" FontSize="10" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+              <TextBlock x:Name="ChipPct2" Grid.Column="1" FontFamily="Consolas" FontSize="9.5" Margin="3,0,0,0" VerticalAlignment="Center"/>
+            </Grid>
+          </Border>
+        </Grid>
       </StackPanel>
     </StackPanel>
   </Border>
@@ -131,6 +171,28 @@ $barTrack = $win.FindName("BarTrack")
 $barFill = $win.FindName("BarFill")
 $txtTurn = $win.FindName("TxtTurn")
 $txtSaved = $win.FindName("TxtSaved")
+$sessDivider = $win.FindName("SessDivider")
+$sessRow = $win.FindName("SessRow")
+$sessCol2 = $win.FindName("SessCol2")
+$sessGap1 = $win.FindName("SessGap1")
+$sessChips = @(
+  @{ Border = $win.FindName("Chip0"); Name = $win.FindName("ChipName0"); Pct = $win.FindName("ChipPct0") },
+  @{ Border = $win.FindName("Chip1"); Name = $win.FindName("ChipName1"); Pct = $win.FindName("ChipPct1") },
+  @{ Border = $win.FindName("Chip2"); Name = $win.FindName("ChipName2"); Pct = $win.FindName("ChipPct2") }
+)
+$glStar = New-Object System.Windows.GridLength(1, [System.Windows.GridUnitType]::Star)
+$glZero = New-Object System.Windows.GridLength(0)
+$glGap = New-Object System.Windows.GridLength(4)
+foreach ($chip in $sessChips) {
+  $chip.Border.Add_MouseLeftButtonDown({
+    param($sender, $e)
+    $e.Handled = $true
+    $cid = [string]$sender.Tag
+    if ($cid -and (-not $script:lastStatus -or $cid -ne [string]$script:lastStatus.conversationId)) {
+      Invoke-IslandAction "selectConversation" @{ conversationId = $cid }
+    }
+  })
+}
 
 $script:lastStatus = $null
 $inv = [System.Globalization.CultureInfo]::InvariantCulture
@@ -319,6 +381,7 @@ $brushDarkTrack = $bc.ConvertFromString("#1AFFFFFF")
 $brushDarkText = $bc.ConvertFromString("#F3F4F6")
 $brushDarkPctText = $bc.ConvertFromString("#D1D5DB")
 $brushDarkSub = $bc.ConvertFromString("#9CA3AF")
+$brushDarkChipBg = $bc.ConvertFromString("#12FFFFFF")
 $brushLightBg = $bc.ConvertFromString("#EBF6F8FC")
 $brushLightBorder = $bc.ConvertFromString("#30182030")
 $brushLightPill = $bc.ConvertFromString("#14182030")
@@ -327,6 +390,7 @@ $brushLightTrack = $bc.ConvertFromString("#18182030")
 $brushLightText = $bc.ConvertFromString("#182030")
 $brushLightPctText = $bc.ConvertFromString("#334155")
 $brushLightSub = $bc.ConvertFromString("#526074")
+$brushLightChipBg = $bc.ConvertFromString("#0E182030")
 
 function Sync-ConfigHostOnly() {
   try {
@@ -400,9 +464,9 @@ function Apply-Status($st) {
   $savedUsd = if ($st.cost) { [double]$st.cost.savedTotalUsd } else { 0.0 }
   $txtCost.Text = "≈ $(Format-Usd $spentUsd)"
 
+  $sessList = if ($st.recentSessions -and $st.recentSessions.Count -ge 2) { @($st.recentSessions | Select-Object -First 3) } else { @() }
   if (-not $menu.IsOpen) {
     $miSessions.Header = if ($zh) { "切换活跃会话" } else { "Switch session" }
-    $sessList = if ($st.recentSessions -and $st.recentSessions.Count -ge 2) { @($st.recentSessions | Select-Object -First 3) } else { @() }
     $sigParts = @($zh, [string]$st.conversationId)
     foreach ($rs in $sessList) { $sigParts += "$([string]$rs.conversationId):$([math]::Round([double]$rs.usagePct)):$([string]$rs.title):$([string]$rs.workspaceName)" }
     $sig = $sigParts -join "|"
@@ -416,8 +480,12 @@ function Apply-Status($st) {
           $isCur = ([string]$rs.conversationId -eq [string]$st.conversationId)
           $rLabel = if ($rs.workspaceName -and $rs.title) { "$($rs.workspaceName) / $($rs.title)" } elseif ($rs.title) { [string]$rs.title } elseif ($rs.workspaceName) { [string]$rs.workspaceName } else { [string]$rs.conversationId }
           $subItem.Header = Escape-MenuHeader "$(if ($isCur) { '✓ ' } else { '' })$rLabel ($([math]::Round([double]$rs.usagePct))%)"
-          $targetCid = [string]$rs.conversationId
-          $subItem.Add_Click({ Invoke-IslandAction "selectConversation" @{ conversationId = $targetCid } }.GetNewClosure())
+          $subItem.Tag = [string]$rs.conversationId
+          $subItem.Add_Click({
+            param($sender, $e)
+            $cid = [string]$sender.Tag
+            if ($cid) { Invoke-IslandAction "selectConversation" @{ conversationId = $cid } }
+          })
           [void]$miSessions.Items.Add($subItem)
         }
       } else {
@@ -465,6 +533,48 @@ function Apply-Status($st) {
   } else {
     $txtTtl.Foreground = $jadeInk
     $ttlPill.Background = $jadeSoft
+  }
+
+  $sessDivider.Background = if ($isLight) { $brushLightDivider } else { $brushDarkDivider }
+  if ($sessList.Count -ge 2) {
+    $sessDivider.Visibility = "Visible"
+    $sessRow.Visibility = "Visible"
+    $sessCol2.Width = if ($sessList.Count -ge 3) { $glStar } else { $glZero }
+    $sessGap1.Width = if ($sessList.Count -ge 3) { $glGap } else { $glZero }
+    $chipBgIdle = if ($isLight) { $brushLightChipBg } else { $brushDarkChipBg }
+    $chipBorderIdle = if ($isLight) { $brushLightDivider } else { $brushDarkDivider }
+    $chipSubInk = if ($isLight) { $brushLightSub } else { $brushDarkSub }
+    for ($ci = 0; $ci -lt 3; $ci++) {
+      $chip = $sessChips[$ci]
+      if ($ci -ge $sessList.Count) {
+        $chip.Border.Visibility = "Collapsed"
+        $chip.Border.Tag = ""
+        continue
+      }
+      $rs = $sessList[$ci]
+      $cid = [string]$rs.conversationId
+      $isCur = ($cid -eq [string]$st.conversationId)
+      $shortName = if ($rs.workspaceName) { [string]$rs.workspaceName } elseif ($rs.title) { [string]$rs.title } elseif ($cid.Length -ge 6) { $cid.Substring(0, 6) } else { $cid }
+      $fullName = if ($rs.workspaceName -and $rs.title) { "$($rs.workspaceName) / $($rs.title)" } elseif ($rs.title) { [string]$rs.title } elseif ($rs.workspaceName) { [string]$rs.workspaceName } else { $cid }
+      $cPctStr = "$([math]::Round([double]$rs.usagePct))%"
+      $chip.Border.Tag = $cid
+      $chip.Border.ToolTip = "$fullName ($cPctStr)"
+      $chip.Border.Visibility = "Visible"
+      $chip.Border.Background = if ($isCur) { $jadeSoft } else { $chipBgIdle }
+      $chip.Border.BorderBrush = if ($isCur) { $jadeInk } else { $chipBorderIdle }
+      $chip.Name.Text = $shortName
+      $chip.Name.Foreground = if ($isCur) { $jadeInk } else { $chipSubInk }
+      $chip.Name.FontWeight = if ($isCur) { "SemiBold" } else { "Normal" }
+      $chip.Pct.Text = $cPctStr
+      $chip.Pct.Foreground = if ($isCur) { $jadeInk } else { $mutedInk }
+    }
+  } else {
+    $sessDivider.Visibility = "Collapsed"
+    $sessRow.Visibility = "Collapsed"
+    foreach ($chip in $sessChips) {
+      $chip.Border.Visibility = "Collapsed"
+      $chip.Border.Tag = ""
+    }
   }
 }
 
