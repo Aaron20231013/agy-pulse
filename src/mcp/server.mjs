@@ -211,6 +211,7 @@ async function handleRequest(msg) {
   if (method === "tools/call") {
     const name = params?.name;
     const toolArgs = params?.arguments || {};
+    const t0 = Date.now();
     try {
       let res;
       if (name === "batch_search") {
@@ -232,6 +233,14 @@ async function handleRequest(msg) {
         });
         return;
       }
+
+      logDiag("mcp", "tool_call", {
+        tool: name,
+        durationMs: Date.now() - t0,
+        isError: Boolean(res?.isError),
+        rawBytes: Number(res?.rawBytes || 0),
+        returnedBytes: Number(res?.returnedBytes || Buffer.byteLength(String(res?.text || ""), "utf8"))
+      });
 
       writeMessage({
         jsonrpc: "2.0",

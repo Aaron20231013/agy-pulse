@@ -565,8 +565,17 @@ test("hooks enforce dedup, diff-read, failed-edit unlock, large-file guard, and 
     assert.equal(store.getMeta("last_active_conv"), "conv-A");
     store.close();
 
-    // Idle wake-up guard: never false-block when no pending SYSTEM_MESSAGE, but block isolated SYSTEM_MESSAGE past TTL
-    const oldTs = Date.now() - 600000;
+    // Idle wake-up guard: default TTL is 900s (15 min) — allow at 600s idle, block isolated SYSTEM_MESSAGE at >900s idle
+    const withinTtlTs = Date.now() - 600000;
+    writeFakeTranscript(sb.agyDir, "conv-idle-within", [
+      { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(withinTtlTs - 1000).toISOString(), content: "hi" },
+      { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(withinTtlTs).toISOString(), model: "gemini-4-neon", input_tokens: 10000, cache_read_tokens: 140000 },
+      { step_index: 3, source: "SYSTEM", type: "SYSTEM_MESSAGE", created_at: new Date(Date.now() - 1000).toISOString(), content: "[Notice] server restarted" }
+    ]);
+    const idleWithinAllow = runHookScript("src/hooks/pre-invocation.mjs", { conversation_id: "conv-idle-within", cwd: sb.workDir }, sb.env);
+    assert.equal(idleWithinAllow.decision, "allow");
+
+    const oldTs = Date.now() - 1000000;
     writeFakeTranscript(sb.agyDir, "conv-idle-ok", [
       { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(oldTs - 1000).toISOString(), content: "hi" },
       { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(oldTs).toISOString(), model: "gemini-4-neon", input_tokens: 10000, cache_read_tokens: 140000 }
@@ -581,6 +590,14 @@ test("hooks enforce dedup, diff-read, failed-edit unlock, large-file guard, and 
     ]);
     const idleBlock = runHookScript("src/hooks/pre-invocation.mjs", { conversation_id: "conv-idle-sys", cwd: sb.workDir }, sb.env);
     assert.equal(idleBlock.decision, "block");
+
+    // Verify core diagnostic logs are recorded to runtime.jsonl in the sandbox dataDir
+    const diagLogPath = path.join(sb.dataDir, "logs", "runtime.jsonl");
+    assert.ok(fs.existsSync(diagLogPath), "expected runtime.jsonl diagnostic log to be created");
+    const logText = fs.readFileSync(diagLogPath, "utf8");
+    assert.match(logText, /"event":"pre_tool_action"/);
+    assert.match(logText, /"kind":"read_guard_large"/);
+    assert.match(logText, /"event":"idle_wakeup_guard"/);
   } finally {
     sb.cleanup();
   }

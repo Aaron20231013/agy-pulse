@@ -22,7 +22,7 @@ export function resolveModelProfile(modelName = "") {
       windowTokens: 200000,
       warnTokens: 120000,
       criticalTokens: 160000,
-      defaultTtlSec: 300
+      defaultTtlSec: 900
     };
   }
   if (/gemini-4|neon/.test(m)) {
@@ -31,7 +31,7 @@ export function resolveModelProfile(modelName = "") {
       windowTokens: 512000,
       warnTokens: 256000,
       criticalTokens: 409600,
-      defaultTtlSec: 300
+      defaultTtlSec: 900
     };
   }
   if (/gemini-2\.5|gemini-3/.test(m)) {
@@ -40,7 +40,7 @@ export function resolveModelProfile(modelName = "") {
       windowTokens: 1000000,
       warnTokens: 250000,
       criticalTokens: 500000,
-      defaultTtlSec: 300
+      defaultTtlSec: 900
     };
   }
   if (/claude/.test(m)) {
@@ -51,7 +51,7 @@ export function resolveModelProfile(modelName = "") {
       windowTokens: win,
       warnTokens: Math.round(win * 0.6),
       criticalTokens: Math.round(win * 0.8),
-      defaultTtlSec: 300
+      defaultTtlSec: 900
     };
   }
   return {
@@ -59,7 +59,7 @@ export function resolveModelProfile(modelName = "") {
     windowTokens: 200000,
     warnTokens: 120000,
     criticalTokens: 160000,
-    defaultTtlSec: 300
+    defaultTtlSec: 900
   };
 }
 

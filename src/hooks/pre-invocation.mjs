@@ -1,6 +1,6 @@
 import { findTranscriptForConversation, inspectTranscriptReadState, resolveModelProfile } from "../core/cache-analyzer.mjs";
 import { getEffectiveConfig } from "../core/config.mjs";
-import { logDiagError } from "../core/diag-log.mjs";
+import { logDiag, logDiagError } from "../core/diag-log.mjs";
 import { StateStore } from "../core/state-db.mjs";
 import { readConversationMeta } from "../core/summary-meta.mjs";
 import { readHookStdin, resolveHookContext, writeHookOutput } from "./runtime.mjs";
@@ -52,6 +52,11 @@ async function main() {
     } else if (state.latestUserInputAtMs > prevUserAtMs) {
       store.setMeta("last_active_conv", ctx.conversationId);
       store.setMeta("last_active_user_at_ms", state.latestUserInputAtMs);
+      logDiag("hook", "active_conv_switched", {
+        from: prevActive,
+        to: ctx.conversationId,
+        userAtMs: state.latestUserInputAtMs
+      });
     }
 
     if (state.latestContextTokens > 0) {
@@ -67,6 +72,7 @@ async function main() {
       if (state.compactionStep > seen) {
         store.invalidateSessionReads(ctx.sessionId, { clearSnapshots: true });
         store.setMeta(seenKey, state.compactionStep);
+        logDiag("hook", "compaction_cache_reset", { sessionId: ctx.sessionId, step: state.compactionStep });
       }
     }
 
@@ -87,6 +93,12 @@ async function main() {
           tokens: state.latestContextTokens
         });
         if (decision === "block") {
+          logDiag(
+            "hook",
+            "idle_wakeup_guard",
+            { decision: "block", sessionId: ctx.sessionId, idleSec, ttlSec, tokens: state.latestContextTokens },
+            { level: "warn" }
+          );
           writeHookOutput({
             decision: "block",
             reason: `[agy-pulse] Blocked idle wake-up on cold cache (${idleSec}s > ${ttlSec}s TTL, ${(state.latestContextTokens / 1000).toFixed(1)}k tokens) to avoid a full cold-prefill bill.`
@@ -94,6 +106,12 @@ async function main() {
           return;
         }
         if (decision === "warn") {
+          logDiag(
+            "hook",
+            "idle_wakeup_guard",
+            { decision: "warn", sessionId: ctx.sessionId, idleSec, ttlSec, tokens: state.latestContextTokens },
+            { level: "warn" }
+          );
           writeHookOutput({ decision: "allow" });
           return;
         }

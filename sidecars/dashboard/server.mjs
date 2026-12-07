@@ -121,6 +121,7 @@ export function createDashboardController({ dataDir = null, env = process.env, i
   const bridgeToken = crypto.randomBytes(24).toString("hex");
   let bridgeServer = null;
   let bridgeUrl = "";
+  let lastIslandConvId = "";
 
   function getPinnedPanelState() {
     return {
@@ -211,7 +212,18 @@ export function createDashboardController({ dataDir = null, env = process.env, i
     candidates.sort((a, b) => b.tsMs - a.tsMs);
     for (const cand of candidates) {
       const hit = findTranscriptForConversation(cand.convId, { exactOnly: true, env: effectiveEnv });
-      if (hit) return { found: hit };
+      if (hit) {
+        if (hit.conversationId && hit.conversationId !== lastIslandConvId) {
+          logDiag(
+            "sidecar",
+            "island_target_changed",
+            { from: lastIslandConvId || "", to: hit.conversationId, reason: cand.kind },
+            { dataDir: effectiveDataDir }
+          );
+          lastIslandConvId = hit.conversationId;
+        }
+        return { found: hit };
+      }
     }
 
     // 3. Cold-start fallback when no human timestamp exists yet
@@ -290,7 +302,7 @@ export function createDashboardController({ dataDir = null, env = process.env, i
         title: "",
         workspaceName: "",
         model: "waiting",
-        modelProfile: { windowTokens: 200000, warnTokens: 120000, criticalTokens: 160000, defaultTtlSec: 300 },
+        modelProfile: { windowTokens: 200000, warnTokens: 120000, criticalTokens: 160000, defaultTtlSec: 900 },
         turnCount: 0,
         compactionCount: 0,
         currentContextTokens: 0,
@@ -303,7 +315,7 @@ export function createDashboardController({ dataDir = null, env = process.env, i
         lastTurnUncachedTokens: 0,
         bustCount: 0,
         bustsByCause: {},
-        cacheTtlSec: cfg.cacheTtlSec || 300,
+        cacheTtlSec: cfg.cacheTtlSec || 900,
         ttlSource: cfg.cacheTtlSec ? "config" : "auto",
         idleSec: 0,
         ttlRemainingSec: 0,
@@ -373,6 +385,18 @@ export function createDashboardController({ dataDir = null, env = process.env, i
   function handleIslandAction(reqData = {}) {
     const action = String(reqData.action || "").trim();
     const cfg = getEffectiveConfig(effectiveEnv);
+    if (action) {
+      logDiag(
+        "sidecar",
+        "island_action",
+        {
+          action,
+          ...(reqData.value !== undefined ? { value: String(reqData.value) } : {}),
+          ...(reqData.conversationId ? { conversationId: String(reqData.conversationId) } : {})
+        },
+        { dataDir: effectiveDataDir, config: cfg }
+      );
+    }
 
     if (action === "launch") {
       if (!bridgeUrl) return { ok: false, error: "bridge_not_started" };
