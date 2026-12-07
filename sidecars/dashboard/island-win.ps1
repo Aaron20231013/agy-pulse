@@ -299,10 +299,11 @@ $refreshBlock = {
 
     $mutedInk = if ($isLight) { $brushMutedLight } else { $brushMuted }
     $isCold = ([int]$st.turnCount -le 0) -or ($st.ttlStatus -eq "expired") -or ($st.ttlStatus -eq "cold")
+    $hasSample = if ($null -ne $st.hasCacheSample) { [bool]$st.hasCacheSample } else { [int]$st.turnCount -gt 0 }
     $wmBrush = if ($st.watermark -eq "critical") { $brushCoral } elseif ($st.watermark -eq "warn") { $brushAmber } else { $brushJade }
     $dot.Fill = if ($st.watermark -eq "critical") { $brushCoral } elseif ($st.watermark -eq "warn" -or $st.ttlStatus -eq "expiring") { $brushAmber } elseif ($isCold) { $mutedInk } else { $brushJade }
     $barFill.Background = $wmBrush
-    $txtHit.Foreground = if ([int]$st.turnCount -le 0) { $mutedInk } elseif ([double]$st.weightedHitRate -lt 0.7) { $brushCoral } elseif ([double]$st.weightedHitRate -lt 0.85) { $brushAmber } else { $brushJade }
+    $txtHit.Foreground = if ([int]$st.turnCount -le 0 -or -not $hasSample) { $mutedInk } elseif ([double]$st.weightedHitRate -lt 0.7) { $brushCoral } elseif ([double]$st.weightedHitRate -lt 0.85) { $brushAmber } else { $brushJade }
     if ($isCold) {
       $txtTtl.Foreground = $mutedInk
       $ttlPill.Background = $brushMutedSoft

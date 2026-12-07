@@ -643,10 +643,11 @@
         };
 
         const isCold = st.turnCount <= 0 || st.ttlStatus === "expired" || st.ttlStatus === "cold";
+        const hasSample = st.hasCacheSample !== undefined ? Boolean(st.hasCacheSample) : st.turnCount > 0;
         const wmTone = st.watermark === "critical" ? "critical" : st.watermark === "warn" ? "warn" : "";
         const dotTone = wmTone || (isCold ? "muted" : st.ttlStatus === "expiring" ? "warn" : "");
         const hitTone =
-          st.turnCount <= 0
+          st.turnCount <= 0 || !hasSample
             ? "muted"
             : Number(st.weightedHitRate || 0) < 0.7
               ? "critical"

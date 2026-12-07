@@ -48,6 +48,7 @@ export async function executeReadSlices(args = {}, { store = null } = {}) {
   }
 
   const chunks = [];
+  const fileItems = [];
   let totalRawBytes = 0;
 
   for (const rawPath of outlines) {
@@ -87,6 +88,7 @@ export async function executeReadSlices(args = {}, { store = null } = {}) {
       }
     }
     chunks.push(outline);
+    fileItems.push({ path: abs, fileSize: st.size, chunkBytes: Buffer.byteLength(outline, "utf8") });
   }
 
   for (const item of sliceItems) {
@@ -126,7 +128,9 @@ export async function executeReadSlices(args = {}, { store = null } = {}) {
         out.push(`${i}: ${lines[i - 1] ?? ""}`);
       }
     }
-    chunks.push(out.join("\n"));
+    const sliceText = out.join("\n");
+    chunks.push(sliceText);
+    fileItems.push({ path: abs, fileSize: st.size, chunkBytes: Buffer.byteLength(sliceText, "utf8") });
   }
 
   let text = chunks.join("\n\n");
@@ -137,9 +141,20 @@ export async function executeReadSlices(args = {}, { store = null } = {}) {
     text = `${text.slice(0, maxChars - 40)}\n...[truncated by agy-pulse read_slices]`;
   }
   const returnedBytes = Buffer.byteLength(text, "utf8");
+  const totalChunkBytes = fileItems.reduce((acc, it) => acc + it.chunkBytes, 0);
+  const scaledItems = fileItems.map((it) => {
+    let ret = it.chunkBytes;
+    if (fileItems.length === 1) {
+      ret = returnedBytes;
+    } else if (totalChunkBytes > 0 && returnedBytes < totalChunkBytes) {
+      ret = Math.max(1, Math.round((it.chunkBytes / totalChunkBytes) * returnedBytes));
+    }
+    return { path: it.path, fileSize: it.fileSize, returnedBytes: ret };
+  });
   return {
     text,
     rawBytes: Math.max(totalRawBytes, returnedBytes),
-    returnedBytes
+    returnedBytes,
+    fileItems: scaledItems
   };
 }

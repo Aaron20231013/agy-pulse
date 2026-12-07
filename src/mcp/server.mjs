@@ -160,20 +160,45 @@ function writeMessage(msg) {
   }
 }
 
-function recordToolSavings(toolName, res, cwd) {
-  if (!res || !(res.rawBytes > res.returnedBytes)) return;
+function getActiveSessionId() {
+  try {
+    return String(getStore().getMeta("last_active_conv", "") || "").trim();
+  } catch {
+    return "";
+  }
+}
+
+function recordToolSavings(toolName, res, cwd, activeConv = "") {
+  if (!res) return;
   try {
     const s = getStore();
-    const activeConv = s.getMeta("last_active_conv", "") || "mcp";
+    const sid = activeConv || s.getMeta("last_active_conv", "") || "mcp";
+    if (toolName === "read_slices" && Array.isArray(res.fileItems) && res.fileItems.length > 0) {
+      for (const item of res.fileItems) {
+        s.recordFileReadSaving({
+          sessionId: sid,
+          worktree: cwd || "",
+          kind: "mcp_read_slices",
+          tool: toolName,
+          filePath: item.path,
+          fileSize: item.fileSize,
+          returnedBytes: item.returnedBytes
+        });
+      }
+      return;
+    }
+    if (!(res.rawBytes > res.returnedBytes)) return;
     s.recordSaving({
-      sessionId: activeConv,
+      sessionId: sid,
       worktree: cwd || "",
       kind: `mcp_${toolName}`,
       tool: toolName,
       rawBytes: res.rawBytes,
       returnedBytes: res.returnedBytes
     });
-  } catch {}
+  } catch (err) {
+    logDiagError("mcp", "record_saving_failed", err, { tool: toolName });
+  }
 }
 
 async function handleRequest(msg) {
@@ -212,19 +237,20 @@ async function handleRequest(msg) {
     const name = params?.name;
     const toolArgs = params?.arguments || {};
     const t0 = Date.now();
+    const activeConv = getActiveSessionId();
     try {
       let res;
       if (name === "batch_search") {
         res = await executeBatchSearch(toolArgs);
-        recordToolSavings("batch_search", res, toolArgs.cwd);
+        recordToolSavings("batch_search", res, toolArgs.cwd, activeConv);
       } else if (name === "read_slices") {
         res = await executeReadSlices(toolArgs, { store: getStore() });
-        recordToolSavings("read_slices", res, toolArgs.cwd);
+        recordToolSavings("read_slices", res, toolArgs.cwd, activeConv);
       } else if (name === "apply_edits") {
         res = await executeApplyEdits(toolArgs, { store: getStore() });
       } else if (name === "run_checks") {
         res = await executeRunChecks(toolArgs);
-        recordToolSavings("run_checks", res, toolArgs.cwd);
+        recordToolSavings("run_checks", res, toolArgs.cwd, activeConv);
       } else {
         writeMessage({
           jsonrpc: "2.0",
@@ -236,6 +262,7 @@ async function handleRequest(msg) {
 
       logDiag("mcp", "tool_call", {
         tool: name,
+        sessionId: activeConv || "",
         durationMs: Date.now() - t0,
         isError: Boolean(res?.isError),
         rawBytes: Number(res?.rawBytes || 0),

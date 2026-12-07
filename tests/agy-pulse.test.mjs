@@ -905,3 +905,180 @@ test("installer install, doctor, and uninstall lifecycle in isolated dirs", () =
     sb.cleanup();
   }
 });
+
+test("per-file read-slice savings budget prevents inflation and post-compact spectrum stays continuous", () => {
+  const sb = makeSandbox();
+  try {
+    // 1. Sequential read_head_cap + read_slices on the same unchanged file must deduct rather than double-count
+    const store = new StateStore({ dbPath: path.join(sb.dataDir, "pulse.db") });
+    store.open();
+    const targetFile = path.join(sb.workDir, "cache-analyzer.mjs");
+    store.setSessionModel("conv-budget", "gemini-4-neon-xhigh");
+
+    store.recordFileReadSaving({
+      sessionId: "conv-budget",
+      kind: "read_head_cap",
+      tool: "read_file",
+      filePath: targetFile,
+      fileSize: 30000,
+      returnedBytes: 9000
+    });
+    assert.equal(store.getSavingsSummary("conv-budget").session.savedBytes, 21000);
+    assert.equal(store.getSavingsSummary("conv-budget").session.eventCount, 1);
+
+    // Follow-up read_slices on the same file reduces remaining unread budget
+    store.recordFileReadSaving({
+      sessionId: "conv-budget",
+      kind: "mcp_read_slices",
+      tool: "read_slices",
+      filePath: targetFile,
+      fileSize: 30000,
+      returnedBytes: 10000
+    });
+    assert.equal(store.getSavingsSummary("conv-budget").session.savedBytes, 11000);
+    assert.equal(store.getSavingsSummary("conv-budget").session.eventCount, 1);
+
+    // Reading the rest of the file zeroes out net savings and hides it from active summaries
+    store.recordFileReadSaving({
+      sessionId: "conv-budget",
+      kind: "mcp_read_slices",
+      tool: "read_slices",
+      filePath: targetFile,
+      fileSize: 30000,
+      returnedBytes: 13000
+    });
+    assert.equal(store.getSavingsSummary("conv-budget").session.savedBytes, 0);
+    assert.equal(store.getSavingsSummary("conv-budget").session.eventCount, 0);
+    assert.equal(store.getSessionSavingEvents("conv-budget").length, 0);
+
+    // Extra slice after reaching 0 must NOT bounce back to a fresh saving
+    store.recordFileReadSaving({
+      sessionId: "conv-budget",
+      kind: "mcp_read_slices",
+      tool: "read_slices",
+      filePath: targetFile,
+      fileSize: 30000,
+      returnedBytes: 2000
+    });
+    assert.equal(store.getSavingsSummary("conv-budget").session.savedBytes, 0);
+
+    // After /compact invalidates session reads, a new slice starts a fresh window budget
+    store.invalidateSessionReads("conv-budget");
+    store.recordFileReadSaving({
+      sessionId: "conv-budget",
+      kind: "mcp_read_slices",
+      tool: "read_slices",
+      filePath: targetFile,
+      fileSize: 30000,
+      returnedBytes: 4000
+    });
+    assert.equal(store.getSavingsSummary("conv-budget").session.savedBytes, 26000);
+    store.close();
+
+    // 2. Post-compaction spectrum keeps prior turns, marks cold start cleanly without bust, and gates hasCacheSample
+    const base = Date.now() - 120_000;
+    const entries = [
+      {
+        step_index: 10,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: new Date(base).toISOString(),
+        model: "gemini-4-neon-xhigh",
+        input_tokens: 100000,
+        cache_read_tokens: 0,
+        output_tokens: 400
+      },
+      {
+        step_index: 11,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: new Date(base + 10_000).toISOString(),
+        model: "gemini-4-neon-xhigh",
+        input_tokens: 5000,
+        cache_read_tokens: 100000,
+        output_tokens: 400
+      },
+      {
+        step_index: 12,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: new Date(base + 20_000).toISOString(),
+        model: "gemini-4-neon-xhigh",
+        input_tokens: 4000,
+        cache_read_tokens: 105000,
+        output_tokens: 400
+      },
+      {
+        step_index: 13,
+        source: "SYSTEM",
+        type: "CHECKPOINT",
+        created_at: new Date(base + 30_000).toISOString()
+      },
+      {
+        step_index: 14,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: new Date(base + 40_000).toISOString(),
+        model: "gemini-4-neon-xhigh",
+        input_tokens: 40000,
+        cache_read_tokens: 0,
+        output_tokens: 500
+      }
+    ];
+    const tPath = writeFakeTranscript(sb.agyDir, "conv-post-compact-ui", entries);
+    const firstPost = analyzeTranscriptCache(tPath, { conversationId: "conv-post-compact-ui", env: sb.env });
+    assert.equal(firstPost.turnCount, 1);
+    assert.equal(firstPost.currentContextTokens, 40000);
+    assert.equal(firstPost.hasCacheSample, false);
+    assert.equal(firstPost.bustCount, 0);
+    assert.equal(firstPost.recentTurns.length, 4);
+    assert.equal(firstPost.recentTurns[0].isColdStart, true);
+    assert.equal(firstPost.recentTurns[3].stepIndex, 14);
+    assert.equal(firstPost.recentTurns[3].afterCompaction, true);
+    assert.equal(firstPost.recentTurns[3].isColdStart, true);
+    assert.equal(firstPost.recentTurns[3].isBust, false);
+
+    // Next warm turn activates hasCacheSample with high hit rate
+    entries.push({
+      step_index: 15,
+      source: "MODEL",
+      type: "PLANNER_RESPONSE",
+      created_at: new Date(base + 50_000).toISOString(),
+      model: "gemini-4-neon-xhigh",
+      input_tokens: 2500,
+      cache_read_tokens: 40000,
+      output_tokens: 400
+    });
+    writeFakeTranscript(sb.agyDir, "conv-post-compact-ui", entries);
+    const secondPost = analyzeTranscriptCache(tPath, { conversationId: "conv-post-compact-ui", env: sb.env });
+    assert.equal(secondPost.turnCount, 2);
+    assert.equal(secondPost.hasCacheSample, true);
+    assert.ok(secondPost.weightedHitRate > 0.9, `weightedHitRate=${secondPost.weightedHitRate}`);
+    assert.equal(secondPost.recentTurns.length, 5);
+    assert.equal(secondPost.recentTurns[4].isColdStart, false);
+    assert.equal(secondPost.recentTurns[4].afterCompaction, false);
+
+    // 3. read_head_cap uses measured head bytes instead of fixed 16000 estimate
+    const shortLineFile = path.join(sb.workDir, "medium-short-lines.js");
+    fs.writeFileSync(shortLineFile, `${Array.from({ length: 1200 }, (_, i) => `const v${i} = ${i}; // short`).join("\n")}\n`);
+    const capOut = runHookScript(
+      "src/hooks/pre-tool-use.mjs",
+      {
+        common: { conversationId: "conv-head-cap", cwd: sb.workDir },
+        toolCall: { name: "read_file", args: { Path: shortLineFile } }
+      },
+      sb.env
+    );
+    assert.equal(capOut.overwrite.EndLine, 250);
+    const logLines = fs
+      .readFileSync(path.join(sb.dataDir, "logs", "runtime.jsonl"), "utf8")
+      .trim()
+      .split(/\r?\n/)
+      .map((l) => JSON.parse(l));
+    const capLog = logLines.find((l) => l.event === "pre_tool_action" && l.kind === "read_head_cap");
+    assert.ok(capLog, "expected read_head_cap diag log");
+    assert.ok(capLog.returnedBytes > 0 && capLog.returnedBytes < 10000, `expected measured <10KB, got ${capLog.returnedBytes}`);
+  } finally {
+    sb.cleanup();
+  }
+});
