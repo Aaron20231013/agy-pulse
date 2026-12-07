@@ -67,11 +67,15 @@ function rgba(r, g, b, a) {
   return $.NSColor.colorWithSRGBRedGreenBlueAlpha(r / 255.0, g / 255.0, b / 255.0, a);
 }
 
+var ALIGN_LEFT = 0;
+var ALIGN_CENTER = 1;
+var ALIGN_RIGHT = 2;
+
 var PALETTES = {
   dark: {
-    pillBg: rgba(18, 21, 30, 0.56),
-    border: rgba(255, 255, 255, 0.20),
-    divider: rgba(255, 255, 255, 0.13),
+    pillBg: rgba(18, 21, 30, 0.68),
+    border: rgba(255, 255, 255, 0.18),
+    divider: rgba(255, 255, 255, 0.12),
     text: rgba(244, 245, 248, 1.0),
     textSub: rgba(184, 190, 201, 1.0),
     muted: rgba(164, 170, 181, 1.0),
@@ -80,19 +84,19 @@ var PALETTES = {
     trackBg: rgba(255, 255, 255, 0.14),
     jade: rgba(71, 201, 155, 1.0),
     jadeSoft: rgba(71, 201, 155, 0.18),
-    jadeGlow: rgba(71, 201, 155, 0.30),
+    jadeGlowRgb: [71, 201, 155],
     amber: rgba(222, 176, 76, 1.0),
     amberSoft: rgba(222, 176, 76, 0.18),
-    amberGlow: rgba(222, 176, 76, 0.30),
+    amberGlowRgb: [222, 176, 76],
     high: rgba(222, 146, 86, 1.0),
     highSoft: rgba(222, 146, 86, 0.20),
-    highGlow: rgba(222, 146, 86, 0.30),
-    clear: $.NSColor.clearColor
+    highGlowRgb: [222, 146, 86],
+    glowAlpha: 0.45
   },
   light: {
-    pillBg: rgba(249, 250, 252, 0.62),
-    border: rgba(36, 42, 54, 0.20),
-    divider: rgba(36, 42, 54, 0.12),
+    pillBg: rgba(249, 250, 252, 0.64),
+    border: rgba(36, 42, 54, 0.16),
+    divider: rgba(36, 42, 54, 0.11),
     text: rgba(31, 36, 48, 1.0),
     textSub: rgba(92, 100, 114, 1.0),
     muted: rgba(107, 114, 128, 1.0),
@@ -101,16 +105,39 @@ var PALETTES = {
     trackBg: rgba(36, 42, 54, 0.12),
     jade: rgba(22, 138, 99, 1.0),
     jadeSoft: rgba(22, 138, 99, 0.14),
-    jadeGlow: rgba(22, 138, 99, 0.24),
+    jadeGlowRgb: [22, 138, 99],
     amber: rgba(176, 120, 24, 1.0),
     amberSoft: rgba(176, 120, 24, 0.15),
-    amberGlow: rgba(176, 120, 24, 0.24),
+    amberGlowRgb: [176, 120, 24],
     high: rgba(181, 101, 46, 1.0),
     highSoft: rgba(181, 101, 46, 0.15),
-    highGlow: rgba(181, 101, 46, 0.24),
-    clear: $.NSColor.clearColor
+    highGlowRgb: [181, 101, 46],
+    glowAlpha: 0.34
   }
 };
+
+var glowImageCache = {};
+function getGlowImage(themeKey, toneKey, rgb, alpha) {
+  var k = themeKey + ":" + toneKey;
+  if (glowImageCache[k]) return glowImageCache[k];
+  var size = 17;
+  var img = $.NSImage.alloc.initWithSize($.NSMakeSize(size, size));
+  img.lockFocus;
+  $.NSColor.clearColor.set;
+  $.NSRectFill($.NSMakeRect(0, 0, size, size));
+  // 5 evenly-spaced stops ensure opacity reaches 0.0 well inside the circle edge (radius = 0.707 * diagonal)
+  var stops = [alpha, alpha * 0.42, alpha * 0.10, 0.0, 0.0];
+  var colors = $.NSMutableArray.arrayWithCapacity(stops.length);
+  for (var i = 0; i < stops.length; i++) {
+    colors.addObject(rgba(rgb[0], rgb[1], rgb[2], stops[i]));
+  }
+  var grad = $.NSGradient.alloc.initWithColors(colors);
+  var circle = $.NSBezierPath.bezierPathWithOvalInRect($.NSMakeRect(0, 0, size, size));
+  grad.drawInBezierPathRelativeCenterPosition(circle, $.NSMakePoint(0, 0));
+  img.unlockFocus;
+  glowImageCache[k] = img;
+  return img;
+}
 
 function makeMonoFont(size, weight) {
   try {
@@ -373,7 +400,7 @@ effectView.setBlendingMode(0); // NSVisualEffectBlendingModeBehindWindow
 effectView.setState(1); // NSVisualEffectStateActive
 effectView.setWantsLayer(true);
 
-function makeLabel(font, align) {
+function makeLabel(font, align, truncate) {
   var tf = $.NSTextField.alloc.initWithFrame($.NSMakeRect(0, 0, 40, 16));
   tf.setEditable(false);
   tf.setSelectable(false);
@@ -381,8 +408,8 @@ function makeLabel(font, align) {
   tf.setBordered(false);
   tf.setDrawsBackground(false);
   tf.setFont(font);
-  tf.setLineBreakMode($.NSLineBreakByTruncatingTail);
   tf.setUsesSingleLineMode(true);
+  tf.setLineBreakMode(truncate ? 4 : 2); // 4=TruncatingTail, 2=Clipping
   if (align !== undefined) tf.setAlignment(align);
   return tf;
 }
@@ -407,9 +434,8 @@ function makeBox(frame, radius, borderWidth) {
   return box;
 }
 
-function measureTextWidth(text, font) {
-  var attrs = $.NSDictionary.dictionaryWithObjectForKey(font, $.NSFontAttributeName);
-  var sz = $(String(text || "")).sizeWithAttributes(attrs);
+function measureFieldWidth(field) {
+  var sz = field.cell.cellSize;
   return Math.ceil(sz.width);
 }
 
@@ -550,28 +576,29 @@ rootView.addTrackingArea(trackingArea);
 retainedObjects.push(trackingArea);
 
 // Compact bar subviews (y = 0..34)
-var dotGlow = makeBox($.NSMakeRect(8, 10.5, 13, 13), 6.5, 0);
+var dotGlow = $.NSImageView.alloc.initWithFrame($.NSMakeRect(6, 8.5, 17, 17));
+dotGlow.setImageScaling($.NSImageScaleAxesIndependently);
 rootView.addSubview(dotGlow);
 
 var dotView = makeBox($.NSMakeRect(11, 13.5, 7, 7), 3.5, 0);
 rootView.addSubview(dotView);
 
-var ctxField = makeLabel(FONTS.ctx, $.NSTextAlignmentLeft);
+var ctxField = makeLabel(FONTS.ctx, ALIGN_LEFT, false);
 ctxField.setStringValue($("0"));
 rootView.addSubview(ctxField);
 
-var pctPill = makeBox($.NSMakeRect(60, 8.5, 32, 17), 8.5, 0);
-var pctField = makeLabel(FONTS.pct, $.NSTextAlignmentCenter);
+var pctPill = makeBox($.NSMakeRect(60, 8, 34, 18), 9, 0);
+var pctField = makeLabel(FONTS.pct, ALIGN_CENTER, false);
 pctField.setStringValue($("0%"));
 rootView.addSubview(pctPill);
 rootView.addSubview(pctField);
 
-var hitField = makeLabel(FONTS.hit, $.NSTextAlignmentRight);
+var hitField = makeLabel(FONTS.hit, ALIGN_RIGHT, false);
 hitField.setStringValue($("--"));
 rootView.addSubview(hitField);
 
 var ttlPill = makeBox($.NSMakeRect(220, 8, 46, 18), 9, 0);
-var ttlField = makeLabel(FONTS.ttl, $.NSTextAlignmentCenter);
+var ttlField = makeLabel(FONTS.ttl, ALIGN_CENTER, false);
 ttlField.setStringValue($(dict().idle));
 rootView.addSubview(ttlPill);
 rootView.addSubview(ttlField);
@@ -584,12 +611,12 @@ rootView.addSubview(detailView);
 var topDivider = makeBox($.NSMakeRect(1, 0, WIDTH - 2, 1), 0, 0);
 detailView.addSubview(topDivider);
 
-var titleField = makeLabel(FONTS.title, $.NSTextAlignmentLeft);
+var titleField = makeLabel(FONTS.title, ALIGN_LEFT, true);
 titleField.setStringValue($("agy-pulse"));
 detailView.addSubview(titleField);
 
 var costPill = makeBox($.NSMakeRect(212, 8, 54, 17), 8.5, 0);
-var costField = makeLabel(FONTS.cost, $.NSTextAlignmentCenter);
+var costField = makeLabel(FONTS.cost, ALIGN_CENTER, false);
 costField.setStringValue($("≈ $0.00"));
 detailView.addSubview(costPill);
 detailView.addSubview(costField);
@@ -599,11 +626,11 @@ var barFill = makeBox($.NSMakeRect(12, 32, 0, 3), 1.5, 0);
 detailView.addSubview(barTrack);
 detailView.addSubview(barFill);
 
-var turnField = makeLabel(FONTS.turn, $.NSTextAlignmentLeft);
+var turnField = makeLabel(FONTS.turn, ALIGN_LEFT, true);
 turnField.setStringValue($(dict().waiting));
 detailView.addSubview(turnField);
 
-var savedField = makeLabel(FONTS.saved, $.NSTextAlignmentRight);
+var savedField = makeLabel(FONTS.saved, ALIGN_RIGHT, false);
 savedField.setStringValue($(dict().savedFmt("$0.00")));
 detailView.addSubview(savedField);
 
@@ -616,9 +643,9 @@ var sessChips = [];
 for (var ci = 0; ci < 3; ci++) {
   var chipBox = makeBox($.NSMakeRect(12, 70, 80, 22), 6, 1.0);
   chipBox.setHidden(true);
-  var cName = makeLabel(FONTS.chipName, $.NSTextAlignmentLeft);
+  var cName = makeLabel(FONTS.chipName, ALIGN_LEFT, true);
   cName.setHidden(true);
-  var cPct = makeLabel(FONTS.chipPct, $.NSTextAlignmentRight);
+  var cPct = makeLabel(FONTS.chipPct, ALIGN_RIGHT, false);
   cPct.setHidden(true);
   detailView.addSubview(chipBox);
   detailView.addSubview(cName);
@@ -699,31 +726,31 @@ function updateDesiredSize() {
   }
 }
 
-function layoutCompactBar(ctxText, pctText, hitText, ttlText) {
-  var ctxW = Math.max(16, measureTextWidth(ctxText, FONTS.ctx) + 6);
+function layoutCompactBar() {
+  var ctxW = Math.max(16, measureFieldWidth(ctxField) + 2);
   ctxField.setFrame($.NSMakeRect(24, 9.5, ctxW, 15));
 
-  var pctW = Math.max(26, measureTextWidth(pctText, FONTS.pct) + 14);
-  var pctX = 24 + ctxW + 4;
+  var pctW = Math.max(30, measureFieldWidth(pctField) + 10);
+  var pctX = 24 + ctxW + 6;
   pctPill.setFrame($.NSMakeRect(pctX, 8, pctW, 18));
-  pctField.setFrame($.NSMakeRect(pctX, 10.5, pctW, 13));
+  pctField.setFrame($.NSMakeRect(pctX, 11.2, pctW, 13));
 
-  var ttlW = Math.max(34, measureTextWidth(ttlText, FONTS.ttl) + 16);
+  var ttlW = Math.max(36, measureFieldWidth(ttlField) + 12);
   var ttlX = WIDTH - 11 - ttlW;
   ttlPill.setFrame($.NSMakeRect(ttlX, 8, ttlW, 18));
-  ttlField.setFrame($.NSMakeRect(ttlX, 10.5, ttlW, 13));
+  ttlField.setFrame($.NSMakeRect(ttlX, 11.2, ttlW, 13));
 
-  var hitW = Math.max(22, measureTextWidth(hitText, FONTS.hit) + 6);
+  var hitW = Math.max(26, measureFieldWidth(hitField) + 4);
   hitField.setFrame($.NSMakeRect(ttlX - 6 - hitW, 10, hitW, 14));
 }
 
-function layoutDetailRows(costText, savedText, usagePct) {
-  var costW = Math.max(44, measureTextWidth(costText, FONTS.cost) + 14);
+function layoutDetailRows(usagePct) {
+  var costW = Math.max(46, measureFieldWidth(costField) + 10);
   var costX = WIDTH - 12 - costW;
   costPill.setFrame($.NSMakeRect(costX, 8, costW, 17));
-  costField.setFrame($.NSMakeRect(costX, 10, costW, 13));
+  costField.setFrame($.NSMakeRect(costX, 10.5, costW, 13));
 
-  var titleW = Math.max(60, costX - 12 - 8);
+  var titleW = Math.max(60, costX - 12 - 5);
   titleField.setFrame($.NSMakeRect(12, 9.5, titleW, 15));
 
   var trackW = WIDTH - 24;
@@ -731,7 +758,7 @@ function layoutDetailRows(costText, savedText, usagePct) {
   var fillW = pctClamped > 0 ? Math.max(3, Math.round((trackW * pctClamped) / 100)) : 0;
   barFill.setFrame($.NSMakeRect(12, 32, fillW, 3));
 
-  var savedW = Math.max(46, measureTextWidth(savedText, FONTS.saved) + 6);
+  var savedW = Math.max(44, measureFieldWidth(savedField) + 4);
   var savedX = WIDTH - 12 - savedW;
   savedField.setFrame($.NSMakeRect(savedX, 42, savedW, 14));
   turnField.setFrame($.NSMakeRect(12, 42, Math.max(60, savedX - 12 - 8), 14));
@@ -772,18 +799,17 @@ function layoutSessionChips(st, pal) {
     chip.box.setFillColor(isCur ? pal.jadeSoft : pal.chipBg);
     chip.box.setBorderColor(isCur ? pal.jade : pal.divider);
 
-    var pctW = Math.max(20, measureTextWidth(pctStr, FONTS.chipPct) + 6);
-    var nameW = Math.max(14, chipW - 12 - pctW - 2);
+    chip.pct.setHidden(false);
+    chip.pct.setTextColor(isCur ? pal.jade : pal.muted);
+    chip.pct.setStringValue($(pctStr));
+    var pctW = Math.max(20, measureFieldWidth(chip.pct));
+    var nameW = Math.max(14, chipW - 10 - pctW - 2);
     chip.name.setHidden(false);
     chip.name.setFont(isCur ? FONTS.chipNameActive : FONTS.chipName);
     chip.name.setTextColor(isCur ? pal.jade : pal.textSub);
     chip.name.setStringValue($(label));
-    chip.name.setFrame($.NSMakeRect(x + 6, y + 4.5, nameW, 13));
-
-    chip.pct.setHidden(false);
-    chip.pct.setTextColor(isCur ? pal.jade : pal.muted);
-    chip.pct.setStringValue($(pctStr));
-    chip.pct.setFrame($.NSMakeRect(x + chipW - 6 - pctW, y + 4.5, pctW, 13));
+    chip.name.setFrame($.NSMakeRect(x + 5, y + 4.8, nameW, 13));
+    chip.pct.setFrame($.NSMakeRect(x + chipW - 5 - pctW, y + 4.8, pctW, 13));
 
     chipHitRects.push({
       x: x,
@@ -853,20 +879,27 @@ function applyStatus(st) {
   lastRenderKey = renderKey;
 
   var wmColor = st.watermark === "critical" ? pal.high : st.watermark === "warn" ? pal.amber : pal.jade;
-  var dotColor = st.watermark === "critical"
-    ? pal.high
+  var dotToneKey = st.watermark === "critical"
+    ? "high"
     : (st.watermark === "warn" || st.ttlStatus === "expiring")
-      ? pal.amber
+      ? "amber"
       : isCold
+        ? "muted"
+        : "jade";
+  var dotColor = dotToneKey === "high"
+    ? pal.high
+    : dotToneKey === "amber"
+      ? pal.amber
+      : dotToneKey === "muted"
         ? pal.muted
         : pal.jade;
-  var dotGlowColor = st.watermark === "critical"
-    ? pal.highGlow
-    : (st.watermark === "warn" || st.ttlStatus === "expiring")
-      ? pal.amberGlow
-      : isCold
-        ? pal.clear
-        : pal.jadeGlow;
+  var glowRgb = dotToneKey === "high"
+    ? pal.highGlowRgb
+    : dotToneKey === "amber"
+      ? pal.amberGlowRgb
+      : dotToneKey === "jade"
+        ? pal.jadeGlowRgb
+        : null;
   var hitColor = (Number(st.turnCount || 0) <= 0 || !hasSample || weightedHit < 0.7)
     ? pal.muted
     : weightedHit < 0.85
@@ -875,7 +908,12 @@ function applyStatus(st) {
   var ttlFg = isCold ? pal.muted : st.ttlStatus === "expiring" ? pal.amber : pal.jade;
   var ttlBg = isCold ? pal.mutedSoft : st.ttlStatus === "expiring" ? pal.amberSoft : pal.jadeSoft;
 
-  dotGlow.setFillColor(dotGlowColor);
+  if (glowRgb) {
+    dotGlow.setImage(getGlowImage(activeTheme, dotToneKey, glowRgb, pal.glowAlpha));
+    dotGlow.setHidden(false);
+  } else {
+    dotGlow.setHidden(true);
+  }
   dotView.setFillColor(dotColor);
 
   ctxField.setStringValue($(ctxText));
@@ -885,14 +923,14 @@ function applyStatus(st) {
   ttlField.setStringValue($(ttlText));
   ttlField.setTextColor(ttlFg);
   ttlPill.setFillColor(ttlBg);
-  layoutCompactBar(ctxText, pctText, hitText, ttlText);
+  layoutCompactBar();
 
   titleField.setStringValue($(titleText));
   costField.setStringValue($(costText));
   barFill.setFillColor(wmColor);
   turnField.setStringValue($(turnText));
   savedField.setStringValue($(savedText));
-  layoutDetailRows(costText, savedText, st.usagePct);
+  layoutDetailRows(st.usagePct);
   layoutSessionChips(st, pal);
 }
 
@@ -1110,7 +1148,7 @@ retainedObjects.push(controller);
 
 applyGlassTheme(activeTheme);
 applyRoundedGeometry(WIDTH, currentH, currentR);
-layoutCompactBar("0", "0%", "--", dict().idle);
+layoutCompactBar();
 
 $.NSWorkspace.sharedWorkspace.notificationCenter.addObserverSelectorNameObject(
   controller,
