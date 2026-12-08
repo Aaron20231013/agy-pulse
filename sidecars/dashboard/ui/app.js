@@ -49,8 +49,8 @@
       noTurnsHint: "Start a conversation, then click any bar to inspect step index, idle gap, and bust cause.",
       stepLabel: (step, latest) => `Step #${step}${latest ? " (latest)" : ""}`,
       hitFmt: (pct) => `Hit ${pct}%`,
-      barTitle: (step, pct, afterCompact) =>
-        `Step #${step}${afterCompact ? " (/compact)" : ""} · Hit ${pct}%`,
+      barTitle: (step, pct, afterCompact, timeStr) =>
+        `Step #${step}${afterCompact ? " (/compact)" : ""}${timeStr ? ` · ${timeStr}` : ""} · Hit ${pct}%`,
       gapFmt: (sec) => `Gap ${sec}s`,
       warmReuse: "Warm cache reuse",
       coldStart: "Initial cold start",
@@ -141,8 +141,8 @@
       noTurnsHint: "开始对话后，可点击任意柱条检视步号、间隔秒数与失效归因。",
       stepLabel: (step, latest) => `步 #${step}${latest ? "（最新）" : ""}`,
       hitFmt: (pct) => `命中 ${pct}%`,
-      barTitle: (step, pct, afterCompact) =>
-        `步 #${step}${afterCompact ? " (/compact)" : ""} · 命中 ${pct}%`,
+      barTitle: (step, pct, afterCompact, timeStr) =>
+        `步 #${step}${afterCompact ? " (/compact)" : ""}${timeStr ? ` · ${timeStr}` : ""} · 命中 ${pct}%`,
       gapFmt: (sec) => `间隔 ${sec}s`,
       warmReuse: "热缓存复用",
       coldStart: "首次冷启动",
@@ -249,6 +249,32 @@
     return m > 0 ? `${m}m${String(r).padStart(2, "0")}s` : `${r}s`;
   }
 
+  function pad2(n) {
+    return String(n).padStart(2, "0");
+  }
+
+  function fmtTurnTime(tsMs) {
+    const ms = Number(tsMs || 0);
+    if (!Number.isFinite(ms) || ms <= 0) return "";
+    const d = new Date(ms);
+    if (Number.isNaN(d.getTime())) return "";
+    const hms = `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+    const now = new Date();
+    const sameDay =
+      d.getFullYear() === now.getFullYear() &&
+      d.getMonth() === now.getMonth() &&
+      d.getDate() === now.getDate();
+    return sameDay ? hms : `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${hms}`;
+  }
+
+  function fmtFullDateTime(tsMs) {
+    const ms = Number(tsMs || 0);
+    if (!Number.isFinite(ms) || ms <= 0) return "";
+    const d = new Date(ms);
+    if (Number.isNaN(d.getTime())) return "";
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+  }
+
   function setTone(el, tone) {
     el.classList.remove("jade", "amber", "warn", "critical", "muted");
     if (tone) el.classList.add(tone);
@@ -310,13 +336,16 @@
     const causeEl = document.getElementById("insp-cause");
     if (!turn) {
       stepEl.textContent = dict.noTurns;
+      stepEl.title = "";
       rateEl.textContent = "--";
       setTone(rateEl, "");
       causeEl.textContent = dict.noTurnsHint;
       return;
     }
     const isLatest = idx === total - 1;
-    stepEl.textContent = dict.stepLabel(turn.stepIndex, isLatest);
+    const timeText = fmtTurnTime(turn.tsMs);
+    stepEl.textContent = timeText ? `${dict.stepLabel(turn.stepIndex, isLatest)} · ${timeText}` : dict.stepLabel(turn.stepIndex, isLatest);
+    stepEl.title = fmtFullDateTime(turn.tsMs);
     const pct = Math.round((turn.hitRate || 0) * 100);
     rateEl.textContent = dict.hitFmt(pct);
     const isColdStart = Boolean(turn.isColdStart);
@@ -403,7 +432,7 @@
       list
         .map(
           (x) =>
-            `${x.stepIndex}:${Math.round((x.hitRate || 0) * 100)}:${Math.round(((x.prefixReuseRate ?? x.hitRate) || 0) * 100)}:${x.isBust ? 1 : 0}:${x.bustCause || ""}:${x.isColdStart ? 1 : 0}:${x.afterCompaction ? 1 : 0}:${x.cachedTokens || 0}:${x.uncachedTokens || 0}:${x.gapSec || 0}:${x.model || ""}:${x.toolSummary || ""}`
+            `${x.stepIndex}:${x.tsMs || 0}:${Math.round((x.hitRate || 0) * 100)}:${Math.round(((x.prefixReuseRate ?? x.hitRate) || 0) * 100)}:${x.isBust ? 1 : 0}:${x.bustCause || ""}:${x.isColdStart ? 1 : 0}:${x.afterCompaction ? 1 : 0}:${x.cachedTokens || 0}:${x.uncachedTokens || 0}:${x.gapSec || 0}:${x.model || ""}:${x.toolSummary || ""}`
         )
         .join(",");
     if (specKey === lastSpectrumKey) return;
@@ -437,7 +466,7 @@
         btn.classList.add("selected");
         activeIdx = idx;
       }
-      const titleText = dict.barTitle(turn.stepIndex, pct, Boolean(turn.afterCompaction));
+      const titleText = dict.barTitle(turn.stepIndex, pct, Boolean(turn.afterCompaction), fmtTurnTime(turn.tsMs));
       btn.title = titleText;
       btn.setAttribute("aria-label", titleText);
       const bar = document.createElement("span");

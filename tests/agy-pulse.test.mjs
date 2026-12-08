@@ -1594,18 +1594,22 @@ test("v1.2 regressions: version sync, mac lock & selfDismiss race, pricing coold
     // 1. Single-source version sync across package.json, plugin.json, version.mjs, UI, MCP, sidecar, and diag log
     const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"));
     const plugin = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "plugin.json"), "utf8"));
-    assert.equal(pkg.version, "1.2.0");
+    assert.equal(pkg.version, "1.2.1");
     assert.equal(plugin.version, pkg.version);
-    assert.equal(APP_VERSION, "1.2.0");
-    assert.equal(APP_VERSION_LABEL, "v1.2");
+    assert.equal(APP_VERSION, pkg.version);
+    assert.equal(APP_VERSION_LABEL, "v1.2.1");
+    assert.equal(formatVersionLabel("1.2.0"), "v1.2");
     assert.equal(formatVersionLabel("1.2.3"), "v1.2.3");
     assert.equal(formatVersionLabel("1.2.0-rc.1"), "v1.2.0-rc.1");
 
     const indexHtml = fs.readFileSync(path.join(REPO_ROOT, "sidecars/dashboard/ui/index.html"), "utf8");
     const appJs = fs.readFileSync(path.join(REPO_ROOT, "sidecars/dashboard/ui/app.js"), "utf8");
-    assert.match(indexHtml, /id="pop-version"[^>]*>v1\.2</);
+    assert.match(indexHtml, new RegExp(`id="pop-version"[^>]*>${APP_VERSION_LABEL.replace(/\./g, "\\.")}<`));
     assert.match(appJs, /getElementById\("pop-version"\)/);
     assert.match(appJs, /x\.bustCause/);
+    assert.match(appJs, /function fmtTurnTime\(/);
+    assert.match(appJs, /fmtTurnTime\(turn\.tsMs\)/);
+    assert.match(appJs, /x\.tsMs \|\| 0/);
 
     const winPs1 = fs.readFileSync(path.join(REPO_ROOT, "sidecars/dashboard/island-win.ps1"), "utf8");
     assert.match(winPs1, /Get-Content \$cfgPath -Raw -Encoding UTF8/);
@@ -1682,7 +1686,7 @@ test("v1.2 regressions: version sync, mac lock & selfDismiss race, pricing coold
       assert.equal(headDet.parentConversationId, "conv-main-pin");
 
       const pinMain = ctrl.getStatus({ conversationId: "conv-main-pin", focused: true, visible: true, signalAtMs: baseMs + 5000 });
-      assert.equal(pinMain.versionLabel, "v1.2");
+      assert.equal(pinMain.versionLabel, APP_VERSION_LABEL);
       ctrl.getStatus({ conversationId: "conv-sub-huge", focused: true, visible: true, signalAtMs: baseMs + 9000 });
       assert.equal(ctrl.store.getMeta("island_panel_conv"), "conv-main-pin");
     } finally {
@@ -1825,7 +1829,7 @@ test("v1.2 regressions: version sync, mac lock & selfDismiss race, pricing coold
     assert.equal(mcpBatch.status, 0);
     const outLines = mcpBatch.stdout.trim().split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
     assert.ok(Array.isArray(outLines[0]), "JSON-RPC batch request must return JSON array response");
-    assert.equal(outLines[0][0].result.serverInfo.version, "1.2.0");
+    assert.equal(outLines[0][0].result.serverInfo.version, APP_VERSION);
     assert.equal(outLines[0][1].id, 11);
 
     const logLines = fs
@@ -1836,7 +1840,7 @@ test("v1.2 regressions: version sync, mac lock & selfDismiss race, pricing coold
       .map((l) => JSON.parse(l));
     const dirAttrLog = logLines.find((r) => r.comp === "mcp" && r.event === "tool_call" && r.tool === "batch_search");
     assert.ok(dirAttrLog, "expected mcp tool_call log");
-    assert.equal(dirAttrLog.ver, "v1.2");
+    assert.equal(dirAttrLog.ver, APP_VERSION_LABEL);
     assert.equal(dirAttrLog.sessionId, "conv-mono-child");
     assert.equal(dirAttrLog.attribution, "cwd_match");
 

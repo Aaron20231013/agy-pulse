@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PKG_PATH = path.resolve(THIS_DIR, "..", "..", "package.json");
-const FALLBACK_VERSION = "1.2.0";
+const FALLBACK_VERSION = "1.2.1";
 
 function loadPackageVersion() {
   try {
@@ -25,7 +25,7 @@ function loadPackageVersion() {
 export function formatVersionLabel(ver = APP_VERSION) {
   const clean = String(ver || FALLBACK_VERSION).trim().replace(/^v/i, "");
   const m = /^(\d+)\.(\d+)\.(\d+)(.*)$/.exec(clean);
-  if (!m) return clean ? `v${clean}` : "v1.2";
+  if (!m) return clean ? `v${clean}` : `v${FALLBACK_VERSION}`;
   const [, major, minor, patch, suffix] = m;
   if (patch === "0" && !suffix) return `v${major}.${minor}`;
   return `v${major}.${minor}.${patch}${suffix}`;
