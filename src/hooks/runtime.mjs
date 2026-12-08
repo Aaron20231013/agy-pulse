@@ -214,17 +214,19 @@ export function resolveConversationRole(convId, store, { transcriptPath = "", is
     if (id && store) {
       store.setMeta(`conv_role:${id}`, { role: "subagent", parent: String(parentHint || "").trim() });
     }
-    return { isSubagent: true, parentConversationId: String(parentHint || "").trim(), source: "payload" };
+    return { isSubagent: true, parentConversationId: String(parentHint || "").trim(), source: "payload", verified: true };
   }
-  if (!id) return { isSubagent: false, parentConversationId: "", source: "none" };
+  if (!id) return { isSubagent: false, parentConversationId: "", source: "none", verified: false };
 
   const cached = store ? store.getMeta(`conv_role:${id}`, null) : null;
   if (cached && typeof cached === "object") {
     if (cached.role === "subagent") {
-      return { isSubagent: true, parentConversationId: String(cached.parent || ""), source: "cache" };
+      return { isSubagent: true, parentConversationId: String(cached.parent || ""), source: "cache", verified: true };
     }
-    if (cached.role === "main" && cached.verifiedWithTranscript) {
-      return { isSubagent: false, parentConversationId: "", source: "cache" };
+    // Require verifiedMain (positive human-input / summaries proof); ignore legacy
+    // verifiedWithTranscript entries that could have been poisoned by 0-byte SessionStart files.
+    if (cached.role === "main" && cached.verifiedMain === true) {
+      return { isSubagent: false, parentConversationId: "", source: "cache", verified: true };
     }
   }
 
@@ -233,12 +235,15 @@ export function resolveConversationRole(convId, store, { transcriptPath = "", is
     if (store) {
       store.setMeta(`conv_role:${id}`, { role: "subagent", parent: meta.parentConversationId || "" });
     }
-    return { isSubagent: true, parentConversationId: meta.parentConversationId || "", source: "meta" };
+    return { isSubagent: true, parentConversationId: meta.parentConversationId || "", source: "meta", verified: true };
   }
-  if (transcriptPath && store) {
-    store.setMeta(`conv_role:${id}`, { role: "main", verifiedWithTranscript: true });
+  if (meta.verifiedMain) {
+    if (store) {
+      store.setMeta(`conv_role:${id}`, { role: "main", verifiedMain: true });
+    }
+    return { isSubagent: false, parentConversationId: "", source: "meta", verified: true };
   }
-  return { isSubagent: false, parentConversationId: "", source: "meta" };
+  return { isSubagent: false, parentConversationId: "", source: "unverified", verified: false };
 }
 
 export function syncTranscriptToStore(ctx, store, { config = null, force = false, transcriptPath = "" } = {}) {

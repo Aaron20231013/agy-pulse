@@ -430,6 +430,48 @@ test("summary-meta parses pbtxt octal UTF-8, Emoji pairs, JSON workspace_uris, a
     const headDet = detectSubagentFromTranscriptHead(subPath, { env: sb.env, dataDir: sb.dataDir });
     assert.equal(headDet.isSubagent, true);
     assert.equal(headDet.parentConversationId, "conv-main-pin");
+
+    // SessionStart SYSTEM_SDK step_index:0 must not blind subagent detection on step_index:1
+    const subAfterSdkPath = writeFakeTranscript(sb.agyDir, "conv-sub-after-sdk", [
+      {
+        step_index: 0,
+        source: "SYSTEM_SDK",
+        type: "SYSTEM_MESSAGE",
+        created_at: new Date().toISOString(),
+        content: "The following system message was injected by a SessionStart hook:\n[agy-pulse workspace] demo: src/"
+      },
+      {
+        step_index: 1,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        created_at: new Date().toISOString(),
+        content: "[Message] timestamp=2026-12-08T07:00:49Z sender=conv-main-pin priority=MESSAGE_PRIORITY_HIGH content=inspect"
+      }
+    ]);
+    const sdkSubDet = detectSubagentFromTranscriptHead(subAfterSdkPath, { env: sb.env, dataDir: sb.dataDir });
+    assert.equal(sdkSubDet.isSubagent, true);
+    assert.equal(sdkSubDet.parentConversationId, "conv-main-pin");
+    assert.equal(sdkSubDet.hasHumanInput, false);
+
+    // 0-byte or SDK-only transcript must NOT mark conversation as verifiedMain
+    const emptyDir = path.join(sb.agyDir, "brain", "conv-empty-start", ".system_generated", "logs");
+    fs.mkdirSync(emptyDir, { recursive: true });
+    const emptyPath = path.join(emptyDir, "transcript.jsonl");
+    fs.writeFileSync(emptyPath, "", "utf8");
+    const emptyDet = detectSubagentFromTranscriptHead(emptyPath, { env: sb.env, dataDir: sb.dataDir });
+    assert.equal(emptyDet.isSubagent, false);
+    assert.equal(emptyDet.hasHumanInput, false);
+    assert.equal(emptyDet.hasNonSdkLine, false);
+    assert.equal(readConversationMeta("conv-empty-start", { env: sb.env, dataDir: sb.dataDir, transcriptPath: emptyPath }).verifiedMain, false);
+
+    // Transcript with USER_INPUT marks verifiedMain: true
+    const humanPath = writeFakeTranscript(sb.agyDir, "conv-human-main", [
+      { step_index: 0, source: "SYSTEM_SDK", type: "SYSTEM_MESSAGE", created_at: new Date().toISOString(), content: "[agy-pulse workspace] demo" },
+      { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date().toISOString(), content: "hello" }
+    ]);
+    const humanMeta = readConversationMeta("conv-human-main", { env: sb.env, dataDir: sb.dataDir, transcriptPath: humanPath });
+    assert.equal(humanMeta.isSubagent, false);
+    assert.equal(humanMeta.verifiedMain, true);
   } finally {
     sb.cleanup();
   }

@@ -148,54 +148,84 @@ export function getSummariesDbStampForEnv(env = process.env) {
 }
 
 export function detectSubagentFromTranscriptHead(transcriptPath, { env = process.env, dataDir = null } = {}) {
+  const emptyResult = { isSubagent: false, parentConversationId: "", hasHumanInput: false, hasNonSdkLine: false };
   const stamp = getFileStamp(transcriptPath);
-  if (!stamp) return { isSubagent: false, parentConversationId: "" };
+  if (!stamp) return { ...emptyResult };
   const cacheKey = `${transcriptPath}|${stamp}`;
   const cached = subagentHeadCache.get(cacheKey);
-  if (cached) return cached;
+  if (cached) return { ...cached };
 
-  let result = { isSubagent: false, parentConversationId: "" };
+  let result = { ...emptyResult };
   try {
     const fd = fs.openSync(transcriptPath, "r");
     try {
       const buf = Buffer.allocUnsafe(16384);
       const bytes = fs.readSync(fd, buf, 0, buf.length, 0);
       if (bytes > 0) {
-        const firstLine = buf.subarray(0, bytes).toString("utf8").split(/\r?\n/, 1)[0];
-        if (firstLine) {
+        const lines = buf
+          .subarray(0, bytes)
+          .toString("utf8")
+          .split(/\r?\n/)
+          .filter((l) => l.trim().length > 0)
+          .slice(0, 8);
+        for (const rawLine of lines) {
           let parsed = false;
           try {
-            const entry = JSON.parse(firstLine);
+            const entry = JSON.parse(rawLine);
             parsed = true;
-            if (entry?.source === "SYSTEM" && entry?.type === "SYSTEM_MESSAGE") {
+            const src = String(entry?.source || "");
+            const typ = String(entry?.type || "");
+            // Skip SessionStart / SDK hook-injected SYSTEM_MESSAGE steps so subagent
+            // sender lines pushed to step_index >= 1 are still inspected.
+            if (src === "SYSTEM_SDK") continue;
+            result.hasNonSdkLine = true;
+            if (src === "USER" || src === "USER_EXPLICIT" || typ === "USER_INPUT") {
+              result.hasHumanInput = true;
+              break;
+            }
+            if (src === "SYSTEM" && typ === "SYSTEM_MESSAGE") {
               const content = String(entry.content || "");
               const m = /sender=([^\s\]]{4,128})/i.exec(content);
               if (m && m[1].toLowerCase() !== "system") {
-                result = { isSubagent: true, parentConversationId: m[1] };
+                result.isSubagent = true;
+                result.parentConversationId = m[1];
+                break;
               } else if (/\[Message\]/.test(content) && /recipient=/.test(content) && !/sender=system\b/i.test(content)) {
-                result = { isSubagent: true, parentConversationId: "" };
+                result.isSubagent = true;
+                break;
               }
             }
           } catch {
-            // Fallback when the first SYSTEM_MESSAGE line exceeds the head read buffer (e.g. long subagent prompt)
-            if (!parsed && /"source"\s*:\s*"SYSTEM"/.test(firstLine) && /"type"\s*:\s*"SYSTEM_MESSAGE"/.test(firstLine)) {
-              const m = /sender=([^\s\]"\\]{4,128})/i.exec(firstLine);
-              if (m && m[1].toLowerCase() !== "system") {
-                result = { isSubagent: true, parentConversationId: m[1] };
-              } else if (/\[Message\]/.test(firstLine) && /recipient=/.test(firstLine) && !/sender=system\b/i.test(firstLine)) {
-                result = { isSubagent: true, parentConversationId: "" };
+            // Fallback when a line exceeds the 16KB head read buffer (e.g. long subagent prompt or user input)
+            if (!parsed) {
+              if (/"source"\s*:\s*"SYSTEM_SDK"/.test(rawLine)) continue;
+              if (/"type"\s*:\s*"USER_INPUT"/.test(rawLine) || /"source"\s*:\s*"USER(?:_EXPLICIT)?"/.test(rawLine)) {
+                result.hasNonSdkLine = true;
+                result.hasHumanInput = true;
+                break;
               }
-              if (result.isSubagent) {
-                logDiag(
-                  "meta",
-                  "subagent_head_fallback_match",
-                  {
-                    transcript: path.basename(transcriptPath),
-                    parentConversationId: result.parentConversationId,
-                    headBytes: bytes
-                  },
-                  { env, dataDir }
-                );
+              if (/"source"\s*:\s*"SYSTEM"/.test(rawLine) && /"type"\s*:\s*"SYSTEM_MESSAGE"/.test(rawLine)) {
+                result.hasNonSdkLine = true;
+                const m = /sender=([^\s\]"\\]{4,128})/i.exec(rawLine);
+                if (m && m[1].toLowerCase() !== "system") {
+                  result.isSubagent = true;
+                  result.parentConversationId = m[1];
+                } else if (/\[Message\]/.test(rawLine) && /recipient=/.test(rawLine) && !/sender=system\b/i.test(rawLine)) {
+                  result.isSubagent = true;
+                }
+                if (result.isSubagent) {
+                  logDiag(
+                    "meta",
+                    "subagent_head_fallback_match",
+                    {
+                      transcript: path.basename(transcriptPath),
+                      parentConversationId: result.parentConversationId,
+                      headBytes: bytes
+                    },
+                    { env, dataDir }
+                  );
+                  break;
+                }
               }
             }
           }
@@ -206,7 +236,7 @@ export function detectSubagentFromTranscriptHead(transcriptPath, { env = process
     }
   } catch {}
   subagentHeadCache.set(cacheKey, result);
-  return result;
+  return { ...result };
 }
 
 function openSummariesDb(root) {
@@ -249,7 +279,9 @@ export function readConversationMeta(convId, { env = process.env, dataDir = null
     isSubagent: false,
     parentConversationId: "",
     nestingDepth: 0,
-    lastUserInputAtMs: 0
+    lastUserInputAtMs: 0,
+    foundInSummaries: false,
+    verifiedMain: false
   };
   if (!isSafeConversationId(id)) return empty;
 
@@ -271,20 +303,23 @@ export function readConversationMeta(convId, { env = process.env, dataDir = null
         cols.has("title") ? "title" : "'' AS title",
         cols.has("workspace_uris") ? "workspace_uris" : "'' AS workspace_uris",
         cols.has("status") ? "status" : "'' AS status",
+        cols.has("agent_name") ? "agent_name" : "'' AS agent_name",
         cols.has("parent_conversation_id") ? "parent_conversation_id" : "'' AS parent_conversation_id",
         cols.has("nesting_depth") ? "nesting_depth" : "0 AS nesting_depth",
         cols.has("last_user_input_time") ? "last_user_input_time" : "'' AS last_user_input_time"
       ].join(", ");
       const row = db.prepare(`SELECT ${sel} FROM conversation_summaries WHERE conversation_id = ? LIMIT 1`).get(id);
       if (row) {
+        out.foundInSummaries = true;
         out.title = String(row.title || "").trim();
         out.workspacePath = decodeWorkspaceUri(String(row.workspace_uris || ""));
         out.workspaceName = out.workspacePath ? path.basename(out.workspacePath) : "";
         out.status = String(row.status || "");
+        const agentName = String(row.agent_name || "").trim();
         out.parentConversationId = String(row.parent_conversation_id || "").trim();
         out.nestingDepth = Number(row.nesting_depth || 0);
         out.lastUserInputAtMs = parseSqlDateMs(String(row.last_user_input_time || ""));
-        if (out.parentConversationId || out.nestingDepth > 0) {
+        if (out.parentConversationId || out.nestingDepth > 0 || agentName) {
           out.isSubagent = true;
         }
       }
@@ -311,6 +346,7 @@ export function readConversationMeta(convId, { env = process.env, dataDir = null
     out.title = readPbtxtTitle(root, id);
   }
 
+  let headHasHumanInput = false;
   if (!out.isSubagent && tStamp) {
     const head = detectSubagentFromTranscriptHead(transcriptPath, { env, dataDir });
     if (head.isSubagent) {
@@ -318,7 +354,12 @@ export function readConversationMeta(convId, { env = process.env, dataDir = null
       if (head.parentConversationId && !out.parentConversationId) {
         out.parentConversationId = head.parentConversationId;
       }
+    } else if (head.hasHumanInput) {
+      headHasHumanInput = true;
     }
+  }
+  if (!out.isSubagent && (headHasHumanInput || (out.foundInSummaries && out.lastUserInputAtMs > 0))) {
+    out.verifiedMain = true;
   }
 
   convMetaCache.set(cacheKey, out);
@@ -407,6 +448,7 @@ export function listRecentMainConversations({ limit = 6, env = process.env, data
       ].join(", ");
       const whereParts = ["1=1"];
       if (cols.has("parent_conversation_id")) whereParts.push("(parent_conversation_id IS NULL OR parent_conversation_id = '')");
+      if (cols.has("agent_name")) whereParts.push("(agent_name IS NULL OR agent_name = '')");
       if (cols.has("nesting_depth")) whereParts.push("COALESCE(nesting_depth, 0) = 0");
       if (cols.has("killed")) whereParts.push("COALESCE(killed, 0) = 0");
       const orderParts = [];
