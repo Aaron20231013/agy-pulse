@@ -1,6 +1,9 @@
 #!/usr/bin/env node
+import path from "node:path";
+import { findTranscriptForConversation } from "../core/cache-analyzer.mjs";
 import { logDiag, logDiagError } from "../core/diag-log.mjs";
 import { StateStore } from "../core/state-db.mjs";
+import { readConversationMeta } from "../core/summary-meta.mjs";
 import { executeApplyEdits } from "./apply-edits.mjs";
 import { executeBatchSearch } from "./batch-search.mjs";
 import { executeReadSlices } from "./read-slices.mjs";
@@ -160,9 +163,81 @@ function writeMessage(msg) {
   }
 }
 
-function getActiveSessionId() {
+function getSessionMeta(sid) {
+  if (!sid) return null;
   try {
-    return String(getStore().getMeta("last_active_conv", "") || "").trim();
+    const found = findTranscriptForConversation(sid, { exactOnly: true });
+    return readConversationMeta(sid, { transcriptPath: found?.transcriptPath || "" });
+  } catch {
+    return null;
+  }
+}
+
+function extractPathHintFromToolArgs(toolArgs = {}) {
+  if (!toolArgs || typeof toolArgs !== "object") return "";
+  const direct = [toolArgs.cwd, toolArgs.verifyCwd];
+  if (Array.isArray(toolArgs.commands)) {
+    for (const c of toolArgs.commands) {
+      if (c?.cwd) direct.push(c.cwd);
+    }
+  }
+  for (const d of direct) {
+    if (typeof d === "string" && d.trim()) return d.trim();
+  }
+  const fileCandidates = [];
+  if (Array.isArray(toolArgs.edits)) {
+    for (const ed of toolArgs.edits) {
+      if (typeof ed?.path === "string" && path.isAbsolute(ed.path.trim())) fileCandidates.push(ed.path.trim());
+    }
+  }
+  if (Array.isArray(toolArgs.slices)) {
+    for (const sl of toolArgs.slices) {
+      if (typeof sl?.path === "string" && path.isAbsolute(sl.path.trim())) fileCandidates.push(sl.path.trim());
+    }
+  }
+  if (Array.isArray(toolArgs.outlines)) {
+    for (const o of toolArgs.outlines) {
+      if (typeof o === "string" && path.isAbsolute(o.trim())) fileCandidates.push(o.trim());
+    }
+  }
+  if (Array.isArray(toolArgs.lineRanges)) {
+    for (const lr of toolArgs.lineRanges) {
+      if (typeof lr === "string") {
+        const stripped = lr.replace(/:[^\\/]+$/, "").trim();
+        if (path.isAbsolute(stripped)) fileCandidates.push(stripped);
+      }
+    }
+  }
+  if (Array.isArray(toolArgs.queries)) {
+    for (const q of toolArgs.queries) {
+      if (typeof q?.path === "string" && path.isAbsolute(q.path.trim())) fileCandidates.push(q.path.trim());
+    }
+  }
+  if (fileCandidates.length > 0) {
+    return path.dirname(fileCandidates[0]);
+  }
+  return "";
+}
+
+function getActiveSessionId(toolArgs = {}) {
+  try {
+    const s = getStore();
+    const rawLast = String(s.getMeta("last_active_conv", "") || "").trim();
+    const lastMeta = getSessionMeta(rawLast);
+    const preferred =
+      lastMeta?.isSubagent
+        ? String(lastMeta.parentConversationId || "").trim()
+        : rawLast;
+
+    const hintCwd = extractPathHintFromToolArgs(toolArgs);
+    if (hintCwd) {
+      const matched = s.findSessionForCwd(hintCwd, {
+        preferredSessionId: preferred,
+        isExcluded: (sid) => Boolean(getSessionMeta(sid)?.isSubagent)
+      });
+      if (matched) return matched;
+    }
+    return preferred;
   } catch {
     return "";
   }
@@ -237,7 +312,7 @@ async function handleRequest(msg) {
     const name = params?.name;
     const toolArgs = params?.arguments || {};
     const t0 = Date.now();
-    const activeConv = getActiveSessionId();
+    const activeConv = getActiveSessionId(toolArgs);
     try {
       let res;
       if (name === "batch_search") {

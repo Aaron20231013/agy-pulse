@@ -49,8 +49,9 @@ async function main() {
     maybePruneDaily(store);
 
     let isSubagent = Boolean(ctx.isSubagent);
+    let found = null;
     if (!isSubagent && ctx.conversationId) {
-      const found = findTranscriptForConversation(ctx.conversationId, { exactOnly: true });
+      found = findTranscriptForConversation(ctx.conversationId, { exactOnly: true });
       const meta = readConversationMeta(ctx.conversationId, { transcriptPath: found?.transcriptPath || "" });
       isSubagent = meta.isSubagent;
     }
@@ -60,10 +61,11 @@ async function main() {
       return;
     }
 
-    if (ctx.conversationId) {
-      store.setMeta("last_active_conv", ctx.conversationId);
-      store.setMeta("last_active_user_at_ms", Date.now());
-      if (ctx.cwd) store.rememberSessionWorkspace(ctx.conversationId, ctx.cwd);
+    // Never overwrite last_active_conv/last_active_user_at_ms during SessionStart:
+    // Antigravity may fire SessionStart for subagents before transcript/parent metadata
+    // is flushed. pre-invocation.mjs updates active-session state once verified.
+    if (ctx.conversationId && ctx.cwd && found) {
+      store.rememberSessionWorkspace(ctx.conversationId, ctx.cwd);
     }
 
     if (cfg.sessionStartSnapshot === false) {

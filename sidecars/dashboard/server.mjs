@@ -13,7 +13,11 @@ import { getDataDir, getEffectiveConfig, resolveEffectiveLocale, updateConfigFil
 import { logDiag, logDiagError } from "../../src/core/diag-log.mjs";
 import { computeInputTokensCostUsd, resolveModelPricing } from "../../src/core/pricing.mjs";
 import { StateStore } from "../../src/core/state-db.mjs";
-import { listChildConversationIds, listRecentMainConversations } from "../../src/core/summary-meta.mjs";
+import {
+  listChildConversationIds,
+  listRecentMainConversations,
+  readConversationMeta
+} from "../../src/core/summary-meta.mjs";
 import { IslandLauncher } from "./island-launcher.mjs";
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -237,10 +241,19 @@ export function createDashboardController({ dataDir = null, env = process.env, i
       });
     }
 
+    const isMainTranscriptHit = (hit) => {
+      if (!hit || !hit.conversationId) return false;
+      const meta = readConversationMeta(hit.conversationId, {
+        env: effectiveEnv,
+        transcriptPath: hit.transcriptPath
+      });
+      return !meta.isSubagent;
+    };
+
     candidates.sort((a, b) => b.tsMs - a.tsMs);
     for (const cand of candidates) {
       const hit = findTranscriptForConversation(cand.convId, { exactOnly: true, env: effectiveEnv });
-      if (hit) {
+      if (hit && isMainTranscriptHit(hit)) {
         if (hit.conversationId && hit.conversationId !== lastIslandConvId) {
           logDiag(
             "sidecar",
@@ -257,13 +270,14 @@ export function createDashboardController({ dataDir = null, env = process.env, i
     // 3. Cold-start fallback when no human timestamp exists yet
     if (hookActiveConv) {
       const exact = findTranscriptForConversation(hookActiveConv, { exactOnly: true, env: effectiveEnv });
-      if (exact) return { found: exact };
+      if (exact && isMainTranscriptHit(exact)) return { found: exact };
     }
     if (recentMain.length > 0) {
       const firstHit = findTranscriptForConversation(recentMain[0].conversationId, { exactOnly: true, env: effectiveEnv });
-      if (firstHit) return { found: firstHit };
+      if (firstHit && isMainTranscriptHit(firstHit)) return { found: firstHit };
     }
-    return { found: findTranscriptForConversation("", { exactOnly: false, env: effectiveEnv }) };
+    const latestAny = findTranscriptForConversation("", { exactOnly: false, env: effectiveEnv });
+    return { found: latestAny && isMainTranscriptHit(latestAny) ? latestAny : null };
   }
 
   /**
