@@ -111,14 +111,37 @@
     getLocale: () => currentLocale
   });
 
+  const API_TIMEOUT_MS = 8000;
+  const POLL_VISIBLE_MS = 2000;
+  const POLL_HIDDEN_PROBE_MS = 1000;
+
   function apiFetch(url, options = {}) {
-    if (window.sidecar && typeof window.sidecar.fetch === "function") {
-      return window.sidecar.fetch(url, options);
+    let controller = null;
+    let timeoutId = null;
+    const reqOptions = { ...options };
+    if (!reqOptions.signal && typeof AbortController === "function") {
+      controller = new AbortController();
+      reqOptions.signal = controller.signal;
+      timeoutId = setTimeout(() => {
+        try {
+          controller.abort();
+        } catch {}
+      }, API_TIMEOUT_MS);
     }
-    return fetch(url, {
-      ...options,
-      headers: { "Content-Type": "application/json", ...(options.headers || {}) }
-    });
+    const clear = () => {
+      if (timeoutId) {
+        clearTimeout(timeoutId);
+        timeoutId = null;
+      }
+    };
+    const promise =
+      window.sidecar && typeof window.sidecar.fetch === "function"
+        ? window.sidecar.fetch(url, reqOptions)
+        : fetch(url, {
+            ...reqOptions,
+            headers: { "Content-Type": "application/json", ...(reqOptions.headers || {}) }
+          });
+    return Promise.resolve(promise).finally(clear);
   }
 
   function applyLocaleStatic(loc) {
@@ -444,6 +467,7 @@
 
   let polling = false;
   let pollTimer = null;
+  let hiddenProbeTimer = null;
 
   function stopPollTimer() {
     if (pollTimer) {
@@ -452,20 +476,40 @@
     }
   }
 
+  function stopHiddenProbe() {
+    if (hiddenProbeTimer) {
+      clearInterval(hiddenProbeTimer);
+      hiddenProbeTimer = null;
+    }
+  }
+
+  function startHiddenProbe() {
+    if (hiddenProbeTimer) return;
+    hiddenProbeTimer = setInterval(handleLayoutVisibilityChange, POLL_HIDDEN_PROBE_MS);
+  }
+
   function scheduleNextPoll() {
     stopPollTimer();
-    if (!isPanelLayoutVisible()) return;
-    pollTimer = setTimeout(poll, 2000);
+    const visible = isPanelLayoutVisible();
+    wasPanelLayoutVisible = visible;
+    if (!visible) {
+      startHiddenProbe();
+      return;
+    }
+    stopHiddenProbe();
+    pollTimer = setTimeout(poll, POLL_VISIBLE_MS);
   }
 
   async function poll() {
     if (polling) return;
+    stopPollTimer();
     const visible = isPanelLayoutVisible();
     wasPanelLayoutVisible = visible;
     if (!visible) {
-      stopPollTimer();
+      startHiddenProbe();
       return;
     }
+    stopHiddenProbe();
     polling = true;
     try {
       const res = await apiFetch("/api/status", {
@@ -562,25 +606,59 @@
 
   function handleLayoutVisibilityChange() {
     const nowVisible = isPanelLayoutVisible();
-    if (nowVisible && !wasPanelLayoutVisible) {
-      wasPanelLayoutVisible = true;
-      markPanelActive();
-      poll();
-    } else if (!nowVisible && wasPanelLayoutVisible) {
+    if (nowVisible) {
+      stopHiddenProbe();
+      if (!wasPanelLayoutVisible) {
+        wasPanelLayoutVisible = true;
+        markPanelActive();
+        poll();
+      } else if (!pollTimer && !polling) {
+        poll();
+      }
+    } else {
       wasPanelLayoutVisible = false;
       stopPollTimer();
+      startHiddenProbe();
+    }
+  }
+
+  function handleUserActivity() {
+    if (!isPanelLayoutVisible()) return;
+    markPanelActive();
+    if (!wasPanelLayoutVisible) {
+      wasPanelLayoutVisible = true;
+      stopHiddenProbe();
+      poll();
+    } else if (!pollTimer && !polling) {
+      poll();
     }
   }
 
   window.addEventListener("focus", () => {
-    if (isPanelLayoutVisible()) poll();
+    if (isPanelLayoutVisible()) {
+      stopHiddenProbe();
+      if (!wasPanelLayoutVisible) {
+        wasPanelLayoutVisible = true;
+        markPanelActive();
+      }
+      poll();
+    }
   });
-  window.addEventListener("pointerdown", markPanelActive, { passive: true });
-  window.addEventListener("keydown", markPanelActive, { passive: true });
+  window.addEventListener("pageshow", handleLayoutVisibilityChange);
+  window.addEventListener("pagehide", () => {
+    stopPollTimer();
+    stopHiddenProbe();
+  });
+  window.addEventListener("pointerdown", handleUserActivity, { passive: true });
+  window.addEventListener("keydown", handleUserActivity, { passive: true });
   document.addEventListener("visibilitychange", handleLayoutVisibilityChange);
   if (typeof ResizeObserver === "function" && document.documentElement) {
     const ro = new ResizeObserver(handleLayoutVisibilityChange);
     ro.observe(document.documentElement);
+  }
+  if (typeof IntersectionObserver === "function" && document.documentElement) {
+    const io = new IntersectionObserver(handleLayoutVisibilityChange, { threshold: [0, 0.01] });
+    io.observe(document.documentElement);
   }
 
   applyLocaleStatic(currentLocale);

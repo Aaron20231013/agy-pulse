@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PKG_PATH = path.resolve(THIS_DIR, "..", "..", "package.json");
-const FALLBACK_VERSION = "1.3.3";
+const FALLBACK_VERSION = "1.3.4";
 
 function loadPackageVersion() {
   try {
