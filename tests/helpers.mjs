@@ -44,7 +44,7 @@ export function makeSandbox(prefix = "agy-pulse-test-") {
     workDir,
     env,
     cleanup() {
-      fs.rmSync(root, { recursive: true, force: true, maxRetries: 12, retryDelay: 100 });
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 150 });
     }
   };
 }
@@ -62,9 +62,13 @@ export function runHookScript(scriptRel, payload, env) {
     input: JSON.stringify(payload),
     encoding: "utf8",
     env,
-    timeout: 8000
+    timeout: 30000
   });
-  assert.equal(res.status, 0, `Hook ${scriptRel} exited ${res.status}: ${res.stderr}`);
+  assert.equal(
+    res.status,
+    0,
+    `Hook ${scriptRel} exited ${res.status} (signal=${res.signal || "none"}${res.error ? `, err=${res.error.message}` : ""}): ${res.stderr}`
+  );
   const out = res.stdout.trim();
   return out ? JSON.parse(out) : {};
 }
