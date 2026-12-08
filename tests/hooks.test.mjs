@@ -212,8 +212,9 @@ test("hooks: multi-session anti-hijack, subagent recovery, idle wake-up guard, a
     withStore(sb.dataDir, (st) => assert.equal(st.getMeta("last_active_conv"), "conv-brand-new"));
 
     // Concurrent subagent startup must NOT corrupt prev_main_active_conv
+    const mainBase = Math.max(now, Date.now()) + 10_000;
     writeFakeTranscript(sb.agyDir, "conv-real-main", [
-      { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(now + 2000).toISOString(), content: "main work" }
+      { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(mainBase).toISOString(), content: "main work" }
     ]);
     runHookScript("src/hooks/pre-invocation.mjs", { conversation_id: "conv-real-main", cwd: sb.workDir }, sb.env);
     runHookScript("src/hooks/pre-invocation.mjs", { conversation_id: "conv-late-sub", cwd: sb.workDir }, sb.env);
@@ -224,7 +225,7 @@ test("hooks: multi-session anti-hijack, subagent recovery, idle wake-up guard, a
       assert.equal(st.resolveSessionWorkspace("conv-late-sub-2"), "");
     });
     writeFakeTranscript(sb.agyDir, "conv-late-sub-2", [
-      { step_index: 1, source: "SYSTEM", type: "SYSTEM_MESSAGE", created_at: new Date(now + 3000).toISOString(), content: "[Message] sender=conv-real-main recipient=conv-late-sub-2 run task" }
+      { step_index: 1, source: "SYSTEM", type: "SYSTEM_MESSAGE", created_at: new Date(mainBase + 1000).toISOString(), content: "[Message] sender=conv-real-main recipient=conv-late-sub-2 run task" }
     ]);
     runHookScript("src/hooks/pre-invocation.mjs", { conversation_id: "conv-late-sub-2", cwd: sb.workDir }, sb.env);
     withStore(sb.dataDir, (st) => {
@@ -327,8 +328,8 @@ test("hooks: multi-session anti-hijack, subagent recovery, idle wake-up guard, a
       assert.equal(st.getSessionModel("conv-sub-race"), "", "unverified SessionStart must not persist model");
     });
     writeFakeTranscript(sb.agyDir, "conv-sub-race", [
-      { step_index: 0, source: "SYSTEM_SDK", type: "SYSTEM_MESSAGE", created_at: new Date(now + 4000).toISOString(), content: "The following system message was injected by a SessionStart hook:\n[agy-pulse workspace] demo" },
-      { step_index: 1, source: "SYSTEM", type: "SYSTEM_MESSAGE", created_at: new Date(now + 4001).toISOString(), content: "[Message] sender=conv-real-main priority=MESSAGE_PRIORITY_HIGH content=check browser" }
+      { step_index: 0, source: "SYSTEM_SDK", type: "SYSTEM_MESSAGE", created_at: new Date(mainBase + 2000).toISOString(), content: "The following system message was injected by a SessionStart hook:\n[agy-pulse workspace] demo" },
+      { step_index: 1, source: "SYSTEM", type: "SYSTEM_MESSAGE", created_at: new Date(mainBase + 2001).toISOString(), content: "[Message] sender=conv-real-main priority=MESSAGE_PRIORITY_HIGH content=check browser" }
     ]);
     assert.deepEqual(
       runHookScript("src/hooks/pre-invocation.mjs", { conversationId: "conv-sub-race", invocationNum: 0, cwd: sb.workDir }, sb.env),
@@ -350,8 +351,8 @@ test("hooks: multi-session anti-hijack, subagent recovery, idle wake-up guard, a
 
     // Legacy poisoned v1.3.1 conv_role cache ({ role: 'main', verifiedWithTranscript: true }) must self-heal
     writeFakeTranscript(sb.agyDir, "conv-sub-legacy", [
-      { step_index: 0, source: "SYSTEM_SDK", type: "SYSTEM_MESSAGE", created_at: new Date(now + 5000).toISOString(), content: "[agy-pulse workspace] demo" },
-      { step_index: 1, source: "SYSTEM", type: "SYSTEM_MESSAGE", created_at: new Date(now + 5001).toISOString(), content: "[Message] sender=conv-real-main content=verify" }
+      { step_index: 0, source: "SYSTEM_SDK", type: "SYSTEM_MESSAGE", created_at: new Date(mainBase + 3000).toISOString(), content: "[agy-pulse workspace] demo" },
+      { step_index: 1, source: "SYSTEM", type: "SYSTEM_MESSAGE", created_at: new Date(mainBase + 3001).toISOString(), content: "[Message] sender=conv-real-main content=verify" }
     ]);
     withStore(sb.dataDir, (st) => {
       st.setMeta("conv_role:conv-sub-legacy", { role: "main", verifiedWithTranscript: true });

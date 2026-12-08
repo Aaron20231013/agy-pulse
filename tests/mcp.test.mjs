@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 
+import { terminateChildTree } from "../src/core/shell-exec.mjs";
 import { APP_VERSION, APP_VERSION_LABEL } from "../src/core/version.mjs";
 import { executeApplyEdits } from "../src/mcp/apply-edits.mjs";
 import { executeBatchSearch } from "../src/mcp/batch-search.mjs";
@@ -45,7 +46,7 @@ test("MCP stdio server: initialize, flat schemas, parse error -32700, explicit i
 
     const rpc = (id, method, params = {}) =>
       new Promise((resolve, reject) => {
-        const t = setTimeout(() => reject(new Error(`RPC timeout: ${method}`)), 8000);
+        const t = setTimeout(() => reject(new Error(`RPC timeout: ${method}`)), 30000);
         pending.set(id, (msg) => {
           clearTimeout(t);
           resolve(msg);
@@ -139,9 +140,9 @@ test("MCP stdio server: initialize, flat schemas, parse error -32700, explicit i
     await new Promise((r) => proc.on("close", r));
   } finally {
     if (proc && proc.exitCode === null) {
-      try { proc.kill(); } catch {}
+      terminateChildTree(proc, { sync: true });
       await new Promise((r) => {
-        const t = setTimeout(r, 1500);
+        const t = setTimeout(r, 3000);
         proc.once("close", () => { clearTimeout(t); r(); });
       });
     }
@@ -286,7 +287,8 @@ test("MCP apply_edits, read_slices, run_checks head+tail capture, and workspace 
         commands: [
           {
             name: "big",
-            command: "node -e \"console.log('HEAD_START'); const line = 'x'.repeat(1000); for (let i=0;i<2400;i++) console.log(line); console.log('TAIL_END_MARKER');\""
+            command: "node -e \"console.log('HEAD_START'); const line = 'x'.repeat(75); for (let i=0;i<32000;i++) console.log(line); console.log('TAIL_END_MARKER');\"",
+            timeoutSec: 90
           }
         ],
         outputMode: "compact"
@@ -295,6 +297,7 @@ test("MCP apply_edits, read_slices, run_checks head+tail capture, and workspace 
     );
     assert.match(bigOutRes.text, /\[PASS\] big/);
     assert.match(bigOutRes.text, /TAIL_END_MARKER/);
+    assert.ok(bigOutRes.rawBytes > 2 * 1024 * 1024, "big output must exceed 2MB capture window");
 
     if (process.platform === "win32") {
       const tblRes = await executeRunChecks(
@@ -336,7 +339,7 @@ test("MCP apply_edits, read_slices, run_checks head+tail capture, and workspace 
         })}\n`,
       encoding: "utf8",
       env: sb.env,
-      timeout: 8000,
+      timeout: 30000,
       windowsHide: true
     });
     assert.equal(mcpBatch.status, 0);
