@@ -31,6 +31,7 @@ $script:themeMode = if ($env:AGY_PULSE_THEME_MODE) { [string]$env:AGY_PULSE_THEM
 $script:locale = if ($env:AGY_PULSE_LOCALE -eq "zh") { "zh" } else { "en" }
 $script:lastCfgTicks = 0L
 $script:lastSessionsSig = ""
+$script:lastRenderKey = ""
 
 if (-not $bridgeUrl -or -not $bridgeToken) { exit 0 }
 if ($bridgeUrl -notmatch '^http://(?:127\.0\.0\.1|localhost|\[::1\]):\d+$') { exit 0 }
@@ -218,7 +219,7 @@ function Resolve-IsLight([string]$mode) {
 }
 
 function Format-Tok([double]$n) {
-  if ($n -ge 1000000) { return [string]::Format($inv, "{0:0.0}M", $n / 1000000.0) }
+  if ($n -ge 1000000) { return [string]::Format($inv, "{0:0.00}M", $n / 1000000.0) }
   if ($n -ge 1000) { return [string]::Format($inv, "{0:0.0}k", $n / 1000.0) }
   return [string][int][math]::Round($n)
 }
@@ -283,12 +284,19 @@ if (Test-Path $posPath) {
   } catch {}
 }
 
+$script:lastSavedLeft = $win.Left
+$script:lastSavedTop = $win.Top
+
 # Drag + Hover
 $win.Add_MouseLeftButtonDown({
   try {
     $win.DragMove()
-    New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
-    @{ left = $win.Left; top = $win.Top } | ConvertTo-Json | Set-Content -Path $posPath -Encoding UTF8
+    if ([math]::Abs($win.Left - $script:lastSavedLeft) -ge 0.5 -or [math]::Abs($win.Top - $script:lastSavedTop) -ge 0.5) {
+      $script:lastSavedLeft = $win.Left
+      $script:lastSavedTop = $win.Top
+      New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
+      @{ left = $win.Left; top = $win.Top } | ConvertTo-Json | Set-Content -Path $posPath -Encoding UTF8
+    }
   } catch {}
 })
 $win.Add_MouseEnter({
@@ -441,6 +449,47 @@ function Apply-Status($st) {
   }
   if ($st.themeMode) { $script:themeMode = [string]$st.themeMode }
   $isLight = Resolve-IsLight $script:themeMode
+  $zh = Is-Zh
+
+  $ctxText = Format-Tok ([double]$st.currentContextTokens)
+  $pct = [math]::Round([double]$st.usagePct)
+  $pctText = "$pct%"
+  $hitPct = [math]::Round([double]$st.weightedHitRate * 100)
+  $hitText = if ([int]$st.turnCount -gt 0) { "$hitPct%" } else { "--" }
+  $ttlText = if ([int]$st.turnCount -le 0) { if ($zh) { "待机" } else { "Idle" } } else { Format-Sec ([int]$st.ttlRemainingSec) }
+  $titleText = if ($st.workspaceName -and $st.title) { "$($st.workspaceName) / $($st.title)" } elseif ($st.title) { [string]$st.title } elseif ($st.workspaceName) { [string]$st.workspaceName } else { "agy-pulse" }
+  $spentUsd = if ($st.cost) { [double]$st.cost.spentUsd } else { 0.0 }
+  $savedUsd = if ($st.cost) { [double]$st.cost.savedTotalUsd } else { 0.0 }
+  $costText = "≈ $(Format-Usd $spentUsd)"
+  $turnText = if ([int]$st.turnCount -gt 0) {
+    if ($zh) { "命中 $(Format-Tok ([double]$st.lastTurnCachedTokens)) / +$(Format-Tok ([double]$st.lastTurnUncachedTokens))" }
+    else { "Hit $(Format-Tok ([double]$st.lastTurnCachedTokens)) / +$(Format-Tok ([double]$st.lastTurnUncachedTokens))" }
+  } else {
+    if ($zh) { "等待对话数据" } else { "Waiting for turns" }
+  }
+  $savedRaw = if ($savedUsd -gt 0) { Format-Usd $savedUsd } else { Format-Tok ([double]$st.savings.session.estSavedTokens) }
+  $savedText = if ($zh) { "省 $savedRaw" } else { "Saved $savedRaw" }
+
+  $isCold = ([int]$st.turnCount -le 0) -or ($st.ttlStatus -eq "expired") -or ($st.ttlStatus -eq "cold")
+  $hasSample = if ($null -ne $st.hasCacheSample) { [bool]$st.hasCacheSample } else { [int]$st.turnCount -gt 0 }
+  $effHit = [math]::Max([double]$st.weightedHitRate, [double]$st.weightedPrefixReuseRate)
+  $hitToneKey = if ($st.hitTone) { [string]$st.hitTone } elseif ([int]$st.turnCount -le 0 -or -not $hasSample -or $effHit -lt 0.7) { "muted" } elseif ($effHit -lt 0.85) { "amber" } else { "jade" }
+  $rawDotTone = if ($null -ne $st.dotTone) { [string]$st.dotTone } elseif ($st.watermark -eq "critical") { "critical" } elseif ($st.watermark -eq "warn" -or $st.ttlStatus -eq "expiring") { "warn" } elseif ($isCold) { "muted" } else { "" }
+  $dotToneKey = if ($rawDotTone -eq "critical") { "high" } elseif ($rawDotTone -eq "warn") { "amber" } elseif ($rawDotTone -eq "muted") { "muted" } else { "jade" }
+
+  $sessList = if ($st.recentSessions -and $st.recentSessions.Count -ge 2) { @($st.recentSessions | Select-Object -First 3) } else { @() }
+  $sigParts = @($zh, [string]$st.conversationId)
+  foreach ($rs in $sessList) { $sigParts += "$([string]$rs.conversationId):$([math]::Round([double]$rs.usagePct)):$([string]$rs.title):$([string]$rs.workspaceName)" }
+  $sig = $sigParts -join "|"
+
+  $renderKey = (@(
+    $isLight, $script:locale, $script:hostOnly, $script:autoLaunch, $(if ($menu.IsOpen) { 1 } else { 0 }),
+    [string]$st.conversationId, [string]$st.watermark, [string]$st.ttlStatus, $hitToneKey, $dotToneKey,
+    $ctxText, $pctText, $hitText, $ttlText, $titleText, $costText, $turnText, $savedText, $sig
+  ) -join "`t")
+  if ($renderKey -eq $script:lastRenderKey) { return }
+  $script:lastRenderKey = $renderKey
+
   $card.Background = if ($isLight) { $brushLightBg } else { $brushDarkBg }
   $card.BorderBrush = if ($isLight) { $brushLightBorder } else { $brushDarkBorder }
   $pctPill.Background = if ($isLight) { $brushLightPill } else { $brushDarkPill }
@@ -451,25 +500,16 @@ function Apply-Status($st) {
   $txtTitle.Foreground = if ($isLight) { $brushLightText } else { $brushDarkText }
   $txtTurn.Foreground = if ($isLight) { $brushLightSub } else { $brushDarkSub }
   $txtCost.Foreground = if ($isLight) { $brushLightSub } else { $brushDarkSub }
-  $zh = Is-Zh
 
-  $txtCtx.Text = Format-Tok ([double]$st.currentContextTokens)
-  $pct = [math]::Round([double]$st.usagePct)
-  $txtPct.Text = "$pct%"
-  $hitPct = [math]::Round([double]$st.weightedHitRate * 100)
-  $txtHit.Text = if ([int]$st.turnCount -gt 0) { "$hitPct%" } else { "--" }
-  $txtTtl.Text = if ([int]$st.turnCount -le 0) { if ($zh) { "待机" } else { "Idle" } } else { Format-Sec ([int]$st.ttlRemainingSec) }
-  $txtTitle.Text = if ($st.workspaceName -and $st.title) { "$($st.workspaceName) / $($st.title)" } elseif ($st.title) { [string]$st.title } elseif ($st.workspaceName) { [string]$st.workspaceName } else { "agy-pulse" }
-  $spentUsd = if ($st.cost) { [double]$st.cost.spentUsd } else { 0.0 }
-  $savedUsd = if ($st.cost) { [double]$st.cost.savedTotalUsd } else { 0.0 }
-  $txtCost.Text = "≈ $(Format-Usd $spentUsd)"
+  $txtCtx.Text = $ctxText
+  $txtPct.Text = $pctText
+  $txtHit.Text = $hitText
+  $txtTtl.Text = $ttlText
+  $txtTitle.Text = $titleText
+  $txtCost.Text = $costText
 
-  $sessList = if ($st.recentSessions -and $st.recentSessions.Count -ge 2) { @($st.recentSessions | Select-Object -First 3) } else { @() }
   if (-not $menu.IsOpen) {
     $miSessions.Header = if ($zh) { "切换活跃会话" } else { "Switch session" }
-    $sigParts = @($zh, [string]$st.conversationId)
-    foreach ($rs in $sessList) { $sigParts += "$([string]$rs.conversationId):$([math]::Round([double]$rs.usagePct)):$([string]$rs.title):$([string]$rs.workspaceName)" }
-    $sig = $sigParts -join "|"
     if ($sig -ne $script:lastSessionsSig) {
       $script:lastSessionsSig = $sig
       $miSessions.Items.Clear()
@@ -500,14 +540,8 @@ function Apply-Status($st) {
   }
 
   $barFill.Width = if ($pct -le 0) { 0 } else { [math]::Max(4, [math]::Min(260, 260 * ($pct / 100.0))) }
-  $txtTurn.Text = if ([int]$st.turnCount -gt 0) {
-    if ($zh) { "命中 $(Format-Tok ([double]$st.lastTurnCachedTokens)) / +$(Format-Tok ([double]$st.lastTurnUncachedTokens))" }
-    else { "Hit $(Format-Tok ([double]$st.lastTurnCachedTokens)) / +$(Format-Tok ([double]$st.lastTurnUncachedTokens))" }
-  } else {
-    if ($zh) { "等待对话数据" } else { "Waiting for turns" }
-  }
-  $savedText = if ($savedUsd -gt 0) { Format-Usd $savedUsd } else { Format-Tok ([double]$st.savings.session.estSavedTokens) }
-  $txtSaved.Text = if ($zh) { "省 $savedText" } else { "Saved $savedText" }
+  $txtTurn.Text = $turnText
+  $txtSaved.Text = $savedText
 
   $jadeInk = if ($isLight) { $brushJadeLight } else { $brushJade }
   $amberInk = if ($isLight) { $brushAmberLight } else { $brushAmber }
@@ -517,13 +551,11 @@ function Apply-Status($st) {
   $amberSoft = if ($isLight) { $brushAmberSoftLight } else { $brushAmberSoft }
   $mutedSoft = if ($isLight) { $brushMutedSoftLight } else { $brushMutedSoft }
 
-  $isCold = ([int]$st.turnCount -le 0) -or ($st.ttlStatus -eq "expired") -or ($st.ttlStatus -eq "cold")
-  $hasSample = if ($null -ne $st.hasCacheSample) { [bool]$st.hasCacheSample } else { [int]$st.turnCount -gt 0 }
   $wmBrush = if ($st.watermark -eq "critical") { $highInk } elseif ($st.watermark -eq "warn") { $amberInk } else { $jadeInk }
-  $dot.Fill = if ($st.watermark -eq "critical") { $highInk } elseif ($st.watermark -eq "warn" -or $st.ttlStatus -eq "expiring") { $amberInk } elseif ($isCold) { $mutedInk } else { $jadeInk }
+  $dot.Fill = if ($dotToneKey -eq "high") { $highInk } elseif ($dotToneKey -eq "amber") { $amberInk } elseif ($dotToneKey -eq "muted") { $mutedInk } else { $jadeInk }
   $barFill.Background = $wmBrush
   $txtSaved.Foreground = $jadeInk
-  $txtHit.Foreground = if ([int]$st.turnCount -le 0 -or -not $hasSample -or [double]$st.weightedHitRate -lt 0.7) { $mutedInk } elseif ([double]$st.weightedHitRate -lt 0.85) { $amberInk } else { $jadeInk }
+  $txtHit.Foreground = if ($hitToneKey -eq "jade") { $jadeInk } elseif ($hitToneKey -eq "amber") { $amberInk } else { $mutedInk }
   if ($isCold) {
     $txtTtl.Foreground = $mutedInk
     $ttlPill.Background = $mutedSoft
@@ -598,9 +630,15 @@ $refreshBlock = {
       $card.CornerRadius = "17"
       $win.Visibility = "Hidden"
     }
+    if ($timer.Interval.TotalMilliseconds -ne 5000) {
+      $timer.Interval = [TimeSpan]::FromMilliseconds(5000)
+    }
     return
   }
   if ($win.Visibility -ne "Visible") { $win.Visibility = "Visible" }
+  if ($timer.Interval.TotalMilliseconds -ne 1500) {
+    $timer.Interval = [TimeSpan]::FromMilliseconds(1500)
+  }
   try {
     $resp = $http.GetStringAsync("$bridgeUrl/api/status").GetAwaiter().GetResult()
     $st = Parse-Json $resp

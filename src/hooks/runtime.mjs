@@ -1,9 +1,15 @@
 import { fileURLToPath } from "node:url";
+import { logDiag } from "../core/diag-log.mjs";
+import { getFileStamp } from "../core/fs-utils.mjs";
+import { normalizeUserPath } from "../core/security.mjs";
+import { findTranscriptForConversation } from "../core/transcript-io.mjs";
+import { inspectTranscriptReadState } from "../core/transcript-state.mjs";
 
 export function readHookStdin(maxBytes = 2 * 1024 * 1024, timeoutMs = 1500) {
   return new Promise((resolve) => {
     const chunks = [];
     let total = 0;
+    let truncated = false;
     let settled = false;
     const finish = () => {
       if (settled) return;
@@ -12,6 +18,9 @@ export function readHookStdin(maxBytes = 2 * 1024 * 1024, timeoutMs = 1500) {
       process.stdin.off("data", onData);
       process.stdin.off("end", finish);
       process.stdin.off("error", finish);
+      if (truncated) {
+        logDiag("hook", "stdin_truncated", { maxBytes }, { level: "warn" });
+      }
       const text = Buffer.concat(chunks).toString("utf8").trim();
       if (!text) return resolve({});
       try {
@@ -22,10 +31,18 @@ export function readHookStdin(maxBytes = 2 * 1024 * 1024, timeoutMs = 1500) {
       }
     };
     const onData = (buf) => {
-      if (total >= maxBytes) return;
-      const take = total + buf.length > maxBytes ? buf.subarray(0, maxBytes - total) : buf;
-      chunks.push(take);
-      total += take.length;
+      if (total >= maxBytes) {
+        truncated = true;
+        return;
+      }
+      if (total + buf.length > maxBytes) {
+        truncated = true;
+        chunks.push(buf.subarray(0, maxBytes - total));
+        total = maxBytes;
+        return;
+      }
+      chunks.push(buf);
+      total += buf.length;
     };
     const timer = setTimeout(() => {
       try {
@@ -80,13 +97,16 @@ export function resolveHookContext(payload = {}) {
       process.env.ANTIGRAVITY_PARENT_CONVERSATION_ID ||
       ""
   ).trim();
-  const agentRole = String(p.agent_role || p.agentRole || common.agentRole || "").trim().toLowerCase();
+  const agentRole = String(
+    p.agent_role || p.agentRole || common.agentRole || common.agent_role || ""
+  ).trim().toLowerCase();
   const isSubagent = Boolean(
     subagentId ||
       parentConversationId ||
       p.isSubagent === true ||
       p.is_subagent === true ||
       common.isSubagent === true ||
+      common.is_subagent === true ||
       (agentRole && agentRole !== "main" && agentRole !== "default" && agentRole !== "planner")
   );
 
@@ -143,6 +163,54 @@ export function resolveHookContext(payload = {}) {
     isBridge,
     raw: p
   };
+}
+
+export function syncTranscriptToStore(ctx, store, { config = null, force = false, transcriptPath = "" } = {}) {
+  let latestContextTokens = store.getSessionContextTokens(ctx.sessionId);
+  if (!ctx.conversationId) return { latestContextTokens, transcriptPath: "", state: null };
+  let resolvedPath = transcriptPath;
+  if (!resolvedPath) {
+    const found = findTranscriptForConversation(ctx.conversationId, { exactOnly: true });
+    if (!found) return { latestContextTokens, transcriptPath: "", state: null };
+    resolvedPath = found.transcriptPath;
+  }
+
+  const stamp = getFileStamp(resolvedPath);
+  const syncKey = `transcript_sync:${ctx.sessionId}`;
+  if (!force && stamp) {
+    const prevStamp = String(store.getMeta(syncKey, "") || "");
+    if (prevStamp === stamp) {
+      return { latestContextTokens, transcriptPath: resolvedPath, state: null };
+    }
+  }
+
+  const state = inspectTranscriptReadState(resolvedPath);
+  if (state.latestContextTokens > 0) {
+    latestContextTokens = state.latestContextTokens;
+    store.setSessionContextTokens(ctx.sessionId, latestContextTokens);
+  }
+  if (state.lastModel) {
+    store.setSessionModel(ctx.sessionId, state.lastModel);
+  }
+  if (state.compactionStep >= 0) {
+    const seenKey = `compaction_step:${ctx.sessionId}`;
+    const seen = Number(store.getMeta(seenKey, -1));
+    if (state.compactionStep > seen) {
+      store.invalidateSessionReads(ctx.sessionId, { clearSnapshots: true });
+      store.setMeta(seenKey, state.compactionStep);
+      logDiag("hook", "compaction_cache_reset", { sessionId: ctx.sessionId, step: state.compactionStep }, { config });
+    }
+  }
+  for (const failed of state.failedEdits) {
+    const p = typeof failed === "string" ? failed : failed?.path;
+    const failedAtMs = typeof failed === "object" ? Number(failed?.failedAtMs || 0) : 0;
+    const abs = normalizeUserPath(p, ctx.cwd);
+    if (abs) store.unlockFileReadForFailedEdit(ctx.sessionId, abs, failedAtMs);
+  }
+  if (stamp) {
+    store.setMeta(syncKey, stamp);
+  }
+  return { latestContextTokens, transcriptPath: resolvedPath, state };
 }
 
 export function maybePruneDaily(store) {

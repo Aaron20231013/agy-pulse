@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "agy-pulse",
   "displayName": "agy-pulse",
-  "version": "1.2.1",
+  "version": "1.3.0",
   "description": "Zero-dependency KV-Cache guard, batched MCP toolkit, and native frosted-glass Dynamic Island monitor for Google Antigravity. / 面向 Google Antigravity 的零依赖 KV-Cache 护栏、精简批处理 MCP 工具与原生毛玻璃灵动岛上下文监控面板。",
   "license": "MIT",
   "keywords": [

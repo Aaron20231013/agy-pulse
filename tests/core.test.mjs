@@ -1,0 +1,406 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+
+import { compactCliOutput, detectUnboundedFileDump, shouldFilterCommand } from "../src/core/cli-rules.mjs";
+import { getEffectiveConfig, resolveEffectiveLocale, updateConfigFile } from "../src/core/config.mjs";
+import { logDiag } from "../src/core/diag-log.mjs";
+import { createLruCache, isPathInsideDir, resolveRealPathWithAncestors, writeFileAtomicSync } from "../src/core/fs-utils.mjs";
+import { buildOutline, getOrBuildCachedOutline } from "../src/core/outline.mjs";
+import { clipUtf8, detectSensitiveFile, isSafeConversationId, redactSecrets } from "../src/core/security.mjs";
+import { normalizePathKey } from "../src/core/state-db.mjs";
+import { detectSubagentFromTranscriptHead, readConversationMeta } from "../src/core/summary-meta.mjs";
+import { buildCompactUnifiedDiff } from "../src/core/text-diff.mjs";
+import { APP_VERSION_LABEL } from "../src/core/version.mjs";
+import { makeSandbox, readDiagLogs, seedSummariesDb, withStore, writeFakeTranscript } from "./helpers.mjs";
+
+test("config defaults, env override, atomic updateConfigFile, and locale resolution", () => {
+  const sb = makeSandbox("agy-core-cfg-");
+  try {
+    const def = getEffectiveConfig(sb.env);
+    assert.equal(def.themeMode, "dark");
+    assert.equal(def.cacheTtlSec, null);
+    assert.equal(def.islandAutoLaunch, true);
+
+    const updated = updateConfigFile({ themeMode: "light", cacheTtlSec: 420 }, sb.env);
+    assert.equal(updated.themeMode, "light");
+    assert.equal(updated.cacheTtlSec, 420);
+
+    const overridden = getEffectiveConfig({
+      ...sb.env,
+      AGY_PULSE_THEME_MODE: "dark",
+      AGY_PULSE_CACHE_TTL_SEC: "auto",
+      AGY_PULSE_LOCALE: "zh"
+    });
+    assert.equal(overridden.themeMode, "dark");
+    assert.equal(overridden.cacheTtlSec, null);
+    assert.equal(overridden.locale, "zh");
+    assert.equal(resolveEffectiveLocale("en", {}), "en");
+    assert.equal(resolveEffectiveLocale("zh", {}), "zh");
+    assert.equal(resolveEffectiveLocale("auto", { LANG: "zh_CN.UTF-8" }), "zh");
+    assert.equal(resolveEffectiveLocale("auto", { LANG: "en_US.UTF-8" }), "en");
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("fs-utils: true LRU eviction, ancestor realpath, path containment, and atomic write", () => {
+  const sb = makeSandbox("agy-core-fs-");
+  try {
+    const lru = createLruCache(2);
+    lru.set("a", 1);
+    lru.set("b", 2);
+    assert.equal(lru.get("a"), 1); // touches "a" so "b" is now oldest
+    lru.set("c", 3);
+    assert.equal(lru.has("a"), true);
+    assert.equal(lru.has("b"), false);
+    assert.equal(lru.has("c"), true);
+
+    const target = path.join(sb.workDir, "atomic.txt");
+    writeFileAtomicSync(target, "hello atomic\n", { mode: 0o600 });
+    assert.equal(fs.readFileSync(target, "utf8"), "hello atomic\n");
+    assert.equal(isPathInsideDir(sb.workDir, target), true);
+    assert.equal(isPathInsideDir(sb.workDir, path.join(sb.root, "outside.txt")), false);
+
+    const missingChild = path.join(sb.workDir, "nested", "new-file.txt");
+    assert.ok(resolveRealPathWithAncestors(missingChild).endsWith(path.join("nested", "new-file.txt")));
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("security & diag-log: secret redaction before clipping, sensitive files, and symlink ancestor protection", () => {
+  const sb = makeSandbox("agy-core-sec-");
+  try {
+    const raw =
+      "Authorization: Bearer supersecret_token_1234567890 ghp_abcdefghijklmnopqrstuvwxyz123456 postgres://admin:pass1234@db.local/app";
+    const res = redactSecrets(raw);
+    assert.equal(res.count, 3);
+    assert.doesNotMatch(res.text, /supersecret_token/);
+    assert.doesNotMatch(res.text, /ghp_abcdef/);
+    assert.doesNotMatch(res.text, /pass1234/);
+    assert.match(res.text, /\[REDACTED\]/);
+
+    const jwtSample =
+      "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+    assert.match(redactSecrets(`tok=${jwtSample} aws=ASIAIOSFODNN7EXAMPLE`).text, /\[REDACTED\].*\[REDACTED\]/);
+
+    assert.equal(detectSensitiveFile("/repo/.env.production").sensitive, true);
+    assert.equal(detectSensitiveFile("/repo/.env.example").sensitive, false);
+    assert.equal(detectSensitiveFile("/Users/me/.ssh/id_ed25519").sensitive, true);
+    assert.equal(detectSensitiveFile(path.join(sb.workDir, ".env::$DATA")).sensitive, true);
+    assert.equal(detectSensitiveFile(path.join(sb.workDir, ".env.")).sensitive, true);
+    assert.equal(detectSensitiveFile(path.join(sb.workDir, ".envrc")).sensitive, true);
+    assert.equal(detectSensitiveFile(path.join(sb.workDir, "prod.env")).sensitive, true);
+    assert.equal(isSafeConversationId("../escape"), false);
+    assert.equal(isSafeConversationId("conv-valid_123"), true);
+
+    const clippedCn = clipUtf8("中文测试".repeat(300), 120, "...");
+    assert.ok(Buffer.byteLength(clippedCn, "utf8") <= 120);
+    assert.ok(!clippedCn.includes("\uFFFD"));
+
+    // Symlink to .ssh directory: even a non-existent child path through the symlink must be caught
+    const fakeSsh = path.join(sb.root, ".ssh");
+    fs.mkdirSync(fakeSsh, { recursive: true });
+    const linkDir = path.join(sb.workDir, "link_ssh");
+    let symlinkCreated = false;
+    try {
+      fs.symlinkSync(fakeSsh, linkDir);
+      symlinkCreated = true;
+    } catch {}
+    if (symlinkCreated) {
+      assert.equal(
+        detectSensitiveFile(path.join(linkDir, "brand_new_file.txt"), sb.workDir).sensitive,
+        true,
+        "symlink ancestor resolving into .ssh must be detected as sensitive even for non-existent leaf"
+      );
+    }
+
+    // diag-log must redact long PEM blocks BEFORE clipping to 240 chars so no key body leaks
+    const longPem = `-----BEGIN PRIVATE KEY-----\n${"SECRETKEYBODYLINE1234567890\n".repeat(15)}-----END PRIVATE KEY-----`;
+    logDiag("test", "pem_check", { detail: longPem }, { dataDir: sb.dataDir, env: sb.env });
+    const rows = readDiagLogs(sb.dataDir);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].ver, APP_VERSION_LABEL);
+    assert.doesNotMatch(rows[0].detail, /SECRETKEYBODYLINE/);
+    assert.match(rows[0].detail, /\[REDACTED\]/);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("state-db: reads, snapshots, per-file savings budget, WAL/user_version, nested cwd attribution, and prune", () => {
+  const sb = makeSandbox("agy-core-db-");
+  try {
+    withStore(sb.dataDir, (store) => {
+      assert.equal(store.db.prepare("PRAGMA wal_autocheckpoint").get().wal_autocheckpoint, 200);
+      assert.equal(store.db.prepare("PRAGMA user_version").get().user_version, 2);
+
+      const realFile = path.join(sb.workDir, "sample.mjs");
+      fs.writeFileSync(realFile, "export const x = 1;\n", "utf8");
+      const linkFile = path.join(sb.workDir, "sample-link.mjs");
+      let symlinkCreated = false;
+      try {
+        fs.symlinkSync(realFile, linkFile);
+        symlinkCreated = true;
+      } catch {}
+      if (symlinkCreated && process.platform === "darwin") {
+        assert.equal(normalizePathKey(realFile), normalizePathKey(linkFile));
+      }
+
+      assert.equal(store.bumpSessionTurnSeq("conv-1"), 1);
+      assert.equal(store.bumpSessionTurnSeq("conv-1"), 2);
+
+      store.upsertFileRead({
+        sessionId: "conv-1",
+        absPath: realFile,
+        mtimeMs: 12345,
+        fileSize: 5000,
+        isFull: true,
+        readBytes: 5000,
+        turnSeq: 1,
+        contextTokens: 20000
+      });
+      assert.ok(store.getFileRead("conv-1", realFile));
+      assert.equal(store.getFileRead("conv-1", realFile, "sub-a"), null);
+
+      store.upsertSnapshot({
+        sessionId: "conv-u",
+        absPath: realFile,
+        mtimeMs: 1,
+        fileSize: 100,
+        sha256: "abc",
+        content: "old",
+        fullReadSeq: 1
+      });
+      store.unlockFileReadForFailedEdit("conv-u", realFile);
+      assert.equal(store.getSnapshot("conv-u", realFile), null);
+
+      store.recordSaving({
+        sessionId: "conv-1",
+        kind: "cli_filter",
+        tool: "git-diff",
+        rawBytes: 40000,
+        returnedBytes: 4000
+      });
+      const sav = store.getSavingsSummary("conv-1");
+      assert.equal(sav.session.savedBytes, 36000);
+      assert.equal(sav.session.estSavedTokens, 9000);
+      assert.equal(sav.session.byKind.cli_filter.count, 1);
+
+      // Empty model must normalize to "unknown" (PowerShell 5.1 JSON compatibility)
+      store.recordSaving({
+        sessionId: "conv-empty-model",
+        kind: "mcp_run_checks",
+        tool: "run_checks",
+        rawBytes: 4000,
+        returnedBytes: 1000,
+        model: ""
+      });
+      const emptyModelSummary = store.getSavingsSummary("conv-empty-model");
+      assert.equal(Object.prototype.hasOwnProperty.call(emptyModelSummary.lifetime.byModel, ""), false);
+      assert.ok(emptyModelSummary.lifetime.byModel.unknown);
+
+      // 24h dedup + stale refresh on setSessionModel
+      store.setSessionModel("conv-dedup-meta", "gemini-4-neon");
+      const backdatedRecent = Date.now() - 60_000;
+      store.db.prepare("UPDATE meta SET updated_at_ms = ? WHERE key = ?").run(backdatedRecent, "model:conv-dedup-meta");
+      store.setSessionModel("conv-dedup-meta", "gemini-4-neon");
+      assert.equal(store.getTimedMeta("model:conv-dedup-meta").updatedAtMs, backdatedRecent);
+      const backdatedStale = Date.now() - 25 * 3600 * 1000;
+      store.db.prepare("UPDATE meta SET updated_at_ms = ? WHERE key = ?").run(backdatedStale, "model:conv-dedup-meta");
+      store.setSessionModel("conv-dedup-meta", "gemini-4-neon");
+      assert.ok(store.getTimedMeta("model:conv-dedup-meta").updatedAtMs > backdatedStale + 1000);
+
+      // Per-file read-slice savings budget deducts follow-up slices and resets after /compact
+      const targetFile = path.join(sb.workDir, "cache-analyzer.mjs");
+      store.setSessionModel("conv-budget", "gemini-4-neon-xhigh");
+      store.recordFileReadSaving({
+        sessionId: "conv-budget",
+        kind: "read_head_cap",
+        tool: "read_file",
+        filePath: targetFile,
+        fileSize: 30000,
+        returnedBytes: 9000
+      });
+      assert.equal(store.getSavingsSummary("conv-budget").session.savedBytes, 21000);
+      store.recordFileReadSaving({
+        sessionId: "conv-budget",
+        kind: "mcp_read_slices",
+        tool: "read_slices",
+        filePath: targetFile,
+        fileSize: 30000,
+        returnedBytes: 10000
+      });
+      assert.equal(store.getSavingsSummary("conv-budget").session.savedBytes, 11000);
+      store.recordFileReadSaving({
+        sessionId: "conv-budget",
+        kind: "mcp_read_slices",
+        tool: "read_slices",
+        filePath: targetFile,
+        fileSize: 30000,
+        returnedBytes: 13000
+      });
+      assert.equal(store.getSavingsSummary("conv-budget").session.savedBytes, 0);
+      assert.equal(store.getSavingsSummary("conv-budget").session.eventCount, 0);
+      assert.equal(store.getSessionSavingEvents("conv-budget").length, 0);
+      store.recordFileReadSaving({
+        sessionId: "conv-budget",
+        kind: "mcp_read_slices",
+        tool: "read_slices",
+        filePath: targetFile,
+        fileSize: 30000,
+        returnedBytes: 2000
+      });
+      assert.equal(store.getSavingsSummary("conv-budget").session.savedBytes, 0);
+      store.invalidateSessionReads("conv-budget");
+      store.recordFileReadSaving({
+        sessionId: "conv-budget",
+        kind: "mcp_read_slices",
+        tool: "read_slices",
+        filePath: targetFile,
+        fileSize: 30000,
+        returnedBytes: 4000
+      });
+      assert.equal(store.getSavingsSummary("conv-budget").session.savedBytes, 26000);
+
+      // Nested workspace attribution prefers more specific child workspace; root "/" ignored
+      const monoRoot = path.join(sb.root, "mono");
+      const monoPkg = path.join(monoRoot, "pkg-a");
+      fs.mkdirSync(monoPkg, { recursive: true });
+      store.rememberSessionWorkspace("conv-mono-parent", monoRoot);
+      store.rememberSessionWorkspace("conv-mono-child", monoPkg);
+      assert.equal(store.findSessionForCwd(monoPkg, { preferredSessionId: "conv-mono-parent" }), "conv-mono-child");
+      assert.equal(
+        store.findSessionForCwd(path.join(monoPkg, "sub"), { preferredSessionId: "conv-mono-parent" }),
+        "conv-mono-child"
+      );
+      store.rememberSessionWorkspace("conv-root-bad", path.parse(monoRoot).root);
+      assert.equal(store.resolveSessionWorkspace("conv-root-bad"), "");
+
+      store.setMeta("island_manual_conv", "conv-1");
+      store.pruneStale(1, 7);
+      assert.equal(store.getMeta("island_manual_conv"), "conv-1");
+    });
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("outline extractor, sensitive outline cache skip, and compact unified diff", () => {
+  const sb = makeSandbox("agy-core-outline-");
+  try {
+    const code = [
+      "export class Engine {",
+      "  run(x) {",
+      "    return x + 1;",
+      "  }",
+      "}",
+      "export async function startServer() {",
+      "  return true;",
+      "}"
+    ].join("\n");
+    const outline = buildOutline(code, "engine.mjs");
+    assert.match(outline, /\[class\] Engine/);
+    assert.match(outline, /\[fn\] startServer/);
+
+    // Tightened JSON key outline captures top-level keys without deeply nested noise
+    const jsonSample = JSON.stringify({ name: "pkg", scripts: { deep: { leaf: 1 } } }, null, 2);
+    const jsonOutline = buildOutline(jsonSample, "package.json");
+    assert.match(jsonOutline, /"name"/);
+    assert.match(jsonOutline, /"scripts"/);
+    assert.doesNotMatch(jsonOutline, /"leaf"/);
+
+    // Sensitive file outline must NOT be persisted into outline_cache
+    const secretFile = path.join(sb.workDir, ".env.custom");
+    fs.writeFileSync(secretFile, "export const tok = 'ghp_abcdefghijklmnopqrstuvwxyz123456';\n", "utf8");
+    const st = fs.statSync(secretFile);
+    withStore(sb.dataDir, (store) => {
+      const out = getOrBuildCachedOutline(store, secretFile, st, { outlineDb: true, secretRedaction: true }, { sensitive: true });
+      assert.doesNotMatch(out, /ghp_abcdef/);
+      assert.equal(store.getCachedOutline(secretFile, st.mtimeMs, st.size), null);
+    });
+
+    const oldText = Array.from({ length: 40 }, (_, i) => `const line${i} = ${i};`).join("\n");
+    const newText = oldText.replace("const line20 = 20;", "const line20 = 2000;");
+    const diff = buildCompactUnifiedDiff(oldText, newText, { label: "sample.js" });
+    assert.equal(diff.changed, true);
+    assert.equal(diff.truncated, false);
+    assert.match(diff.diff, /-const line20 = 20;/);
+    assert.match(diff.diff, /\+const line20 = 2000;/);
+
+    const multiNew = newText.replace("const line35 = 35;", "const line35 = 3500;");
+    const multiDiff = buildCompactUnifiedDiff(oldText, multiNew, { contextLines: 2, label: "multi.js" });
+    assert.equal(multiDiff.changed, true);
+    assert.match(multiDiff.diff, / const line21 = 21;\n const line22 = 22;/);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("cli-rules identifies filterable commands, compacts diffs/45-line tail, and expands tilde in cat guard", () => {
+  assert.equal(shouldFilterCommand("git diff").match, true);
+  assert.equal(shouldFilterCommand("git diff -- src/app.js").match, false);
+  assert.equal(shouldFilterCommand("npm test").match, true);
+  assert.equal(shouldFilterCommand("git diff | head -n 20").match, false);
+  assert.equal(shouldFilterCommand("echo hello > out.txt").match, false);
+
+  const bigDiff =
+    "diff --git a/src/a.js b/src/a.js\n@@ -1,5 +1,5 @@\n" +
+    Array.from({ length: 500 }, (_, i) => `+const v${i} = "${"x".repeat(40)}";`).join("\n");
+  const compacted = compactCliOutput(bigDiff, { rule: "git-diff", maxBytes: 4000 });
+  assert.equal(compacted.compacted, true);
+  assert.ok(compacted.returnedBytes <= 4000);
+  assert.match(compacted.text, /src\/a\.js/);
+
+  const lines45 = Array.from({ length: 45 }, (_, i) => `line-${i + 1}-${"x".repeat(70)}`).join("\n");
+  const compacted45 = compactCliOutput(lines45, { rule: "git-log", maxBytes: 3200 });
+  assert.equal(compacted45.compacted, true);
+  assert.match(compacted45.text, /line-45-/);
+
+  assert.ok(detectUnboundedFileDump("cat big.js", "/tmp"));
+  assert.equal(detectUnboundedFileDump('cat "my big file.js"', "/tmp")?.rawTarget, "my big file.js");
+  assert.ok(detectUnboundedFileDump("Get-Content big.js", "/tmp"));
+  assert.equal(detectUnboundedFileDump("cat big.js | head -n 50", "/tmp"), null);
+  assert.equal(detectUnboundedFileDump("Get-Content big.js -TotalCount 20", "/tmp"), null);
+  const tildeDump = detectUnboundedFileDump("cat ~/.ssh/id_rsa", "/tmp");
+  assert.ok(tildeDump);
+  assert.equal(detectSensitiveFile(tildeDump.resolvedPath).sensitive, true);
+});
+
+test("summary-meta parses pbtxt octal UTF-8, Emoji pairs, JSON workspace_uris, and >18KB subagent heads", () => {
+  const sb = makeSandbox("agy-core-meta-");
+  try {
+    const annDir = path.join(sb.agyDir, "annotations");
+    fs.mkdirSync(annDir, { recursive: true });
+    fs.writeFileSync(path.join(annDir, "conv-octal.pbtxt"), 'title:"\\346\\265\\213\\350\\257\\225标题"\n', "utf8");
+    assert.equal(readConversationMeta("conv-octal", { env: sb.env, dataDir: sb.dataDir }).title, "测试标题");
+
+    fs.writeFileSync(path.join(annDir, "conv-emoji.pbtxt"), 'title: "🚀 发布检查"\n', "utf8");
+    assert.equal(readConversationMeta("conv-emoji", { env: sb.env, dataDir: sb.dataDir }).title, "🚀 发布检查");
+
+    seedSummariesDb(sb.agyDir, [
+      { id: "conv-json-ws", title: "Test Session", workspaceUris: JSON.stringify(["file:///tmp/project-alpha"]) }
+    ]);
+    const meta = readConversationMeta("conv-json-ws", { env: sb.env, dataDir: sb.dataDir });
+    assert.equal(meta.workspaceName, "project-alpha");
+    assert.equal(meta.title, "Test Session");
+
+    const hugeSubPrompt = "x".repeat(20_000);
+    const subPath = writeFakeTranscript(sb.agyDir, "conv-sub-huge", [
+      {
+        step_index: 1,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        created_at: new Date().toISOString(),
+        content: `[Message] sender=conv-main-pin recipient=conv-sub-huge ${hugeSubPrompt}`
+      }
+    ]);
+    const headDet = detectSubagentFromTranscriptHead(subPath, { env: sb.env, dataDir: sb.dataDir });
+    assert.equal(headDet.isSubagent, true);
+    assert.equal(headDet.parentConversationId, "conv-main-pin");
+  } finally {
+    sb.cleanup();
+  }
+});

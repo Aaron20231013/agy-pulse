@@ -1,0 +1,409 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import test from "node:test";
+
+import {
+  analyzeTranscriptCache,
+  computeDisplayHitTone,
+  computeDotTone,
+  computeTranscriptCost,
+  createEmptyAnalysis,
+  inspectTranscriptReadState,
+  summarizeConversationBrief
+} from "../src/core/cache-analyzer.mjs";
+import { computeTurnCostUsd, refreshRemotePricingCache, resolveModelPricing } from "../src/core/pricing.mjs";
+import { makeSandbox, seedSummariesDb, writeFakeTranscript } from "./helpers.mjs";
+
+test("cache-analyzer computes hit rate, unified hitTone/dotTone, bust causes, auto TTL, compaction slice, and top deltas", () => {
+  const sb = makeSandbox("agy-cache-basic-");
+  try {
+    const empty = createEmptyAnalysis({ cacheTtlSec: 600 });
+    assert.equal(empty.cacheTtlSec, 600);
+    assert.equal(empty.ttlSource, "config");
+    assert.equal(empty.hitTone, "muted");
+    assert.equal(empty.dotTone, "muted");
+
+    assert.equal(computeDisplayHitTone({ hasCacheSample: true, weightedHitRate: 0.65, weightedPrefixReuseRate: 0.98, turnCount: 2 }), "jade");
+    assert.equal(computeDisplayHitTone({ hasCacheSample: true, weightedHitRate: 0.72, weightedPrefixReuseRate: 0.72, turnCount: 2 }), "amber");
+    assert.equal(computeDotTone({ watermark: "critical", turnCount: 2, ttlStatus: "warm" }), "critical");
+    assert.equal(computeDotTone({ watermark: "normal", turnCount: 2, ttlStatus: "expiring" }), "warn");
+
+    const base = Date.now() - 120_000;
+    const tPath = writeFakeTranscript(sb.agyDir, "conv-cache", [
+      { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(base).toISOString(), content: "check repo" },
+      {
+        step_index: 2,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: new Date(base + 2000).toISOString(),
+        model: "gemini-4-neon-xhigh",
+        input_tokens: 20000,
+        cache_read_tokens: 0,
+        output_tokens: 300,
+        tool_calls: [{ name: "read_file", args: { Path: "/repo/src/big.mjs" } }]
+      },
+      { step_index: 3, source: "MODEL", type: "GENERIC", created_at: new Date(base + 3000).toISOString(), content: "x".repeat(4000) },
+      {
+        step_index: 4,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: new Date(base + 20000).toISOString(),
+        model: "gemini-4-neon-xhigh",
+        input_tokens: 12000,
+        cache_read_tokens: 20000,
+        output_tokens: 200,
+        tool_calls: [{ name: "run_command", args: { CommandLine: "npm test" } }]
+      },
+      {
+        step_index: 5,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: new Date(base + 40000).toISOString(),
+        model: "gemini-4-neon-xhigh",
+        input_tokens: 2000,
+        cache_read_tokens: 32000,
+        output_tokens: 150
+      }
+    ]);
+
+    const res = analyzeTranscriptCache(tPath, { conversationId: "conv-cache", dataDir: sb.dataDir, env: sb.env });
+    assert.equal(res.modelProfile.windowTokens, 512000);
+    assert.equal(res.currentContextTokens, 34000);
+    assert.equal(res.turnCount, 3);
+    assert.ok(res.weightedHitRate > 0.75);
+    assert.ok(res.weightedPrefixReuseRate >= 0.99);
+    assert.equal(res.hitTone, "jade");
+    assert.equal(res.topContextDeltas[0].label, "read_file(src/big.mjs)");
+    assert.equal(res.topContextDeltas[0].deltaTokens, 12000);
+    assert.equal(res.ttlSource, "auto");
+    assert.equal(res.recentTurns.length, 3);
+
+    // Preserve model & windowTokens immediately after /compact CHECKPOINT
+    const compactPath = writeFakeTranscript(sb.agyDir, "conv-compact", [
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: new Date(base).toISOString(),
+        model: "gemini-4-neon-xhigh",
+        input_tokens: 15000,
+        cache_read_tokens: 180000,
+        output_tokens: 400
+      },
+      {
+        step_index: 2,
+        source: "SYSTEM",
+        type: "CHECKPOINT",
+        created_at: new Date(base + 5000).toISOString()
+      }
+    ]);
+    const postCompact = analyzeTranscriptCache(compactPath, { conversationId: "conv-compact", dataDir: sb.dataDir, env: sb.env });
+    assert.equal(postCompact.model, "gemini-4-neon-xhigh");
+    assert.equal(postCompact.modelProfile.windowTokens, 512000);
+    assert.equal(postCompact.compactionCount, 1);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("cache-analyzer: post-compact continuity, full-prefix large-delta non-bust, Anthropic usage, and chunked UTF-8 cache", () => {
+  const sb = makeSandbox("agy-cache-edge-");
+  try {
+    const base = Date.now() - 120_000;
+
+    // 1. Post-compact spectrum continuity & hasCacheSample gating
+    const entries = [
+      { step_index: 10, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(base).toISOString(), model: "gemini-4-neon-xhigh", input_tokens: 100000, cache_read_tokens: 0, output_tokens: 400 },
+      { step_index: 11, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(base + 10_000).toISOString(), model: "gemini-4-neon-xhigh", input_tokens: 5000, cache_read_tokens: 100000, output_tokens: 400 },
+      { step_index: 12, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(base + 20_000).toISOString(), model: "gemini-4-neon-xhigh", input_tokens: 4000, cache_read_tokens: 105000, output_tokens: 400 },
+      { step_index: 13, source: "SYSTEM", type: "CHECKPOINT", created_at: new Date(base + 30_000).toISOString() },
+      { step_index: 14, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(base + 40_000).toISOString(), model: "gemini-4-neon-xhigh", input_tokens: 40000, cache_read_tokens: 0, output_tokens: 500 }
+    ];
+    const tPath = writeFakeTranscript(sb.agyDir, "conv-post-compact-ui", entries);
+    const firstPost = analyzeTranscriptCache(tPath, { conversationId: "conv-post-compact-ui", dataDir: sb.dataDir, env: sb.env });
+    assert.equal(firstPost.turnCount, 1);
+    assert.equal(firstPost.hasCacheSample, false);
+    assert.equal(firstPost.bustCount, 0);
+    assert.equal(firstPost.recentTurns.length, 4);
+    assert.equal(firstPost.recentTurns[3].afterCompaction, true);
+    assert.equal(firstPost.recentTurns[3].isColdStart, true);
+    assert.equal(firstPost.recentTurns[3].isBust, false);
+
+    entries.push({
+      step_index: 15,
+      source: "MODEL",
+      type: "PLANNER_RESPONSE",
+      created_at: new Date(base + 50_000).toISOString(),
+      model: "gemini-4-neon-xhigh",
+      input_tokens: 2500,
+      cache_read_tokens: 40000,
+      output_tokens: 400
+    });
+    writeFakeTranscript(sb.agyDir, "conv-post-compact-ui", entries);
+    const secondPost = analyzeTranscriptCache(tPath, { conversationId: "conv-post-compact-ui", dataDir: sb.dataDir, env: sb.env });
+    assert.equal(secondPost.turnCount, 2);
+    assert.equal(secondPost.hasCacheSample, true);
+    assert.ok(secondPost.weightedHitRate > 0.9);
+    assert.equal(secondPost.recentTurns.length, 5);
+
+    // 2. Post-compaction first turn prefixReuseRate uses own hitRate
+    const compactReusePath = writeFakeTranscript(sb.agyDir, "conv-compact-reuse", [
+      { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(base).toISOString(), model: "gemini-4-neon", input_tokens: 180000, cache_read_tokens: 0, output_tokens: 500 },
+      { step_index: 2, source: "SYSTEM", type: "CHECKPOINT", created_at: new Date(base + 5000).toISOString(), content: "compacted" },
+      { step_index: 3, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(base + 10000).toISOString(), model: "gemini-4-neon", input_tokens: 5000, cache_read_tokens: 20000, output_tokens: 200 }
+    ]);
+    const cr = analyzeTranscriptCache(compactReusePath, { conversationId: "conv-compact-reuse", dataDir: sb.dataDir, env: sb.env });
+    const postTurn = cr.recentTurns.find((t) => t.stepIndex === 3);
+    assert.equal(postTurn.afterCompaction, true);
+    assert.equal(postTurn.hitRate, 0.8);
+    assert.equal(postTurn.prefixReuseRate, 0.8);
+
+    // 3. Full prefix reuse + large delta (<70% hitRate) is NOT a bust; genuine prefix loss IS a bust
+    const reusePath = writeFakeTranscript(sb.agyDir, "conv-prefix-reuse", [
+      { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(base).toISOString(), content: "start" },
+      { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(base + 1_000).toISOString(), model: "gemini-4-neon-xhigh", input_tokens: 31344, cache_read_tokens: 0, output_tokens: 800 },
+      { step_index: 3, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(base + 12_000).toISOString(), model: "gemini-4-neon-xhigh", input_tokens: 14297, cache_read_tokens: 31345, output_tokens: 600 },
+      { step_index: 4, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(base + 22_000).toISOString(), model: "gemini-4-neon-xhigh", input_tokens: 35000, cache_read_tokens: 15000, output_tokens: 400 }
+    ]);
+    const analyzed = analyzeTranscriptCache(reusePath, { conversationId: "conv-prefix-reuse", dataDir: sb.dataDir, env: sb.env });
+    assert.equal(analyzed.recentTurns[1].prefixReuseRate, 1);
+    assert.equal(analyzed.recentTurns[1].isBust, false);
+    assert.equal(analyzed.recentTurns[2].isBust, true);
+    assert.equal(analyzed.recentTurns[2].bustCause, "prefix_change");
+    assert.equal(analyzed.bustCount, 1);
+
+    // 4. Anthropic token normalization + ERROR failed-edit detection
+    const editTarget = path.join(sb.workDir, "target.mjs");
+    fs.writeFileSync(editTarget, "export const a = 1;\n", "utf8");
+    const tAnth = writeFakeTranscript(sb.agyDir, "conv-anth", [
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: new Date(base + 5000).toISOString(),
+        model: "claude-sonnet-4-5",
+        usage: { input_tokens: 1000, cache_read_input_tokens: 9000, cache_creation_input_tokens: 500, output_tokens: 200 },
+        tool_calls: [{ name: "edit_file", args: { Path: JSON.stringify(editTarget) } }]
+      },
+      {
+        step_index: 2,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "ERROR",
+        error: "replace failed",
+        created_at: new Date(base + 6000).toISOString(),
+        content: ""
+      }
+    ]);
+    const anth = analyzeTranscriptCache(tAnth, { conversationId: "conv-anth", dataDir: sb.dataDir, env: sb.env });
+    assert.equal(anth.currentContextTokens, 10500);
+    assert.equal(anth.lastTurnCachedTokens, 9000);
+    const anthState = inspectTranscriptReadState(tAnth);
+    assert.equal(anthState.failedEdits.length, 1);
+    assert.equal(anthState.failedEdits[0].path, editTarget);
+
+    // 5. Chunked >256KB UTF-8 cost scan + incremental mtime cache invalidation
+    const padText = "中文边界测试内容".repeat(400);
+    const bigEntries = [];
+    for (let i = 0; i < 40; i++) {
+      bigEntries.push({
+        step_index: i * 2 + 1,
+        source: "MODEL",
+        type: "GENERIC",
+        created_at: new Date(base + i * 500).toISOString(),
+        content: padText
+      });
+    }
+    bigEntries.push({
+      step_index: 90,
+      source: "MODEL",
+      type: "PLANNER_RESPONSE",
+      created_at: new Date(base + 25_000).toISOString(),
+      model: "gemini-4-neon-xhigh",
+      input_tokens: 10000,
+      cache_read_tokens: 40000,
+      output_tokens: 1000
+    });
+    const bigPath = writeFakeTranscript(sb.agyDir, "conv-chunk-cache", bigEntries);
+    assert.ok(fs.statSync(bigPath).size > 260 * 1024);
+
+    const costRes = computeTranscriptCost(bigPath, { dataDir: sb.dataDir, env: sb.env, allowRemoteFetch: false });
+    assert.equal(costRes.turnCount, 1);
+    assert.equal(costRes.latestContextTokens, 50000);
+    assert.ok(costRes.spentUsd > 0);
+
+    const a1 = analyzeTranscriptCache(bigPath, { conversationId: "conv-chunk-cache", dataDir: sb.dataDir, env: sb.env });
+    const a2 = analyzeTranscriptCache(bigPath, { conversationId: "conv-chunk-cache", dataDir: sb.dataDir, env: sb.env });
+    assert.equal(a1.recentTurns, a2.recentTurns);
+    assert.equal(summarizeConversationBrief({ conversationId: "conv-chunk-cache", transcriptPath: bigPath }, { env: sb.env }).currentContextTokens, 50000);
+
+    bigEntries.push({
+      step_index: 92,
+      source: "MODEL",
+      type: "PLANNER_RESPONSE",
+      created_at: new Date(base + 30_000).toISOString(),
+      model: "gemini-4-neon-xhigh",
+      input_tokens: 3000,
+      cache_read_tokens: 50000,
+      output_tokens: 500
+    });
+    writeFakeTranscript(sb.agyDir, "conv-chunk-cache", bigEntries);
+    const a3 = analyzeTranscriptCache(bigPath, { conversationId: "conv-chunk-cache", dataDir: sb.dataDir, env: sb.env });
+    assert.equal(a3.currentContextTokens, 53000);
+    assert.equal(a3.turnCount, 2);
+    assert.equal(summarizeConversationBrief({ conversationId: "conv-chunk-cache", transcriptPath: bigPath }, { env: sb.env }).currentContextTokens, 53000);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("hybrid pricing: builtin zero-network, remote cache, SSRF IPv4/IPv6 guard, null safety, cooldown, and multi-model + subagent costs", async () => {
+  const sb = makeSandbox("agy-pricing-");
+  let remoteHits = 0;
+  const mockServer = http.createServer((_req, res) => {
+    remoteHits += 1;
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        "gemini/gemini-9-future": {
+          input_cost_per_token: 6e-6,
+          output_cost_per_token: 30e-6,
+          cache_read_input_token_cost: 0.3e-6
+        },
+        "gemini-9-null-test": {
+          input_cost_per_token: 0.000004,
+          output_cost_per_token: 0.00002,
+          cache_read_input_token_cost: null,
+          input_cost_per_token_above_200k_tokens: null,
+          cache_read_input_token_cost_above_200k_tokens: null
+        },
+        "gemini-99-null-in": {
+          input_cost_per_token: null,
+          output_cost_per_token: 0.00001
+        }
+      })
+    );
+  });
+  await new Promise((r) => mockServer.listen(0, "127.0.0.1", r));
+  const mockUrl = `http://127.0.0.1:${mockServer.address().port}/prices.json`;
+  const netEnv = { ...sb.env, AGY_PULSE_NO_NETWORK: "0" };
+
+  try {
+    // Built-in resolves without network
+    const builtinRes = resolveModelPricing("gemini-4-neon-xhigh", {
+      config: { pricingAutoFetch: true, pricingUrl: mockUrl },
+      dataDir: sb.dataDir,
+      env: netEnv,
+      allowRemoteFetch: true
+    });
+    assert.equal(builtinRes.source, "builtin");
+    assert.equal(builtinRes.pricing.in, 3);
+    assert.equal(remoteHits, 0);
+
+    // Config override beats builtin
+    const cfgRes = resolveModelPricing("gemini-4-neon-xhigh", {
+      config: { modelPricing: { "gemini-4-neon": { in: 9, out: 45, cacheRead: 0.9 } } },
+      dataDir: sb.dataDir,
+      env: netEnv
+    });
+    assert.equal(cfgRes.source, "config");
+    assert.equal(cfgRes.pricing.in, 9);
+
+    // Tiered >200k pricing on gemini-3.1-pro
+    const g31 = resolveModelPricing("gemini-3.1-pro-preview", { dataDir: sb.dataDir, env: sb.env });
+    const cOver200k = computeTurnCostUsd(
+      { totalInput: 250000, uncachedTokens: 50000, cachedTokens: 200000, outputTokens: 10000 },
+      g31.pricing
+    );
+    assert.ok(Math.abs(cOver200k.spentUsd - 0.46) < 0.001);
+
+    // Remote fetch caches valid entries, skips null input_cost, and preserves 10% fallback for null cacheRead
+    const fetchResult = await refreshRemotePricingCache({ dataDir: sb.dataDir, env: netEnv, pricingUrl: mockUrl });
+    assert.equal(fetchResult.ok, true);
+    assert.equal(fetchResult.count, 2);
+    assert.equal(remoteHits, 1);
+
+    const futureRes = resolveModelPricing("gemini-9-future-xhigh", {
+      config: { pricingAutoFetch: true, pricingUrl: mockUrl },
+      dataDir: sb.dataDir,
+      env: netEnv,
+      allowRemoteFetch: true
+    });
+    assert.equal(futureRes.source, "remote_cache");
+    assert.equal(futureRes.pricing.in, 6);
+    assert.equal(futureRes.pricing.out, 30);
+    assert.equal(futureRes.pricing.cacheRead, 0.3);
+
+    const nullCacheRes = resolveModelPricing("gemini-9-null-test", { dataDir: sb.dataDir, env: netEnv });
+    assert.equal(nullCacheRes.pricing.cacheRead, 0.4);
+    assert.equal(nullCacheRes.pricing.in200k, undefined);
+
+    const skippedNullIn = resolveModelPricing("gemini-99-null-in", { dataDir: sb.dataDir, env: sb.env, allowRemoteFetch: false });
+    assert.equal(skippedNullIn.source, "fallback");
+
+    // SSRF guards: IPv4 private/link-local/benchmark + IPv6 ::/96 & expanded forms + fail cooldown
+    for (const badUrl of [
+      "https://169.254.169.254/latest",
+      "https://127.0.0.1/secret",
+      "https://198.18.0.1/bench",
+      "https://[::127.0.0.1]/prices.json",
+      "https://[0:0:0:0:0:0:0:1]/prices.json",
+      "https://[0:0:0:0:0:ffff:127.0.0.1]/prices.json"
+    ]) {
+      const r = await refreshRemotePricingCache({ dataDir: sb.dataDir, env: netEnv, pricingUrl: badUrl });
+      assert.equal(r.ok, false, `expected SSRF block for ${badUrl}`);
+    }
+    const cooled = resolveModelPricing("unknown-brand-new-model-v9", {
+      dataDir: sb.dataDir,
+      env: netEnv,
+      allowRemoteFetch: true,
+      config: { pricingUrl: "https://[::127.0.0.1]/prices.json" }
+    });
+    assert.equal(cooled.remoteFetchPending, false, "rejected pricingUrl must enter fail cooldown");
+
+    // Multi-model switch + compaction checkpoint + 25 turns + subagent cost aggregation
+    const base = Date.now() - 300_000;
+    const lines = [
+      { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(base).toISOString(), content: "start" },
+      { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(base + 1000).toISOString(), model: "gemini-4-neon-xhigh", input_tokens: 100000, cache_read_tokens: 0, output_tokens: 10000 },
+      { step_index: 3, source: "SYSTEM", type: "CHECKPOINT", created_at: new Date(base + 2000).toISOString(), content: "compact" }
+    ];
+    for (let i = 0; i < 24; i++) {
+      lines.push({
+        step_index: 4 + i,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: new Date(base + 5000 + i * 2000).toISOString(),
+        model: "claude-sonnet-5-5-high",
+        input_tokens: 10000,
+        cache_read_tokens: 90000,
+        output_tokens: 1000
+      });
+    }
+    const mainPath = writeFakeTranscript(sb.agyDir, "conv-multi-model", lines);
+    writeFakeTranscript(sb.agyDir, "conv-sub-1", [
+      { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(base + 10000).toISOString(), model: "gemini-4-hydrogen-high", input_tokens: 100000, cache_read_tokens: 0, output_tokens: 10000 }
+    ]);
+    seedSummariesDb(sb.agyDir, [
+      { id: "conv-multi-model", title: "Main Multi", workspaceUris: '["file:///tmp/demo"]' },
+      { id: "conv-sub-1", title: "Sub Research", workspaceUris: '["file:///tmp/demo"]', parentId: "conv-multi-model", nestingDepth: 1 }
+    ]);
+
+    const analysis = analyzeTranscriptCache(mainPath, {
+      conversationId: "conv-multi-model",
+      dataDir: sb.dataDir,
+      env: sb.env
+    });
+    assert.equal(analysis.recentTurns.length, 20);
+    assert.ok(Math.abs(analysis.cost.mainSpentUsd - 1.386) < 0.002, `mainSpentUsd=${analysis.cost.mainSpentUsd}`);
+    assert.ok(Math.abs(analysis.cost.subagentSpentUsd - 0.225) < 0.002, `subSpentUsd=${analysis.cost.subagentSpentUsd}`);
+    assert.ok(Math.abs(analysis.cost.spentUsd - 1.611) < 0.002, `spentUsd=${analysis.cost.spentUsd}`);
+    assert.equal(analysis.cost.modelsUsedCount, 3);
+    assert.ok(Math.abs(computeTranscriptCost(mainPath, { dataDir: sb.dataDir, env: sb.env }).spentUsd - 1.386) < 0.002);
+  } finally {
+    await new Promise((r) => mockServer.close(() => r()));
+    sb.cleanup();
+  }
+});

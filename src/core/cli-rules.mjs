@@ -1,7 +1,11 @@
 import path from "node:path";
-import { clipUtf8 } from "./security.mjs";
+import { clipUtf8, normalizeUserPath } from "./security.mjs";
 
 export const CLI_MAX_BYTES = 8800;
+const WIN_DUMP_RE = new RegExp(
+  `^${process.platform === "win32" ? "(?:type|Get-Content|gc)" : "(?:Get-Content|gc)"}\\s+(?:(?:-Raw|-ReadCount\\s+\\d+|-Encoding\\s+\\S+|-ErrorAction\\s+\\S+|-LiteralPath|-Path)\\s+)*(?:"([^"]+)"|'([^']+)'|([^"'\\s-][^"'\\s]*))\\s*$`,
+  "i"
+);
 
 const FILTERABLE_PATTERNS = [
   { name: "git-diff", re: /(?:^|\s|&&|\|\||;)git\s+(?:-C\s+\S+\s+)?diff\b/i },
@@ -120,7 +124,20 @@ function compactTestOrBuildLog(text, maxBytes) {
     out.push(...summaryLines.slice(-24));
   } else {
     out.push("--- Tail ---");
-    out.push(...lines.slice(-45));
+    const headerBytes = Buffer.byteLength(out.join("\n"), "utf8");
+    const tailBudget = Math.max(512, maxBytes - headerBytes - 64);
+    const pickedTail = [];
+    let tailBytes = 0;
+    const tailSlice = lines.slice(-45);
+    for (let k = tailSlice.length - 1; k >= 0; k--) {
+      const line = tailSlice[k];
+      const lb = Buffer.byteLength(line, "utf8") + 1;
+      if (pickedTail.length > 0 && tailBytes + lb > tailBudget) break;
+      pickedTail.push(line);
+      tailBytes += lb;
+    }
+    pickedTail.reverse();
+    out.push(...pickedTail);
   }
   return clipCliUtf8(out.join("\n"), maxBytes);
 }
@@ -147,7 +164,7 @@ export function compactCliOutput(rawOutput, { rule = "", maxBytes = CLI_MAX_BYTE
  * Detects unbounded shell file dump commands such as `cat big.js`, `type big.js`, `Get-Content big.js`
  * that do not slice, pipe, or redirect output.
  */
-export function detectUnboundedFileDump(cmd, cwd = process.cwd()) {
+export function detectUnboundedFileDump(cmd, cwd = process.cwd(), env = process.env) {
   if (typeof cmd !== "string") return null;
   let trimmed = cmd.trim();
   if (!trimmed) return null;
@@ -157,7 +174,7 @@ export function detectUnboundedFileDump(cmd, cwd = process.cwd()) {
   if (cdLead) {
     const dirArg = (cdLead[1] || cdLead[2] || cdLead[3] || "").trim();
     if (dirArg && !/[*?{}[\]$@#]/.test(dirArg)) {
-      baseCwd = path.isAbsolute(dirArg) ? path.resolve(dirArg) : path.resolve(baseCwd, dirArg);
+      baseCwd = normalizeUserPath(dirArg, baseCwd, env) || path.resolve(baseCwd, dirArg);
       trimmed = cdLead[4].trim();
     }
   }
@@ -168,11 +185,7 @@ export function detectUnboundedFileDump(cmd, cwd = process.cwd()) {
   // POSIX `cat <file>` (avoid flags other than -n/-b, support quoted paths with spaces)
   let m = /^(?:cat|nl)\s+(?:-[nbEsv]+\s+)*(?:"([^"]+)"|'([^']+)'|([^"'\s-][^"'\s]*))\s*$/.exec(trimmed);
   if (!m) {
-    // PowerShell `Get-Content` / `gc`, plus Windows `type` (never match POSIX shell builtin `type`)
-    const winPrefix = process.platform === "win32" ? "(?:type|Get-Content|gc)" : "(?:Get-Content|gc)";
-    const psFlags = "(?:(?:-Raw|-ReadCount\\s+\\d+|-Encoding\\s+\\S+|-ErrorAction\\s+\\S+|-LiteralPath|-Path)\\s+)*";
-    const re = new RegExp(`^${winPrefix}\\s+${psFlags}(?:"([^"]+)"|'([^']+)'|([^"'\\s-][^"'\\s]*))\\s*$`, "i");
-    m = re.exec(trimmed);
+    m = WIN_DUMP_RE.exec(trimmed);
   }
   if (!m) return null;
 
@@ -182,6 +195,6 @@ export function detectUnboundedFileDump(cmd, cwd = process.cwd()) {
   return {
     tool: trimmed.split(/\s+/)[0],
     rawTarget: target,
-    resolvedPath: path.isAbsolute(target) ? path.resolve(target) : path.resolve(baseCwd, target)
+    resolvedPath: normalizeUserPath(target, baseCwd, env) || (path.isAbsolute(target) ? path.resolve(target) : path.resolve(baseCwd, target))
   };
 }

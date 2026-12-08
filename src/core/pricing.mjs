@@ -4,6 +4,7 @@ import net from "node:net";
 import path from "node:path";
 import { getDataDir } from "./config.mjs";
 import { logDiag, logDiagError } from "./diag-log.mjs";
+import { createLruCache, getFileStamp, writeFileAtomicSync } from "./fs-utils.mjs";
 import { APP_VERSION } from "./version.mjs";
 
 export const DEFAULT_PRICING_URL =
@@ -131,13 +132,7 @@ function lookupInMap(candidates, table) {
 }
 
 export function getPricingCacheStamp(dataDir = null, env = process.env) {
-  const cachePath = getCachePath(dataDir, env);
-  try {
-    const st = fs.statSync(cachePath);
-    return `${st.mtimeMs}:${st.size}`;
-  } catch {
-    return "0";
-  }
+  return getFileStamp(getCachePath(dataDir, env)) || "0";
 }
 
 function getCachePath(dataDir, env = process.env) {
@@ -145,8 +140,8 @@ function getCachePath(dataDir, env = process.env) {
   return path.join(dir, "pricing-cache.json");
 }
 
-const memCacheByPath = new Map();
-const fetchStateByPath = new Map();
+const memCacheByPath = createLruCache(16);
+const fetchStateByPath = createLruCache(16);
 
 function readRemoteCache(cachePath) {
   try {
@@ -169,48 +164,69 @@ function readRemoteCache(cachePath) {
 }
 
 function writeRemoteCache(cachePath, payload) {
-  fs.mkdirSync(path.dirname(cachePath), { recursive: true });
-  const tmpPath = `${cachePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const body = `${JSON.stringify(payload, null, 2)}\n`;
-  try {
-    fs.writeFileSync(tmpPath, body, "utf8");
-    try {
-      fs.renameSync(tmpPath, cachePath);
-    } catch (err) {
-      if (process.platform === "win32" && err && (err.code === "EPERM" || err.code === "EBUSY" || err.code === "EACCES")) {
-        fs.writeFileSync(cachePath, body, "utf8");
-      } else {
-        throw err;
-      }
-    }
-    memCacheByPath.delete(cachePath);
-  } finally {
-    try {
-      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-    } catch {}
+  writeFileAtomicSync(cachePath, body, { encoding: "utf8" });
+  memCacheByPath.delete(cachePath);
+}
+
+function isPrivateIpv4(p) {
+  if (p[0] === 0 || p[0] === 10 || p[0] === 127) return true;
+  if (p[0] === 169 && p[1] === 254) return true;
+  if (p[0] === 172 && p[1] >= 16 && p[1] <= 31) return true;
+  if (p[0] === 192 && p[1] === 168) return true;
+  if (p[0] === 100 && p[1] >= 64 && p[1] <= 127) return true;
+  if (p[0] === 198 && (p[1] === 18 || p[1] === 19)) return true;
+  if (p[0] >= 224) return true;
+  return false;
+}
+
+function parseIpv6ToHextets(addr) {
+  let s = addr;
+  const lastColon = s.lastIndexOf(":");
+  if (lastColon !== -1 && s.slice(lastColon + 1).includes(".")) {
+    const v4 = s.slice(lastColon + 1);
+    if (net.isIP(v4) !== 4) return null;
+    const p = v4.split(".").map(Number);
+    const h1 = ((p[0] << 8) | p[1]).toString(16);
+    const h2 = ((p[2] << 8) | p[3]).toString(16);
+    s = `${s.slice(0, lastColon)}:${h1}:${h2}`;
   }
+  const halves = s.split("::");
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(":").filter(Boolean) : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":").filter(Boolean) : [];
+  const missing = 8 - left.length - right.length;
+  if (halves.length === 1 && missing !== 0) return null;
+  if (halves.length === 2 && missing < 0) return null;
+  const full = [...left, ...Array(Math.max(0, missing)).fill("0"), ...right];
+  if (full.length !== 8) return null;
+  const nums = full.map((h) => parseInt(h, 16));
+  return nums.every((n) => Number.isFinite(n) && n >= 0 && n <= 0xffff) ? nums : null;
 }
 
 function isPrivateOrReservedIp(ip) {
   const s = String(ip || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
   if (!s) return true;
-  if (s.startsWith("::ffff:")) return isPrivateOrReservedIp(s.slice(7));
   const v = net.isIP(s);
   if (v === 4) {
-    const p = s.split(".").map(Number);
-    if (p[0] === 0 || p[0] === 10 || p[0] === 127) return true;
-    if (p[0] === 169 && p[1] === 254) return true;
-    if (p[0] === 172 && p[1] >= 16 && p[1] <= 31) return true;
-    if (p[0] === 192 && p[1] === 168) return true;
-    if (p[0] === 100 && p[1] >= 64 && p[1] <= 127) return true;
-    if (p[0] >= 224) return true;
-    return false;
+    return isPrivateIpv4(s.split(".").map(Number));
   }
   if (v === 6) {
-    if (s === "::" || s === "::1") return true;
-    // Block deprecated IPv4-compatible IPv6 (::/96, e.g., ::127.0.0.1 / ::7f00:1)
-    if (/^::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})?|\d+\.\d+\.\d+\.\d+)$/i.test(s)) return true;
-    if (/^(?:fc|fd|fe[89ab]|fec0:|ff|64:ff9b:|100::|2001:0?:|2001:db8:|2002:)/i.test(s)) return true;
+    const h = parseIpv6ToHextets(s);
+    if (!h) return true;
+    const allZeroPrefix = h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0;
+    if (allZeroPrefix && h[5] === 0) return true;
+    if (allZeroPrefix && h[5] === 0xffff) {
+      return isPrivateIpv4([(h[6] >> 8) & 0xff, h[6] & 0xff, (h[7] >> 8) & 0xff, h[7] & 0xff]);
+    }
+    if ((h[0] & 0xfe00) === 0xfc00) return true;
+    if ((h[0] & 0xffc0) === 0xfe80) return true;
+    if ((h[0] & 0xffc0) === 0xfec0) return true;
+    if ((h[0] & 0xff00) === 0xff00) return true;
+    if (h[0] === 0x0064 && h[1] === 0xff9b) return true;
+    if (h[0] === 0x0100 && h[1] === 0 && h[2] === 0 && h[3] === 0) return true;
+    if (h[0] === 0x2001 && (h[1] === 0x0000 || h[1] === 0x0db8)) return true;
+    if (h[0] === 0x2002) return true;
     return false;
   }
   return true;
@@ -365,7 +381,7 @@ export async function refreshRemotePricingCache({
           "pricing",
           "remote_url_rejected",
           { url: safeUrl },
-          { level: "warn", dataDir: dataDir || getDataDir(env) }
+          { level: "warn", dataDir: dataDir || getDataDir(env), env }
         );
         return { ok: false, error: "invalid_pricing_url" };
       }
@@ -391,11 +407,11 @@ export async function refreshRemotePricingCache({
         models
       });
       state.lastFailMs = 0;
-      logDiag("pricing", "remote_cache_updated", { count, url: safeUrl }, { dataDir: dataDir || getDataDir(env) });
+      logDiag("pricing", "remote_cache_updated", { count, url: safeUrl }, { dataDir: dataDir || getDataDir(env), env });
       return { ok: true, count };
     } catch (err) {
       state.lastFailMs = Date.now();
-      logDiagError("pricing", "remote_fetch_failed", err, { url: safeUrl }, { dataDir: dataDir || getDataDir(env) });
+      logDiagError("pricing", "remote_fetch_failed", err, { url: safeUrl }, { dataDir: dataDir || getDataDir(env), env });
       return { ok: false, error: err?.message || "fetch_failed" };
     } finally {
       clearTimeout(timer);
@@ -418,7 +434,7 @@ function maybeTriggerRemoteRefresh({ dataDir, env, config, cache }) {
   if (cache && cache.fetchedAtMs > 0 && now - cache.fetchedAtMs < CACHE_TTL_MS) return false;
 
   const url = String(config?.pricingUrl || DEFAULT_PRICING_URL).trim();
-  logDiag("pricing", "remote_fetch_start", { url: sanitizeUrlForLog(url) }, { dataDir: dataDir || getDataDir(env), config });
+  logDiag("pricing", "remote_fetch_start", { url: sanitizeUrlForLog(url) }, { dataDir: dataDir || getDataDir(env), config, env });
   refreshRemotePricingCache({ dataDir, env, pricingUrl: url }).catch(() => {});
   return true;
 }

@@ -6,15 +6,16 @@ import { APP_VERSION_LABEL } from "./version.mjs";
 
 const SENSITIVE_KEY_RE = /(?:token|secret|password|passwd|csrf|auth|cookie|api[-_]?key|credential)/i;
 const MAX_STRING_CHARS = 240;
+const MAX_REDACT_INPUT_CHARS = 8192;
 const DEFAULT_MAX_LOG_BYTES = 2 * 1024 * 1024;
 
-export function getDiagLogDir(dataDir = null) {
-  const root = typeof dataDir === "string" && dataDir.trim() ? path.resolve(dataDir.trim()) : getDataDir();
+export function getDiagLogDir(dataDir = null, env = process.env) {
+  const root = typeof dataDir === "string" && dataDir.trim() ? path.resolve(dataDir.trim()) : getDataDir(env);
   return path.join(root, "logs");
 }
 
-export function getDiagLogPath(dataDir = null) {
-  return path.join(getDiagLogDir(dataDir), "runtime.jsonl");
+export function getDiagLogPath(dataDir = null, env = process.env) {
+  return path.join(getDiagLogDir(dataDir, env), "runtime.jsonl");
 }
 
 function sanitizeValue(val, depth = 0) {
@@ -22,10 +23,14 @@ function sanitizeValue(val, depth = 0) {
   if (typeof val === "boolean") return val;
   if (typeof val === "number") return Number.isFinite(val) ? val : undefined;
   if (typeof val === "string") {
-    const clean = val.replace(/\r?\n/g, " ").trim();
-    if (!clean) return undefined;
-    const clipped = clean.length > MAX_STRING_CHARS ? `${clean.slice(0, MAX_STRING_CHARS)}...` : clean;
-    return redactSecrets(clipped).text;
+    const raw = val.trim();
+    if (!raw) return undefined;
+    // Redact BEFORE clipping to 240 chars so multi-line secrets (e.g. PEM private keys)
+    // keep their END markers during redaction and never leak plaintext prefixes.
+    const bounded = raw.length > MAX_REDACT_INPUT_CHARS ? raw.slice(0, MAX_REDACT_INPUT_CHARS) : raw;
+    const redacted = redactSecrets(bounded).text.replace(/\r?\n/g, " ").trim();
+    if (!redacted) return undefined;
+    return redacted.length > MAX_STRING_CHARS ? `${redacted.slice(0, MAX_STRING_CHARS)}...` : redacted;
   }
   if (val instanceof Error) {
     return {
@@ -63,15 +68,24 @@ function rotateIfNeeded(logPath, maxBytes) {
     try {
       fs.rmSync(archived, { force: true });
     } catch {}
-    fs.renameSync(logPath, archived);
+    try {
+      fs.renameSync(logPath, archived);
+    } catch {
+      if (st.size >= maxBytes * 2) {
+        try {
+          fs.truncateSync(logPath, 0);
+        } catch {}
+      }
+    }
   } catch {}
 }
 
 export function logDiag(comp, event, fields = {}, options = {}) {
   try {
-    const cfg = options.config || getEffectiveConfig();
+    const effEnv = options.env || process.env;
+    const cfg = options.config || getEffectiveConfig(effEnv);
     if (cfg && cfg.diagLog === false) return false;
-    const dir = getDiagLogDir(options.dataDir);
+    const dir = getDiagLogDir(options.dataDir, effEnv);
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
     const logPath = path.join(dir, "runtime.jsonl");
     const maxBytes =

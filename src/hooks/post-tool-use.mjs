@@ -1,4 +1,5 @@
 import path from "node:path";
+import { getEffectiveConfig } from "../core/config.mjs";
 import { logDiag, logDiagError } from "../core/diag-log.mjs";
 import { normalizeUserPath } from "../core/security.mjs";
 import { StateStore } from "../core/state-db.mjs";
@@ -62,11 +63,11 @@ function isFailedResponse(toolResponse, raw) {
     }
     if (toolResponse.isError === false || toolResponse.ok === true) return false;
     const text = stripVerifySection(JSON.stringify(toolResponse));
-    return /(?:target not found|no match|aborted atomic|could not find|mismatch|\bfailed\b)/i.test(text);
+    return /(?:target not found|no match|aborted atomic|could not find|mismatch|hunk\[\d+\].*failed|\bfailed to\b)/i.test(text);
   }
   if (typeof toolResponse === "string") {
     const text = stripVerifySection(toolResponse);
-    return /(?:target not found|no match|aborted atomic|could not find|mismatch|error:|\bfailed\b)/i.test(text);
+    return /(?:target not found|no match|aborted atomic|could not find|mismatch|error:|hunk\[\d+\].*failed|\bfailed to\b)/i.test(text);
   }
   return false;
 }
@@ -74,10 +75,11 @@ function isFailedResponse(toolResponse, raw) {
 async function main() {
   const payload = await readHookStdin();
   const ctx = resolveHookContext(payload);
+  const cfg = getEffectiveConfig();
 
   if (ctx.toolInput?.dryRun === true || isCancelledResponse(ctx.toolResponse, payload)) {
     if (isCancelledResponse(ctx.toolResponse, payload)) {
-      logDiag("hook", "post_tool_cancelled", { tool: ctx.toolName, sessionId: ctx.sessionId });
+      logDiag("hook", "post_tool_cancelled", { tool: ctx.toolName, sessionId: ctx.sessionId }, { config: cfg });
     }
     writeHookOutput({});
     return;
@@ -100,16 +102,21 @@ async function main() {
         store.invalidateFileRead(ctx.sessionId, absPath);
       }
     }
-    logDiag("hook", "post_tool_cache_sync", {
-      tool: ctx.toolName,
-      sessionId: ctx.sessionId,
-      action: failed ? "unlock" : "invalidate",
-      fileCount: paths.length,
-      firstFile: path.basename(paths[0])
-    });
+    logDiag(
+      "hook",
+      "post_tool_cache_sync",
+      {
+        tool: ctx.toolName,
+        sessionId: ctx.sessionId,
+        action: failed ? "unlock" : "invalidate",
+        fileCount: paths.length,
+        firstFile: path.basename(paths[0])
+      },
+      { config: cfg }
+    );
     writeHookOutput({});
   } catch (err) {
-    logDiagError("hook", "post_tool_use_error", err, { tool: ctx.toolName });
+    logDiagError("hook", "post_tool_use_error", err, { tool: ctx.toolName }, { config: cfg });
     writeHookOutput({});
   } finally {
     if (store) store.close();

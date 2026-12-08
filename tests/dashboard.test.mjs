@@ -1,0 +1,302 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+
+import { APP_VERSION, APP_VERSION_LABEL } from "../src/core/version.mjs";
+import { IslandLauncher } from "../sidecars/dashboard/island-launcher.mjs";
+import { buildBundledIndexHtml, createDashboardController } from "../sidecars/dashboard/server.mjs";
+import { createFakeLauncher, makeSandbox, REPO_ROOT, writeFakeTranscript } from "./helpers.mjs";
+
+test("dashboard sidecar: loopback security, 401/403/405/413/415, removed legacy routes, multi-session switching, and plugin cost", async () => {
+  const sb = makeSandbox("agy-dash-bridge-");
+  const now = Date.now();
+  writeFakeTranscript(sb.agyDir, "conv-1", [
+    { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(now - 30000).toISOString(), content: "one" },
+    { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(now - 20000).toISOString(), model: "gemini-4-neon-xhigh", input_tokens: 100000, cache_read_tokens: 900000, output_tokens: 10000 }
+  ]);
+  writeFakeTranscript(sb.agyDir, "conv-2", [
+    { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(now - 10000).toISOString(), content: "two" },
+    { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(now - 5000).toISOString(), model: "claude-sonnet-5-5-high", input_tokens: 50000, cache_read_tokens: 450000, output_tokens: 5000 }
+  ]);
+
+  const ctrl = createDashboardController({ dataDir: sb.dataDir, env: sb.env, islandLauncher: createFakeLauncher() });
+  const bridge = await ctrl.startBridgeServer(0);
+  try {
+    // 401 missing token (query ?token= must also be rejected)
+    assert.equal((await fetch(`${bridge.url}/api/status`)).status, 401);
+    assert.equal((await fetch(`${bridge.url}/api/status?token=${bridge.token}`)).status, 401);
+
+    // 403 cross-site
+    assert.equal(
+      (await fetch(`${bridge.url}/api/status`, { headers: { "X-Pulse-Token": bridge.token, "Sec-Fetch-Site": "cross-site" } })).status,
+      403
+    );
+
+    // 405 wrong method & 415 non-JSON POST
+    assert.equal(
+      (await fetch(`${bridge.url}/api/island`, { method: "GET", headers: { "X-Pulse-Token": bridge.token } })).status,
+      405
+    );
+    assert.equal(
+      (await fetch(`${bridge.url}/api/status`, { method: "POST", headers: { "X-Pulse-Token": bridge.token, "Content-Type": "text/plain" }, body: "{}" })).status,
+      415
+    );
+
+    // 413 oversized body
+    assert.equal(
+      (
+        await fetch(`${bridge.url}/api/status`, {
+          method: "POST",
+          headers: { "X-Pulse-Token": bridge.token, "Content-Type": "application/json" },
+          body: JSON.stringify({ pad: "x".repeat(70000) })
+        })
+      ).status,
+      413
+    );
+
+    // Legacy dead page routes removed -> 404 JSON
+    const deadIsland = await fetch(`${bridge.url}/island.html`, { headers: { "X-Pulse-Token": bridge.token } });
+    assert.equal(deadIsland.status, 404);
+    assert.equal((await deadIsland.json()).error, "not_found");
+    const deadPane = await fetch(`${bridge.url}/pane`, { headers: { "X-Pulse-Token": bridge.token } });
+    assert.equal(deadPane.status, 404);
+
+    // Side pane explicitly queries conv-1 -> computes spentUsd, baseline cache discount not counted as plugin savings
+    const sig1 = now + 1000;
+    const stPane1 = await (
+      await fetch(`${bridge.url}/api/status`, {
+        method: "POST",
+        headers: { "X-Pulse-Token": bridge.token, "Content-Type": "application/json" },
+        body: JSON.stringify({ conversationId: "conv-1", focused: true, visible: true, signalAtMs: sig1 })
+      })
+    ).json();
+    assert.equal(stPane1.conversationId, "conv-1");
+    assert.equal(stPane1.version, APP_VERSION);
+    assert.equal(stPane1.versionLabel, APP_VERSION_LABEL);
+    assert.equal(stPane1.hitTone, "jade");
+    assert.ok(Math.abs(stPane1.cost.spentUsd - 0.585) < 0.002);
+    assert.equal(stPane1.cost.savedTotalUsd, 0);
+    assert.ok(Array.isArray(stPane1.recentSessions) && stPane1.recentSessions.length >= 2);
+
+    // Record guardrail saving before model turn -> direct + reuse USD
+    ctrl.store.db
+      .prepare(
+        "INSERT INTO savings_events (ts_ms, session_id, kind, tool, raw_bytes, returned_bytes, saved_bytes, model) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+      )
+      .run(now - 25000, "conv-1", "read_guard_large", "read_file", 400000, 0, 400000, "gemini-4-neon-xhigh");
+    const stAfterGuard = await (
+      await fetch(`${bridge.url}/api/status`, {
+        method: "POST",
+        headers: { "X-Pulse-Token": bridge.token, "Content-Type": "application/json" },
+        body: JSON.stringify({ conversationId: "conv-1", focused: true, visible: true, signalAtMs: sig1 })
+      })
+    ).json();
+    assert.ok(Math.abs(stAfterGuard.cost.directSavedUsd - 0.3) < 0.002);
+    assert.ok(Math.abs(stAfterGuard.cost.reuseSavedUsd - 0.015) < 0.002);
+    assert.ok(Math.abs(stAfterGuard.cost.savedTotalUsd - 0.315) < 0.002);
+
+    // Background tool loop must not hijack island; newer human message switches; manual click switches back
+    ctrl.store.setMeta("last_active_conv", "conv-2");
+    ctrl.store.setMeta("last_active_user_at_ms", sig1 - 500);
+    const islandStable = await (await fetch(`${bridge.url}/api/status`, { headers: { "X-Pulse-Token": bridge.token } })).json();
+    assert.equal(islandStable.conversationId, "conv-1");
+
+    ctrl.store.setMeta("last_active_user_at_ms", sig1 + 2000);
+    const islandByUserMsg = await (await fetch(`${bridge.url}/api/status`, { headers: { "X-Pulse-Token": bridge.token } })).json();
+    assert.equal(islandByUserMsg.conversationId, "conv-2");
+
+    const selRes = await (
+      await fetch(`${bridge.url}/api/island`, {
+        method: "POST",
+        headers: { "X-Pulse-Token": bridge.token, "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "selectConversation", conversationId: "conv-1" })
+      })
+    ).json();
+    assert.equal(selRes.ok, true);
+    assert.equal(selRes.status.conversationId, "conv-1");
+
+    // Locale switch persists EN / ZH
+    const locEnJson = await (
+      await fetch(`${bridge.url}/api/island`, {
+        method: "POST",
+        headers: { "X-Pulse-Token": bridge.token, "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "setLocale", value: "en" })
+      })
+    ).json();
+    assert.equal(locEnJson.locale, "en");
+    const locZhJson = await (
+      await fetch(`${bridge.url}/api/island`, {
+        method: "POST",
+        headers: { "X-Pulse-Token": bridge.token, "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "setLocale", value: "zh" })
+      })
+    ).json();
+    assert.equal(locZhJson.locale, "zh");
+  } finally {
+    await ctrl.close();
+    sb.cleanup();
+  }
+});
+
+test("dashboard sidecar: subagent isolation, brand-new conv no bleed, selfDismiss race, and macOS lock guard", async () => {
+  const sb = makeSandbox("agy-dash-iso-");
+  let fakePid = 1001;
+  let stopCalls = 0;
+  const mockLauncher = {
+    supported: true,
+    platform: process.platform,
+    dismissed: false,
+    child: { pid: fakePid },
+    isRunning() { return Boolean(this.child); },
+    launch() {
+      fakePid += 1;
+      this.dismissed = false;
+      this.child = { pid: fakePid };
+      return { ok: true, pid: fakePid };
+    },
+    stop({ markDismissed = false } = {}) {
+      stopCalls += 1;
+      if (markDismissed) this.dismissed = true;
+      this.child = null;
+      return { ok: true };
+    }
+  };
+
+  const ctrl = createDashboardController({ dataDir: sb.dataDir, env: sb.env, islandLauncher: mockLauncher });
+  try {
+    const emptyStatus = ctrl.getStatus({});
+    assert.equal(emptyStatus.empty, true);
+    assert.equal(emptyStatus.version, APP_VERSION);
+    assert.equal(emptyStatus.versionLabel, APP_VERSION_LABEL);
+    assert.equal(emptyStatus.hasCacheSample, false);
+
+    // selfDismiss 300ms timer cancelled on rapid relaunch
+    await ctrl.startBridgeServer(0);
+    ctrl.handleIslandAction({ action: "dismiss", selfDismiss: true });
+    await new Promise((r) => setTimeout(r, 40));
+    ctrl.handleIslandAction({ action: "launch" });
+    await new Promise((r) => setTimeout(r, 340));
+    assert.equal(stopCalls, 0);
+    assert.equal(mockLauncher.child?.pid, 1002);
+
+    // Brand-new conv without transcript must not bleed stale conv; focused="false" must not pin
+    const baseMs = Date.now() - 120_000;
+    writeFakeTranscript(sb.agyDir, "conv-main-pin", [
+      { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(baseMs).toISOString(), content: "main" },
+      { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(baseMs + 1000).toISOString(), model: "gemini-4-neon", input_tokens: 10000, cache_read_tokens: 0, output_tokens: 100 }
+    ]);
+    const brandNew = ctrl.getStatus({ conversationId: "conv-no-file", focused: true, visible: true });
+    assert.equal(brandNew.empty, true);
+    assert.equal(brandNew.conversationId, "");
+
+    ctrl.getStatus({ conversationId: "conv-main-pin", focused: "false", visible: "false" });
+    assert.equal(ctrl.store.getMeta("island_panel_conv", ""), "");
+
+    // Subagent reqConv must not overwrite pinned main; polluted last_active_conv skipped by island
+    writeFakeTranscript(sb.agyDir, "conv-sub-pin", [
+      { step_index: 1, source: "SYSTEM", type: "SYSTEM_MESSAGE", created_at: new Date(baseMs + 2000).toISOString(), content: "[Message] sender=conv-main-pin recipient=conv-sub-pin run task" },
+      { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(baseMs + 3000).toISOString(), model: "gemini-4-neon", input_tokens: 8000, cache_read_tokens: 0, output_tokens: 50 }
+    ]);
+    ctrl.getStatus({ conversationId: "conv-main-pin", focused: true, visible: true, signalAtMs: baseMs + 5000 });
+    ctrl.getStatus({ conversationId: "conv-sub-pin", focused: true, visible: true, signalAtMs: baseMs + 9000 });
+    assert.equal(ctrl.store.getMeta("island_panel_conv"), "conv-main-pin");
+
+    ctrl.store.setMeta("last_active_conv", "conv-sub-pin");
+    ctrl.store.setMeta("last_active_user_at_ms", baseMs + 20000);
+    assert.equal(ctrl.getStatus({}).conversationId, "conv-main-pin");
+
+    // macOS lock cleanup guards
+    if (process.platform === "darwin") {
+      const lockPath = path.join(sb.dataDir, "island-mac.lock");
+      const launcher = new IslandLauncher({ dataDir: sb.dataDir, env: sb.env });
+      fs.writeFileSync(lockPath, JSON.stringify({ pid: 424242 }), "utf8");
+      launcher._cleanMacLock(0);
+      assert.equal(fs.existsSync(lockPath), true);
+      launcher._cleanMacLock(111111);
+      assert.equal(fs.existsSync(lockPath), true);
+      fs.writeFileSync(lockPath, "{broken-json", "utf8");
+      launcher._cleanMacLock(424242);
+      assert.equal(fs.existsSync(lockPath), true);
+      fs.writeFileSync(lockPath, JSON.stringify({ pid: 424242 }), "utf8");
+      launcher._cleanMacLock(424242);
+      assert.equal(fs.existsSync(lockPath), false);
+    }
+  } finally {
+    await ctrl.close();
+    sb.cleanup();
+  }
+});
+
+test("dashboard UI bundle & native macOS/Windows islands static integrity checks", () => {
+  assert.equal(fs.existsSync(path.join(REPO_ROOT, "sidecars/dashboard/ui/island.html")), false, "dead island.html must be removed");
+
+  const paneHtml = buildBundledIndexHtml();
+  assert.match(paneHtml, /role="toolbar"/);
+  assert.match(paneHtml, /id="pop-cost-spent"/);
+  assert.match(paneHtml, /id="pop-cost-saved"/);
+  assert.match(paneHtml, /id="btn-lang-en"/);
+  assert.match(paneHtml, /id="btn-lang-zh"/);
+  assert.match(paneHtml, new RegExp(`id="pop-version"[^>]*>${APP_VERSION_LABEL.replace(/\./g, "\\.")}<`));
+  assert.doesNotMatch(paneHtml, /id="btn-lock"/);
+  assert.doesNotMatch(paneHtml, /--coral/);
+  assert.doesNotMatch(paneHtml, /--amber-soft/);
+  assert.doesNotMatch(paneHtml, /--amber-high-soft/);
+  // Ensure String.prototype.replace did not swallow `$$` in fmtUsd template literals
+  assert.match(paneHtml, /return `\$\$\{v\.toFixed\(2\)\}`/);
+  assert.match(paneHtml, /\.spec-axis\s*\{[^}]*grid-template-columns:\s*repeat\(20,\s*minmax\(0,\s*1fr\)\)[^}]*padding:\s*0 8px;/s);
+  assert.match(paneHtml, /\.spec-bar\.cold\s*\{\s*background:\s*var\(--slate\);\s*\}/);
+  assert.match(paneHtml, /function fmtTurnTime\(/);
+  assert.match(paneHtml, /fmtTurnTime\(turn\.tsMs\)/);
+  assert.match(paneHtml, /x\.tsMs \|\| 0/);
+  assert.match(paneHtml, /x\.bustCause/);
+  assert.match(paneHtml, /st\.hitTone/);
+  assert.match(paneHtml, /st\.dotTone/);
+  assert.match(paneHtml, /isPanelLayoutVisible/);
+  assert.match(paneHtml, /ResizeObserver/);
+
+  // Pure native AppKit macOS island checks
+  const macIslandSrc = fs.readFileSync(path.join(REPO_ROOT, "sidecars/dashboard/island-mac.js"), "utf8");
+  assert.doesNotMatch(macIslandSrc, /WebKit|WKWebView/);
+  assert.doesNotMatch(macIslandSrc, /\.CGColor\b/);
+  assert.match(macIslandSrc, /NSTrackingArea/);
+  assert.match(macIslandSrc, /NSWorkspaceDidActivateApplicationNotification/);
+  assert.match(macIslandSrc, /maskImageCache/);
+  assert.match(macIslandSrc, /flushDetailView/);
+  assert.match(macIslandSrc, /st\.hitTone/);
+  assert.match(macIslandSrc, /st\.dotTone/);
+  assert.match(macIslandSrc, /\.toFixed\(2\) \+ "M"/);
+
+  // Windows WPF island checks
+  const winIslandSrc = fs.readFileSync(path.join(REPO_ROOT, "sidecars/dashboard/island-win.ps1"), "utf8");
+  assert.doesNotMatch(winIslandSrc, /\{0:0\.1\}k/);
+  assert.match(winIslandSrc, /\{0:0\.0\}k/);
+  assert.match(winIslandSrc, /\{0:0\.00\}M/);
+  assert.match(winIslandSrc, /System\.Threading\.Mutex/);
+  assert.match(winIslandSrc, /WaitOne\(2500\)/);
+  assert.match(winIslandSrc, /0x08000000/);
+  assert.match(winIslandSrc, /AppsUseLightTheme/);
+  assert.doesNotMatch(winIslandSrc, /ShowDialog\(/);
+  assert.match(winIslandSrc, /OnExplicitShutdown/);
+  assert.match(winIslandSrc, /JavaScriptSerializer/);
+  assert.match(winIslandSrc, /x:Name="SessRow"/);
+  assert.match(winIslandSrc, /x:Name="Chip0"/);
+  assert.match(winIslandSrc, /\$e\.Handled = \$true/);
+  assert.match(winIslandSrc, /Get-Content \$cfgPath -Raw -Encoding UTF8/);
+  assert.match(winIslandSrc, /Get-Content \$posPath -Raw -Encoding UTF8/);
+  assert.match(winIslandSrc, /\$script:lastRenderKey/);
+  assert.match(winIslandSrc, /FromMilliseconds\(5000\)/);
+  assert.match(winIslandSrc, /\$st\.hitTone/);
+  assert.match(winIslandSrc, /\$st\.dotTone/);
+
+  if (process.platform === "win32") {
+    const psOut = spawnSync(
+      "powershell",
+      ["-NoProfile", "-Command", "$inv=[System.Globalization.CultureInfo]::InvariantCulture; [string]::Format($inv,'{0:0.0}k',120000/1000.0) + '|' + [string]::Format($inv,'{0:0.00}M',1250000/1000000.0)"],
+      { encoding: "utf8", windowsHide: true }
+    );
+    assert.equal(psOut.status, 0);
+    assert.equal(psOut.stdout.trim(), "120.0k|1.25M");
+  }
+});

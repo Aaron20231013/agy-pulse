@@ -1,6 +1,6 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
+import { createLruCache, resolveHomeDir, writeFileAtomicSync } from "./fs-utils.mjs";
 
 export const CONFIG_DEFAULTS = Object.freeze({
   dbPath: null,
@@ -86,11 +86,7 @@ export function getDataDir(env = process.env) {
   if (typeof override === "string" && override.trim()) {
     return path.resolve(override.trim());
   }
-  const home =
-    process.platform === "win32"
-      ? env.USERPROFILE || env.HOME || os.homedir()
-      : env.HOME || os.homedir();
-  return path.join(home, ".agy-pulse");
+  return path.join(resolveHomeDir(env), ".agy-pulse");
 }
 
 export function getConfigPath(env = process.env) {
@@ -164,31 +160,24 @@ function parseValue(raw, spec) {
   return undefined;
 }
 
-let cachedPath = "";
-let cachedMtime = -1;
-let cachedSize = -1;
-let cachedData = null;
+const rawConfigCache = createLruCache(16);
 
 function readRawConfig(env = process.env) {
   const cfgPath = getConfigPath(env);
   try {
     const st = fs.statSync(cfgPath);
-    if (cfgPath === cachedPath && st.mtimeMs === cachedMtime && st.size === cachedSize && cachedData) {
-      return cachedData;
+    const cached = rawConfigCache.get(cfgPath);
+    if (cached && st.mtimeMs === cached.mtimeMs && st.size === cached.size) {
+      return cached.data;
     }
     const text = fs.readFileSync(cfgPath, "utf8").replace(/^\uFEFF/, "");
     const parsed = JSON.parse(text);
-    cachedPath = cfgPath;
-    cachedMtime = st.mtimeMs;
-    cachedSize = st.size;
-    cachedData = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
-    return cachedData;
+    const data = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    rawConfigCache.set(cfgPath, { mtimeMs: st.mtimeMs, size: st.size, data });
+    return data;
   } catch {
-    cachedPath = cfgPath;
-    cachedMtime = -1;
-    cachedSize = -1;
-    cachedData = {};
-    return cachedData;
+    rawConfigCache.set(cfgPath, { mtimeMs: -1, size: -1, data: {} });
+    return {};
   }
 }
 
@@ -245,29 +234,8 @@ export function updateConfigFile(patch = {}, env = process.env) {
   }
 
   const next = { ...existing, ...patch };
-  fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
-  const tmpPath = `${cfgPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const body = `${JSON.stringify(next, null, 2)}\n`;
-  try {
-    fs.writeFileSync(tmpPath, body, "utf8");
-    try {
-      fs.renameSync(tmpPath, cfgPath);
-    } catch (err) {
-      if (process.platform === "win32" && err && (err.code === "EPERM" || err.code === "EBUSY" || err.code === "EACCES")) {
-        fs.writeFileSync(cfgPath, body, "utf8");
-      } else {
-        throw err;
-      }
-    }
-  } finally {
-    try {
-      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-    } catch {}
-  }
-
-  cachedPath = "";
-  cachedMtime = -1;
-  cachedSize = -1;
-  cachedData = null;
+  writeFileAtomicSync(cfgPath, body, { encoding: "utf8" });
+  rawConfigCache.delete(cfgPath);
   return getEffectiveConfig(env);
 }

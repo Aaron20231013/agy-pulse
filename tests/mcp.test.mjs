@@ -1,0 +1,356 @@
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+
+import { APP_VERSION, APP_VERSION_LABEL } from "../src/core/version.mjs";
+import { executeApplyEdits } from "../src/mcp/apply-edits.mjs";
+import { executeBatchSearch } from "../src/mcp/batch-search.mjs";
+import { executeReadSlices } from "../src/mcp/read-slices.mjs";
+import { executeRunChecks } from "../src/mcp/run-checks.mjs";
+import { makeSandbox, readDiagLogs, REPO_ROOT, runHookScript, withStore, writeFakeTranscript } from "./helpers.mjs";
+
+test("MCP stdio server: initialize, flat schemas, parse error -32700, explicit isError, tools, and JSON-RPC batch", async () => {
+  const sb = makeSandbox("agy-mcp-stdio-");
+  let proc = null;
+  try {
+    const samplePath = path.join(sb.workDir, "demo.mjs");
+    fs.writeFileSync(samplePath, "export function greet(name) {\n  return `hi ${name}`;\n}\n", "utf8");
+
+    proc = spawn(process.execPath, [path.join(REPO_ROOT, "src/mcp/server.mjs")], {
+      env: sb.env,
+      stdio: ["pipe", "pipe", "pipe"]
+    });
+
+    const pending = new Map();
+    const untagged = [];
+    let buf = "";
+    proc.stdout.on("data", (chunk) => {
+      buf += chunk.toString("utf8");
+      while (buf.includes("\n")) {
+        const idx = buf.indexOf("\n");
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        if (msg.id !== undefined && msg.id !== null && pending.has(msg.id)) {
+          pending.get(msg.id)(msg);
+          pending.delete(msg.id);
+        } else {
+          untagged.push(msg);
+        }
+      }
+    });
+
+    const rpc = (id, method, params = {}) =>
+      new Promise((resolve, reject) => {
+        const t = setTimeout(() => reject(new Error(`RPC timeout: ${method}`)), 8000);
+        pending.set(id, (msg) => {
+          clearTimeout(t);
+          resolve(msg);
+        });
+        proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+      });
+
+    // Invalid JSON must return JSON-RPC -32700 Parse error
+    proc.stdin.write("{invalid-json\n");
+
+    const init = await rpc(1, "initialize", { protocolVersion: "2024-11-05" });
+    assert.equal(init.result.serverInfo.name, "agy-pulse");
+    assert.equal(init.result.serverInfo.version, APP_VERSION);
+    assert.ok(untagged.some((m) => m.error?.code === -32700), "invalid JSON must emit -32700 Parse error");
+
+    const list = await rpc(2, "tools/list");
+    const names = list.result.tools.map((t) => t.name).sort();
+    assert.deepEqual(names, ["apply_edits", "batch_search", "read_slices", "run_checks"]);
+
+    for (const tool of list.result.tools) {
+      const schema = tool.inputSchema;
+      assert.equal(schema.type, "object");
+      assert.equal("toolSummary" in (schema.properties || {}), false, `${tool.name} must not declare toolSummary`);
+      const req = Array.isArray(schema.required) ? schema.required : [];
+      assert.equal(req.includes("toolSummary"), false, `${tool.name}.required must not include toolSummary`);
+      for (const [k, prop] of Object.entries(schema.properties || {})) {
+        assert.ok(prop && Object.keys(prop).length > 0, `${tool.name}.properties.${k} must not be empty schema`);
+        assert.equal("oneOf" in prop, false, `${tool.name}.properties.${k} must avoid oneOf`);
+      }
+    }
+
+    const search = await rpc(3, "tools/call", {
+      name: "batch_search",
+      arguments: {
+        cwd: sb.workDir,
+        queries: [
+          { type: "text", pattern: "greet" },
+          { type: "text", pattern: "greet", path: "demo.mjs" },
+          { type: "text", pattern: "greet", path: "does-not-exist" },
+          { type: "git", pattern: "diff --output=/tmp/evil.txt" },
+          { type: "git", pattern: "branch unauthorized-branch" }
+        ]
+      }
+    });
+    assert.equal(search.result.isError, false, "successful tool call must explicitly set isError: false");
+    assert.match(search.result.content[0].text, /demo\.mjs/);
+    assert.match(search.result.content[0].text, /path not found: does-not-exist/);
+    assert.match(search.result.content[0].text, /Blocked mutating git flag/);
+    assert.match(search.result.content[0].text, /Blocked mutating git branch/);
+
+    const slice = await rpc(4, "tools/call", {
+      name: "read_slices",
+      arguments: { cwd: sb.workDir, outlines: ["demo.mjs"], lineRanges: ["demo.mjs:1-2"] }
+    });
+    assert.equal(slice.result.isError, false);
+    assert.match(slice.result.content[0].text, /\[fn\] greet/);
+    assert.match(slice.result.content[0].text, /1: export function greet/);
+
+    const badEdit = await rpc(5, "tools/call", {
+      name: "apply_edits",
+      arguments: { cwd: sb.workDir, edits: [{ path: "demo.mjs", hunks: [{ target: "NON_EXISTENT", replacement: "x" }] }] }
+    });
+    assert.equal(badEdit.result.isError, true);
+
+    const goodEdit = await rpc(6, "tools/call", {
+      name: "apply_edits",
+      arguments: {
+        cwd: sb.workDir,
+        edits: [
+          { path: "demo.mjs", hunks: [{ target: "hi ${name}", replacement: "hello ${name}" }] },
+          { path: "demo.mjs", hunks: [{ target: "export function greet", replacement: "export function greetUser" }] }
+        ],
+        verify: "node -e \"console.log('verify-ok')\""
+      }
+    });
+    assert.equal(goodEdit.result.isError, false);
+    assert.match(goodEdit.result.content[0].text, /verify-ok/);
+    const updatedDemo = fs.readFileSync(samplePath, "utf8");
+    assert.match(updatedDemo, /hello \$\{name\}/);
+    assert.match(updatedDemo, /function greetUser/);
+
+    const check = await rpc(7, "tools/call", {
+      name: "run_checks",
+      arguments: { cwd: sb.workDir, commands: [{ name: "c1", command: "node -e \"console.log('pong')\"" }] }
+    });
+    assert.equal(check.result.isError, false);
+    assert.match(check.result.content[0].text, /\[PASS\] c1/);
+    assert.match(check.result.content[0].text, /pong/);
+
+    proc.stdin.end();
+    await new Promise((r) => proc.on("close", r));
+  } finally {
+    if (proc && proc.exitCode === null) {
+      try { proc.kill(); } catch {}
+      await new Promise((r) => {
+        const t = setTimeout(r, 1500);
+        proc.once("close", () => { clearTimeout(t); r(); });
+      });
+    }
+    sb.cleanup();
+  }
+});
+
+test("MCP batch_search: git per-subcommand flags, .env.example allowed, dash-digit dir .env blocked, and Node fallback globs", async () => {
+  const sb = makeSandbox("agy-mcp-search-");
+  try {
+    const proj = path.join(sb.root, "search-proj");
+    fs.mkdirSync(path.join(proj, "sub"), { recursive: true });
+    fs.mkdirSync(path.join(proj, "app-12-cfg"), { recursive: true });
+    fs.writeFileSync(path.join(proj, "root.js"), "export function alpha() { return 1; }\n", "utf8");
+    fs.writeFileSync(path.join(proj, "sub", "nested.ts"), "export function beta() { return 2; }\n", "utf8");
+    fs.writeFileSync(path.join(proj, ".env"), "SECRET_TOKEN=supersecretvalue123456\n", "utf8");
+    fs.writeFileSync(path.join(proj, ".env.example"), "EXAMPLE_KEY=visible_placeholder_token\n", "utf8");
+    fs.writeFileSync(path.join(proj, "secrets.yaml"), "header: true\napi_key: supersecret999\nfooter: true\n", "utf8");
+    fs.writeFileSync(path.join(proj, "app-12-cfg", ".env"), "MARKER_DASH=1\nDASH_SECRET=should_never_leak_999\n", "utf8");
+
+    const denyEnv = { ...sb.env, AGY_PULSE_SENSITIVE_FILE_GUARD: "deny" };
+
+    // Real ripgrep path: blocks .env & secrets.yaml & app-12-cfg/.env context lines, allows .env.example
+    const rgRes = await executeBatchSearch(
+      {
+        cwd: proj,
+        queries: [
+          { type: "git", pattern: "diff --no-index a b" },
+          { type: "text", pattern: "SECRET_TOKEN" },
+          { type: "text", pattern: "SECRET_TOKEN", path: ".env" },
+          { type: "text", pattern: "visible_placeholder_token" },
+          { type: "text", pattern: "header", contextLines: 1 },
+          { type: "text", pattern: "MARKER_DASH", contextLines: 1 }
+        ]
+      },
+      { env: denyEnv, dataDir: sb.dataDir }
+    );
+    assert.match(rgRes.text, /Blocked mutating git flag/);
+    assert.doesNotMatch(rgRes.text, /supersecretvalue123456/);
+    assert.match(rgRes.text, /blocked by sensitiveFileGuard/);
+    assert.match(rgRes.text, /visible_placeholder_token/, ".env.example must remain searchable");
+    assert.doesNotMatch(rgRes.text, /supersecret999/);
+    assert.doesNotMatch(rgRes.text, /should_never_leak_999/, "app-12-cfg/.env context line must be filtered");
+
+    // Per-subcommand git short flags: `git status -s` & `git log -s` allowed, `git branch -df` & `--set-upstream-to` blocked
+    const gitRes = await executeBatchSearch(
+      {
+        cwd: REPO_ROOT,
+        queries: [
+          { type: "git", pattern: "status -s" },
+          { type: "git", pattern: "log -s -n 1 --oneline" },
+          { type: "git", pattern: "branch --set-upstream-to=origin/main" },
+          { type: "git", pattern: "branch -df main" }
+        ]
+      },
+      { env: denyEnv, dataDir: sb.dataDir }
+    );
+    assert.equal((gitRes.text.match(/Blocked mutating git flag/g) || []).length, 2);
+    assert.match(gitRes.text, /### \[git status -s\]/);
+    assert.match(gitRes.text, /### \[git log -s -n 1 --oneline\]/);
+
+    // Pure Node fallback globs (**/* and {*.js,*.ts}) and safe regex
+    const fb = await executeBatchSearch(
+      {
+        cwd: proj,
+        queries: [
+          { type: "glob", pattern: "**/*.js" },
+          { type: "glob", pattern: "{*.js,*.ts}" },
+          { type: "regex", pattern: "(?:export\\s+)?function\\s+\\w+" }
+        ]
+      },
+      { rgBin: "", env: denyEnv, dataDir: sb.dataDir }
+    );
+    assert.match(fb.text, /root\.js/);
+    assert.match(fb.text, /sub\/nested\.ts/);
+    assert.match(fb.text, /export function alpha/);
+    assert.doesNotMatch(fb.text, /Blocked unsafe\/complex regex/);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("MCP apply_edits, read_slices, run_checks head+tail capture, and workspace attribution", async () => {
+  const sb = makeSandbox("agy-mcp-ops-");
+  try {
+    // 1. apply_edits CRLF preservation + CRLF hunk on pure-LF file + majority-LF preservation + store invalidation & failed unlock
+    const crlfFile = path.join(sb.workDir, "crlf.txt");
+    fs.writeFileSync(crlfFile, "line1\r\nline2\r\nline3\r\n", "utf8");
+    const crlfRes = await executeApplyEdits(
+      { cwd: sb.workDir, edits: [{ path: "crlf.txt", hunks: [{ target: "line1\nline2", replacement: "line1\nLINE2" }] }] },
+      { env: sb.env, dataDir: sb.dataDir }
+    );
+    assert.equal(crlfRes.isError, false);
+    assert.equal(fs.readFileSync(crlfFile, "utf8"), "line1\r\nLINE2\r\nline3\r\n");
+
+    const pureLfFile = path.join(sb.workDir, "pure-lf.js");
+    fs.writeFileSync(pureLfFile, "const x = 1;\nconst y = 2;\n", "utf8");
+    const lfFromCrlf = await executeApplyEdits(
+      { cwd: sb.workDir, edits: [{ path: "pure-lf.js", hunks: [{ target: "const x = 1;\r\nconst y = 2;", replacement: "const x = 10;\r\nconst y = 20;" }] }] },
+      { env: sb.env, dataDir: sb.dataDir }
+    );
+    assert.equal(lfFromCrlf.isError, false);
+    assert.equal(fs.readFileSync(pureLfFile, "utf8"), "const x = 10;\nconst y = 20;\n");
+
+    const mixedFile = path.join(sb.workDir, "mixed.js");
+    fs.writeFileSync(mixedFile, "const a = 1;\nconst b = 2;\r\nconst c = 3;\nconst d = 4;\n", "utf8");
+    await withStore(sb.dataDir, async (st) => {
+      st.upsertFileRead({ sessionId: "conv-edit", absPath: mixedFile, mtimeMs: 1, fileSize: 50, isFull: true, startLine: 1, endLine: 4, turnSeq: 1 });
+      const edRes = await executeApplyEdits(
+        { cwd: sb.workDir, edits: [{ path: mixedFile, hunks: [{ target: "const a = 1;", replacement: "const a = 2;" }] }] },
+        { store: st, sessionId: "conv-edit", env: sb.env, dataDir: sb.dataDir }
+      );
+      assert.equal(edRes.isError, false);
+      assert.equal(fs.readFileSync(mixedFile, "utf8").startsWith("const a = 2;\n"), true);
+      assert.equal(st.getFileRead("conv-edit", mixedFile), null);
+
+      // Failed edit unlocks cached snapshot
+      st.upsertSnapshot({ sessionId: "conv-edit", absPath: mixedFile, mtimeMs: 2, fileSize: 50, sha256: "x", content: "old", fullReadSeq: 2 });
+      const failRes = await executeApplyEdits(
+        { cwd: sb.workDir, edits: [{ path: mixedFile, hunks: [{ target: "NO_SUCH_LINE", replacement: "z" }] }] },
+        { store: st, sessionId: "conv-edit", env: sb.env, dataDir: sb.dataDir }
+      );
+      assert.equal(failRes.isError, true);
+      assert.equal(st.getSnapshot("conv-edit", mixedFile), null);
+    });
+
+    // 2. read_slices warns & logs on sensitiveFileGuard=warn and skips outline_cache
+    const envFile = path.join(sb.workDir, ".env.staging");
+    fs.writeFileSync(envFile, "DB_PASS=ghp_abcdefghijklmnopqrstuvwxyz123456\n", "utf8");
+    const sliceWarn = await executeReadSlices(
+      { cwd: sb.workDir, lineRanges: [".env.staging:1-1"] },
+      { env: { ...sb.env, AGY_PULSE_SENSITIVE_FILE_GUARD: "warn" }, dataDir: sb.dataDir }
+    );
+    assert.match(sliceWarn.text, /! Warning:/);
+    assert.doesNotMatch(sliceWarn.text, /ghp_abcdef/);
+    assert.ok(readDiagLogs(sb.dataDir).some((r) => r.event === "read_slices_sensitive_warn"));
+
+    // 3. run_checks head+tail capture preserves tail summary past 2MB
+    const bigOutRes = await executeRunChecks(
+      {
+        cwd: sb.workDir,
+        commands: [
+          {
+            name: "big",
+            command: "node -e \"console.log('HEAD_START'); const line = 'x'.repeat(1000); for (let i=0;i<2400;i++) console.log(line); console.log('TAIL_END_MARKER');\""
+          }
+        ],
+        outputMode: "compact"
+      },
+      { env: sb.env }
+    );
+    assert.match(bigOutRes.text, /\[PASS\] big/);
+    assert.match(bigOutRes.text, /TAIL_END_MARKER/);
+
+    if (process.platform === "win32") {
+      const tblRes = await executeRunChecks(
+        { cwd: sb.workDir, commands: [{ name: "tbl", command: "Get-ChildItem | Select-Object Name" }], outputMode: "full" },
+        { env: sb.env }
+      );
+      assert.match(tblRes.text, /\[PASS\] tbl/);
+      assert.match(tblRes.text, /crlf\.txt/);
+    }
+
+    // 4. End-to-end JSON-RPC batch + nested cwd session attribution
+    const base = Date.now() - 120_000;
+    const monoRoot = path.join(sb.root, "mono");
+    const monoPkg = path.join(monoRoot, "pkg-a");
+    fs.mkdirSync(monoPkg, { recursive: true });
+    fs.writeFileSync(path.join(monoPkg, "index.js"), "export const pkgA = true;\n", "utf8");
+
+    writeFakeTranscript(sb.agyDir, "conv-mono-parent", [
+      { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(base).toISOString(), content: "root" }
+    ]);
+    writeFakeTranscript(sb.agyDir, "conv-mono-child", [
+      { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(base + 1000).toISOString(), content: "child" }
+    ]);
+    runHookScript("src/hooks/pre-invocation.mjs", { conversation_id: "conv-mono-parent", cwd: monoRoot }, sb.env);
+    runHookScript("src/hooks/pre-invocation.mjs", { conversation_id: "conv-mono-child", cwd: monoPkg }, sb.env);
+    withStore(sb.dataDir, (st) => st.setMeta("last_active_conv", "conv-mono-parent"));
+
+    const mcpBatch = spawnSync(process.execPath, [path.join(REPO_ROOT, "src/mcp/server.mjs")], {
+      input:
+        `${JSON.stringify([
+          { jsonrpc: "2.0", id: 10, method: "initialize", params: { protocolVersion: "2024-11-05" } },
+          { jsonrpc: "2.0", id: 11, method: "ping" }
+        ])}\n` +
+        `${JSON.stringify({
+          jsonrpc: "2.0",
+          id: 12,
+          method: "tools/call",
+          params: { name: "batch_search", arguments: { queries: [{ type: "text", path: monoPkg, pattern: "pkgA" }] } }
+        })}\n`,
+      encoding: "utf8",
+      env: sb.env,
+      timeout: 8000,
+      windowsHide: true
+    });
+    assert.equal(mcpBatch.status, 0);
+    const outLines = mcpBatch.stdout.trim().split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
+    assert.ok(Array.isArray(outLines[0]));
+    assert.equal(outLines[0][0].result.serverInfo.version, APP_VERSION);
+    assert.equal(outLines[0][1].id, 11);
+
+    const dirAttrLog = readDiagLogs(sb.dataDir).find((r) => r.comp === "mcp" && r.event === "tool_call" && r.tool === "batch_search");
+    assert.ok(dirAttrLog);
+    assert.equal(dirAttrLog.ver, APP_VERSION_LABEL);
+    assert.equal(dirAttrLog.sessionId, "conv-mono-child");
+    assert.equal(dirAttrLog.attribution, "cwd_match");
+  } finally {
+    sb.cleanup();
+  }
+});

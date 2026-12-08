@@ -1,4 +1,6 @@
+import fs from "node:fs";
 import path from "node:path";
+import { redactSecrets } from "./security.mjs";
 
 const CODE_SYMBOL_RES = {
   js: [
@@ -65,13 +67,10 @@ export function buildOutline(content, filePath = "", maxItems = 80) {
     }
   } else if (lang === "json") {
     for (let i = 0; i < lines.length; i++) {
-      const m = /^\s{0,4}"([^"]{1,60})"\s*:\s*(\{|\[)?/.exec(lines[i]);
+      const m = /^\s{0,2}"([^"]{1,60})"\s*:\s*(\{|\[)?/.exec(lines[i]);
       if (m) {
-        const indent = lines[i].match(/^(\s*)/)[1].length;
-        if (indent <= 2) {
-          items.push(`L${i + 1} "${m[1]}"${m[2] ? ` ${m[2]}...` : ""}`);
-          if (items.length >= maxItems) break;
-        }
+        items.push(`L${i + 1} "${m[1]}"${m[2] ? ` ${m[2]}...` : ""}`);
+        if (items.length >= maxItems) break;
       }
     }
   } else if (lang === "yaml") {
@@ -104,4 +103,35 @@ export function buildOutline(content, filePath = "", maxItems = 80) {
     return `${header}\n(no structured symbols detected; read targeted line slices)`;
   }
   return `${header}\n${items.join("\n")}`;
+}
+
+export function getOrBuildCachedOutline(
+  store,
+  absPath,
+  st,
+  cfg = {},
+  { sensitive = false, maxBytes = 2 * 1024 * 1024 } = {}
+) {
+  const base = path.basename(absPath || "file");
+  if (!st || st.size > maxBytes) {
+    return `## Outline: ${base} (${Math.round((st?.size || 0) / 1024)} KB — outline skipped above ${Math.round(maxBytes / 1048576)}MB; use batch_search or targeted line ranges)`;
+  }
+  const allowCache = Boolean(store && cfg.outlineDb !== false && !sensitive);
+  if (allowCache) {
+    const cached = store.getCachedOutline(absPath, st.mtimeMs, st.size);
+    if (cached) return cfg.secretRedaction !== false ? redactSecrets(cached).text : cached;
+  }
+  try {
+    const content = fs.readFileSync(absPath, "utf8");
+    let outline = buildOutline(content, absPath);
+    if (cfg.secretRedaction !== false) {
+      outline = redactSecrets(outline).text;
+    }
+    if (allowCache) {
+      store.setCachedOutline(absPath, st.mtimeMs, st.size, outline);
+    }
+    return outline;
+  } catch {
+    return `## Outline: ${base}\n(unable to parse outline; read targeted line slices)`;
+  }
 }
