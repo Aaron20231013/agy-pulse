@@ -275,7 +275,7 @@ $win.Left = [math]::Round($wa.Left + ($wa.Width - $win.Width) / 2)
 $win.Top = $wa.Top + 14
 if (Test-Path $posPath) {
   try {
-    $saved = Parse-Json (Get-Content $posPath -Raw)
+    $saved = Parse-Json (Get-Content $posPath -Raw -Encoding UTF8)
     if ($null -ne $saved.left -and $null -ne $saved.top) {
       $win.Left = [math]::Max($vLeft + 8, [math]::Min($vRight - $win.Width - 8, [double]$saved.left))
       $win.Top = [math]::Max($vTop + 8, [math]::Min($vBottom - 60, [double]$saved.top))
@@ -398,7 +398,7 @@ function Sync-ConfigHostOnly() {
     $ticks = (Get-Item $cfgPath).LastWriteTimeUtc.Ticks
     if ($ticks -ne $script:lastCfgTicks) {
       $script:lastCfgTicks = $ticks
-      $cfgObj = Parse-Json (Get-Content $cfgPath -Raw)
+      $cfgObj = Parse-Json (Get-Content $cfgPath -Raw -Encoding UTF8)
       if ($null -ne $cfgObj.islandHostOnly) {
         $script:hostOnly = [bool]$cfgObj.islandHostOnly
         $miHost.IsChecked = $script:hostOnly

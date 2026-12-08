@@ -1,4 +1,5 @@
-import { logDiagError } from "../core/diag-log.mjs";
+import path from "node:path";
+import { logDiag, logDiagError } from "../core/diag-log.mjs";
 import { normalizeUserPath } from "../core/security.mjs";
 import { StateStore } from "../core/state-db.mjs";
 import { readHookStdin, resolveHookContext, writeHookOutput } from "./runtime.mjs";
@@ -29,9 +30,21 @@ function extractEditedPaths(toolInput, cwd) {
   return [...paths];
 }
 
+function stripVerifySection(text) {
+  const s = String(text || "");
+  const m = /(?:\\r\\n|\\n|\r?\n){2}--- Verify ---/.exec(s);
+  return m ? s.slice(0, m.index) : s;
+}
+
 function isCancelledResponse(toolResponse, raw) {
   if (raw?.cancelled === true || raw?.canceled === true) return true;
-  const text = typeof toolResponse === "string" ? toolResponse : toolResponse ? JSON.stringify(toolResponse) : "";
+  if (toolResponse && typeof toolResponse === "object") {
+    if (toolResponse.cancelled === true || toolResponse.canceled === true) return true;
+    if (toolResponse.ok === true || toolResponse.isError === false) return false;
+  }
+  const text = stripVerifySection(
+    typeof toolResponse === "string" ? toolResponse : toolResponse ? JSON.stringify(toolResponse) : ""
+  );
   return /(?:user cancelled operation|cancelled by user|canceled by user|operation cancelled)/i.test(text);
 }
 
@@ -47,11 +60,13 @@ function isFailedResponse(toolResponse, raw) {
     ) {
       return true;
     }
-    const text = JSON.stringify(toolResponse);
-    return /(?:target not found|no match|failed|aborted atomic|could not find|mismatch)/i.test(text);
+    if (toolResponse.isError === false || toolResponse.ok === true) return false;
+    const text = stripVerifySection(JSON.stringify(toolResponse));
+    return /(?:target not found|no match|aborted atomic|could not find|mismatch|\bfailed\b)/i.test(text);
   }
   if (typeof toolResponse === "string") {
-    return /(?:target not found|no match|failed|aborted atomic|could not find|mismatch|error:)/i.test(toolResponse);
+    const text = stripVerifySection(toolResponse);
+    return /(?:target not found|no match|aborted atomic|could not find|mismatch|error:|\bfailed\b)/i.test(text);
   }
   return false;
 }
@@ -61,6 +76,9 @@ async function main() {
   const ctx = resolveHookContext(payload);
 
   if (ctx.toolInput?.dryRun === true || isCancelledResponse(ctx.toolResponse, payload)) {
+    if (isCancelledResponse(ctx.toolResponse, payload)) {
+      logDiag("hook", "post_tool_cancelled", { tool: ctx.toolName, sessionId: ctx.sessionId });
+    }
     writeHookOutput({});
     return;
   }
@@ -82,6 +100,13 @@ async function main() {
         store.invalidateFileRead(ctx.sessionId, absPath);
       }
     }
+    logDiag("hook", "post_tool_cache_sync", {
+      tool: ctx.toolName,
+      sessionId: ctx.sessionId,
+      action: failed ? "unlock" : "invalidate",
+      fileCount: paths.length,
+      firstFile: path.basename(paths[0])
+    });
     writeHookOutput({});
   } catch (err) {
     logDiagError("hook", "post_tool_use_error", err, { tool: ctx.toolName });

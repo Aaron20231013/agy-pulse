@@ -217,15 +217,19 @@ function isIslandMacProcess(pid) {
   try {
     var task = $.NSTask.alloc.init;
     var pipe = $.NSPipe.pipe;
+    var errPipe = $.NSPipe.pipe;
     task.launchPath = $("/bin/ps");
     task.arguments = $(["-p", String(pid), "-o", "args="]);
     task.standardOutput = pipe;
+    task.standardError = errPipe;
     task.launch;
-    task.waitUntilExit;
     var data = pipe.fileHandleForReading.readDataToEndOfFile;
+    task.waitUntilExit;
     if (!data || data.isNil()) return false;
     var str = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding);
-    return Boolean(str && !str.isNil() && ObjC.unwrap(str).indexOf("island-mac.js") !== -1);
+    if (!str || str.isNil()) return false;
+    var cmd = ObjC.unwrap(str);
+    return cmd.indexOf("island-mac.js") !== -1 && cmd.indexOf("osascript") !== -1;
   } catch (e) {
     return false;
   }

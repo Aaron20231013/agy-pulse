@@ -18,6 +18,7 @@ import {
   listRecentMainConversations,
   readConversationMeta
 } from "../../src/core/summary-meta.mjs";
+import { APP_VERSION, APP_VERSION_LABEL } from "../../src/core/version.mjs";
 import { IslandLauncher } from "./island-launcher.mjs";
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -155,6 +156,21 @@ export function createDashboardController({ dataDir = null, env = process.env, i
   let bridgeServer = null;
   let bridgeUrl = "";
   let lastIslandConvId = "";
+  let dismissTimer = null;
+  let dismissTargetPid = 0;
+  let lastIgnoredPinSubagentId = "";
+
+  function clearPendingDismiss(reason = "") {
+    if (dismissTimer) {
+      clearTimeout(dismissTimer);
+      dismissTimer = null;
+      const cancelledPid = dismissTargetPid;
+      dismissTargetPid = 0;
+      if (reason) {
+        logDiag("sidecar", "dismiss_timer_cancelled", { reason, targetPid: cancelledPid }, { dataDir: effectiveDataDir });
+      }
+    }
+  }
 
   function getPinnedPanelState() {
     return {
@@ -187,18 +203,32 @@ export function createDashboardController({ dataDir = null, env = process.env, i
     const rawSignal = Number(reqData.signalAtMs || 0);
     const hasExplicitSignal = Number.isFinite(rawSignal) && rawSignal > 0;
 
+    const isMainTranscriptHit = (hit) => {
+      if (!hit || !hit.conversationId) return false;
+      const meta = readConversationMeta(hit.conversationId, {
+        env: effectiveEnv,
+        transcriptPath: hit.transcriptPath
+      });
+      return !meta.isSubagent;
+    };
+
     // 1. Explicit conversationId from side pane always reflects that pane's own conversation
     if (reqConv) {
       const exact = findTranscriptForConversation(reqConv, { exactOnly: true, env: effectiveEnv });
       if (exact && (isFocused || isVisible)) {
-        const cur = getPinnedPanelState();
-        const effectiveSignal = hasExplicitSignal ? rawSignal : isFocused ? Date.now() : 0;
-        if (!cur.convId || reqConv === cur.convId) {
-          if (effectiveSignal > cur.signalAtMs || !cur.convId) {
-            setPinnedPanelState(reqConv, Math.max(cur.signalAtMs, effectiveSignal));
+        if (isMainTranscriptHit(exact)) {
+          const cur = getPinnedPanelState();
+          const effectiveSignal = hasExplicitSignal ? rawSignal : isFocused ? Date.now() : 0;
+          if (!cur.convId || reqConv === cur.convId) {
+            if (effectiveSignal > cur.signalAtMs || !cur.convId) {
+              setPinnedPanelState(reqConv, Math.max(cur.signalAtMs, effectiveSignal));
+            }
+          } else if (effectiveSignal > cur.signalAtMs) {
+            setPinnedPanelState(reqConv, effectiveSignal);
           }
-        } else if (effectiveSignal > cur.signalAtMs) {
-          setPinnedPanelState(reqConv, effectiveSignal);
+        } else if (lastIgnoredPinSubagentId !== reqConv) {
+          lastIgnoredPinSubagentId = reqConv;
+          logDiag("sidecar", "panel_pin_ignored_subagent", { convId: reqConv }, { dataDir: effectiveDataDir });
         }
       }
       // Never fall back to a stale/other conversation when the requested conversation has no transcript yet
@@ -241,15 +271,6 @@ export function createDashboardController({ dataDir = null, env = process.env, i
       });
     }
 
-    const isMainTranscriptHit = (hit) => {
-      if (!hit || !hit.conversationId) return false;
-      const meta = readConversationMeta(hit.conversationId, {
-        env: effectiveEnv,
-        transcriptPath: hit.transcriptPath
-      });
-      return !meta.isSubagent;
-    };
-
     candidates.sort((a, b) => b.tsMs - a.tsMs);
     for (const cand of candidates) {
       const hit = findTranscriptForConversation(cand.convId, { exactOnly: true, env: effectiveEnv });
@@ -272,9 +293,9 @@ export function createDashboardController({ dataDir = null, env = process.env, i
       const exact = findTranscriptForConversation(hookActiveConv, { exactOnly: true, env: effectiveEnv });
       if (exact && isMainTranscriptHit(exact)) return { found: exact };
     }
-    if (recentMain.length > 0) {
-      const firstHit = findTranscriptForConversation(recentMain[0].conversationId, { exactOnly: true, env: effectiveEnv });
-      if (firstHit && isMainTranscriptHit(firstHit)) return { found: firstHit };
+    for (const item of recentMain) {
+      const hit = findTranscriptForConversation(item.conversationId, { exactOnly: true, env: effectiveEnv });
+      if (hit && isMainTranscriptHit(hit)) return { found: hit };
     }
     const latestAny = findTranscriptForConversation("", { exactOnly: false, env: effectiveEnv });
     return { found: latestAny && isMainTranscriptHit(latestAny) ? latestAny : null };
@@ -362,6 +383,9 @@ export function createDashboardController({ dataDir = null, env = process.env, i
       return {
         ok: true,
         empty: true,
+        version: APP_VERSION,
+        versionLabel: APP_VERSION_LABEL,
+        hasCacheSample: false,
         conversationId: "",
         title: "",
         workspaceName: "",
@@ -450,6 +474,8 @@ export function createDashboardController({ dataDir = null, env = process.env, i
     return {
       ok: true,
       empty: false,
+      version: APP_VERSION,
+      versionLabel: APP_VERSION_LABEL,
       ...publicAnalysis,
       cost: mergedCost,
       savings,
@@ -478,6 +504,7 @@ export function createDashboardController({ dataDir = null, env = process.env, i
     }
 
     if (action === "launch") {
+      clearPendingDismiss("launch");
       if (!bridgeUrl) return { ok: false, error: "bridge_not_started" };
       const res = launcher.launch({
         bridgeUrl,
@@ -491,9 +518,24 @@ export function createDashboardController({ dataDir = null, env = process.env, i
 
     if (action === "dismiss") {
       if (parseBoolFlag(reqData.selfDismiss)) {
+        clearPendingDismiss("rescheduled");
         launcher.dismissed = true;
-        setTimeout(() => launcher.stop({ markDismissed: true }), 300).unref?.();
+        const targetPid = Number(launcher.child?.pid || 0);
+        dismissTargetPid = targetPid;
+        dismissTimer = setTimeout(() => {
+          dismissTimer = null;
+          const curPid = Number(launcher.child?.pid || 0);
+          if (targetPid > 0 && curPid === targetPid) {
+            logDiag("sidecar", "dismiss_timer_fired", { targetPid }, { dataDir: effectiveDataDir });
+            launcher.stop({ markDismissed: true });
+          } else {
+            logDiag("sidecar", "dismiss_timer_skipped", { targetPid, curPid }, { dataDir: effectiveDataDir });
+          }
+          dismissTargetPid = 0;
+        }, 300);
+        dismissTimer.unref?.();
       } else {
+        clearPendingDismiss("manual_stop");
         launcher.stop({ markDismissed: true });
       }
       return { ok: true, status: getStatus(reqData) };
@@ -634,6 +676,7 @@ export function createDashboardController({ dataDir = null, env = process.env, i
   }
 
   async function close() {
+    clearPendingDismiss("close");
     launcher.stop({ markDismissed: false });
     if (bridgeServer) {
       const srv = bridgeServer;
@@ -662,7 +705,7 @@ async function main() {
 
   const ctrl = createDashboardController();
   const bridge = await ctrl.startBridgeServer(0);
-  logDiag("sidecar", "bridge_ready", { port: bridge.port, standalone });
+  logDiag("sidecar", "bridge_ready", { port: bridge.port, standalone, version: APP_VERSION, versionLabel: APP_VERSION_LABEL });
 
   const cfg = getEffectiveConfig();
   if (!noIsland && cfg.islandAutoLaunch !== false && ctrl.launcher.supported) {

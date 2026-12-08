@@ -266,9 +266,9 @@ function handleRunCommand(ctx, cfg, store) {
 
 function syncTranscriptState(ctx, store) {
   let latestContextTokens = store.getSessionContextTokens(ctx.sessionId);
-  if (!ctx.conversationId) return { latestContextTokens };
+  if (!ctx.conversationId) return { latestContextTokens, transcriptPath: "" };
   const found = findTranscriptForConversation(ctx.conversationId, { exactOnly: true });
-  if (!found) return { latestContextTokens };
+  if (!found) return { latestContextTokens, transcriptPath: "" };
   const state = inspectTranscriptReadState(found.transcriptPath);
   if (state.latestContextTokens > 0) {
     latestContextTokens = state.latestContextTokens;
@@ -288,7 +288,7 @@ function syncTranscriptState(ctx, store) {
     const abs = normalizeUserPath(p, ctx.cwd);
     if (abs) store.unlockFileReadForFailedEdit(ctx.sessionId, abs, failedAtMs);
   }
-  return { latestContextTokens };
+  return { latestContextTokens, transcriptPath: found.transcriptPath };
 }
 
 function handleReadFile(ctx, cfg, store) {
@@ -331,11 +331,10 @@ function handleReadFile(ctx, cfg, store) {
   }
 
   const ext = path.extname(absPath).toLowerCase();
-  const { latestContextTokens } = syncTranscriptState(ctx, store);
+  const { latestContextTokens, transcriptPath } = syncTranscriptState(ctx, store);
   let isSubagent = Boolean(ctx.isSubagent);
-  if (!isSubagent && ctx.conversationId && IMAGE_EXTS.has(ext) && latestContextTokens >= cfg.imageGuardMinContextTokens) {
-    const found = findTranscriptForConversation(ctx.conversationId, { exactOnly: true });
-    isSubagent = readConversationMeta(ctx.conversationId, { transcriptPath: found?.transcriptPath || "" }).isSubagent;
+  if (!isSubagent && ctx.conversationId) {
+    isSubagent = readConversationMeta(ctx.conversationId, { transcriptPath }).isSubagent;
   }
 
   // Multimodal image cache hygiene guard in main high-context sessions
@@ -401,6 +400,7 @@ function handleReadFile(ctx, cfg, store) {
         : 0;
     const headCapCovered =
       !hasExplicitRange &&
+      cfg.readGuard !== false &&
       cfg.readHeadOverwrite !== false &&
       st.size >= cfg.readHeadMinBytes &&
       st.size <= cfg.maxReadBytes &&

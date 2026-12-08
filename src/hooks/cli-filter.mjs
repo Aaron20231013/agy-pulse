@@ -72,7 +72,8 @@ process.on("SIGHUP", () => forwardSignal("SIGHUP"));
 
 const headChunks = [];
 let headLen = 0;
-const tailChunks = [];
+let tailChunks = [];
+let tailHead = 0;
 let tailLen = 0;
 const MAX_HEAD = 1024 * 1024;
 const MAX_TAIL = 3 * 1024 * 1024;
@@ -91,13 +92,19 @@ const onData = (buf) => {
   }
   tailChunks.push(buf);
   tailLen += buf.length;
-  while (tailLen > MAX_TAIL && tailChunks.length > 1) {
-    tailLen -= tailChunks.shift().length;
+  while (tailLen > MAX_TAIL && tailChunks.length - tailHead > 1) {
+    tailLen -= tailChunks[tailHead].length;
+    tailHead += 1;
     truncatedCapture = true;
   }
-  if (tailLen > MAX_TAIL && tailChunks.length === 1) {
-    tailChunks[0] = tailChunks[0].subarray(tailChunks[0].length - MAX_TAIL);
-    tailLen = tailChunks[0].length;
+  if (tailHead > 1024 && tailHead * 2 >= tailChunks.length) {
+    tailChunks = tailChunks.slice(tailHead);
+    tailHead = 0;
+  }
+  if (tailLen > MAX_TAIL && tailChunks.length - tailHead === 1) {
+    const only = tailChunks[tailHead];
+    tailChunks[tailHead] = only.subarray(only.length - MAX_TAIL);
+    tailLen = tailChunks[tailHead].length;
     truncatedCapture = true;
   }
 };
@@ -112,9 +119,10 @@ child.on("error", (err) => {
 });
 
 child.on("close", (code, signal) => {
+  const activeTail = tailHead > 0 ? tailChunks.slice(tailHead) : tailChunks;
   const parts = truncatedCapture
-    ? [...headChunks, Buffer.from("\n...[middle output omitted >4MB]...\n"), ...tailChunks]
-    : [...headChunks, ...tailChunks];
+    ? [...headChunks, Buffer.from("\n...[middle output omitted >4MB]...\n"), ...activeTail]
+    : [...headChunks, ...activeTail];
   const raw = Buffer.concat(parts).toString("utf8");
   const exitCode = code !== null && code !== undefined ? code : signal ? 1 : 0;
   const cfg = getEffectiveConfig();

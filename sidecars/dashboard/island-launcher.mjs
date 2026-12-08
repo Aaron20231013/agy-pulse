@@ -30,16 +30,32 @@ export class IslandLauncher {
 
   _cleanMacLock(expectedPid = 0) {
     if (process.platform !== "darwin") return;
+    if (!(expectedPid > 0)) {
+      logDiag("island", "mac_lock_skip", { expectedPid: 0, reason: "no_expected_pid" }, { dataDir: this.dataDir });
+      return;
+    }
     try {
       const lockPath = path.join(this.dataDir, "island-mac.lock");
       if (!fs.existsSync(lockPath)) return;
-      if (expectedPid > 0) {
-        try {
-          const parsed = JSON.parse(fs.readFileSync(lockPath, "utf8"));
-          if (parsed?.pid && Number(parsed.pid) !== expectedPid) return;
-        } catch {}
+      let parsed;
+      try {
+        parsed = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+      } catch (err) {
+        logDiag(
+          "island",
+          "mac_lock_skip",
+          { expectedPid, reason: "invalid_lock_json", err: err?.message || "parse_failed" },
+          { level: "warn", dataDir: this.dataDir }
+        );
+        return;
+      }
+      const lockPid = Number(parsed?.pid || 0);
+      if (lockPid !== expectedPid) {
+        logDiag("island", "mac_lock_skip", { expectedPid, lockPid, reason: "pid_mismatch" }, { dataDir: this.dataDir });
+        return;
       }
       fs.unlinkSync(lockPath);
+      logDiag("island", "mac_lock_cleaned", { expectedPid, lockPid }, { dataDir: this.dataDir });
     } catch {}
   }
 
@@ -131,6 +147,7 @@ export class IslandLauncher {
         child.kill("SIGTERM");
       } catch {}
     }
+    logDiag("island", "stopped", { childPid: pid, markDismissed }, { dataDir: this.dataDir });
     this._cleanMacLock(pid);
     return { ok: true };
   }
