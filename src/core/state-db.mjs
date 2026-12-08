@@ -305,6 +305,55 @@ export class StateStore {
     return typeof v === "string" ? v : "";
   }
 
+  findSessionForCwd(targetCwd, { preferredSessionId = "", isExcluded = null } = {}) {
+    if (!targetCwd || typeof targetCwd !== "string") return "";
+    const targetKey = normalizePathKey(targetCwd);
+    if (!targetKey) return "";
+
+    const matchScore = (wsRaw) => {
+      const wsKey = normalizePathKey(wsRaw);
+      if (!wsKey) return 0;
+      if (targetKey === wsKey) return wsKey.length + 1;
+      const prefix = wsKey.endsWith(path.sep) ? wsKey : `${wsKey}${path.sep}`;
+      if (targetKey.startsWith(prefix)) return wsKey.length;
+      return 0;
+    };
+
+    const pref = String(preferredSessionId || "").trim();
+    if (pref && !(typeof isExcluded === "function" && isExcluded(pref))) {
+      const prefWs = this.resolveSessionWorkspace(pref);
+      if (prefWs && matchScore(prefWs) > 0) return pref;
+    }
+
+    this.open();
+    const rows = this.db
+      .prepare("SELECT key, value_json, updated_at_ms FROM meta WHERE key LIKE 'workspace:%'")
+      .all();
+    if (!rows || rows.length === 0) return "";
+
+    let best = null;
+    for (const row of rows) {
+      const sid = String(row.key || "").slice("workspace:".length).trim();
+      if (!sid) continue;
+      if (typeof isExcluded === "function" && isExcluded(sid)) continue;
+      let wsPath = "";
+      try {
+        const parsed = JSON.parse(row.value_json);
+        if (typeof parsed === "string") wsPath = parsed;
+      } catch {}
+      const score = matchScore(wsPath);
+      if (score <= 0) continue;
+      const turnRow = this.db
+        .prepare("SELECT updated_at_ms FROM meta WHERE key = ?")
+        .get(`turn_seq:${sid}`);
+      const activityMs = Number(turnRow?.updated_at_ms || row.updated_at_ms || 0);
+      if (!best || score > best.score || (score === best.score && activityMs > best.activityMs)) {
+        best = { sid, score, activityMs };
+      }
+    }
+    return best ? best.sid : "";
+  }
+
   getFileRead(sessionId, absPath, subagentId = "") {
     this.open();
     const key = normalizePathKey(absPath);

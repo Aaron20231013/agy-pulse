@@ -320,7 +320,8 @@
     const pct = Math.round((turn.hitRate || 0) * 100);
     rateEl.textContent = dict.hitFmt(pct);
     const isColdStart = Boolean(turn.isColdStart);
-    setTone(rateEl, isColdStart || turn.isBust || pct < 70 ? "muted" : pct < 75 ? "amber" : "jade");
+    const reusePct = Math.round(((turn.prefixReuseRate ?? turn.hitRate) || 0) * 100);
+    setTone(rateEl, isColdStart || turn.isBust ? "muted" : reusePct < 85 && pct < 75 ? "amber" : "jade");
 
     const parts = [];
     if (turn.gapSec > 0) parts.push(dict.gapFmt(turn.gapSec));
@@ -399,7 +400,12 @@
 
     const specKey =
       `${currentLocale}|${convId || ""}|${effectiveStep}|` +
-      list.map((x) => `${x.stepIndex}:${Math.round((x.hitRate || 0) * 100)}:${x.isBust ? 1 : 0}:${x.isColdStart ? 1 : 0}:${x.afterCompaction ? 1 : 0}`).join(",");
+      list
+        .map(
+          (x) =>
+            `${x.stepIndex}:${Math.round((x.hitRate || 0) * 100)}:${Math.round(((x.prefixReuseRate ?? x.hitRate) || 0) * 100)}:${x.isBust ? 1 : 0}:${x.isColdStart ? 1 : 0}:${x.afterCompaction ? 1 : 0}`
+        )
+        .join(",");
     if (specKey === lastSpectrumKey) return;
     lastSpectrumKey = specKey;
     container.textContent = "";
@@ -436,9 +442,10 @@
       btn.setAttribute("aria-label", titleText);
       const bar = document.createElement("span");
       bar.className = "spec-bar";
+      const reusePct = Math.round(((turn.prefixReuseRate ?? turn.hitRate) || 0) * 100);
       if (turn.isColdStart) bar.classList.add("coldstart");
-      else if (turn.isBust || pct < 70) bar.classList.add("cold");
-      else if (pct < 75) bar.classList.add("warn");
+      else if (turn.isBust) bar.classList.add("cold");
+      else if (reusePct < 85 && pct < 75) bar.classList.add("warn");
       bar.style.height = `${Math.max(turn.isColdStart ? 18 : 12, Math.min(100, pct))}%`;
       btn.appendChild(bar);
       btn.addEventListener("click", () => {

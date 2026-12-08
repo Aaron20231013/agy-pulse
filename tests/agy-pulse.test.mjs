@@ -1417,3 +1417,164 @@ test("audit regressions: security, pricing null/SSRF, idle-guard subagent safety
     sb.cleanup();
   }
 });
+
+test("regressions: full-prefix large-delta non-bust, subagent island isolation, cwd-based MCP attribution, and 400-line guard prompt", async () => {
+  const sb = makeSandbox();
+  try {
+    const base = Date.now() - 120_000;
+
+    // 1. Full prefix reuse + large delta (<70% hitRate) must NOT be classified as a bust,
+    //    while genuine prefix loss (replica drift / miss) must still be flagged.
+    const tPath = writeFakeTranscript(sb.agyDir, "conv-prefix-reuse", [
+      {
+        step_index: 1,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        created_at: new Date(base).toISOString(),
+        content: "start"
+      },
+      {
+        step_index: 2,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: new Date(base + 1_000).toISOString(),
+        model: "gemini-4-neon-xhigh",
+        input_tokens: 31344,
+        cache_read_tokens: 0,
+        output_tokens: 800
+      },
+      {
+        step_index: 3,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: new Date(base + 12_000).toISOString(),
+        model: "gemini-4-neon-xhigh",
+        input_tokens: 14297,
+        cache_read_tokens: 31345,
+        output_tokens: 600
+      },
+      {
+        step_index: 4,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: new Date(base + 22_000).toISOString(),
+        model: "gemini-4-neon-xhigh",
+        input_tokens: 35000,
+        cache_read_tokens: 15000,
+        output_tokens: 400
+      }
+    ]);
+    const analyzed = analyzeTranscriptCache(tPath, { conversationId: "conv-prefix-reuse", env: sb.env });
+    assert.equal(analyzed.recentTurns[1].stepIndex, 3);
+    assert.equal(analyzed.recentTurns[1].prefixReuseRate, 1);
+    assert.equal(analyzed.recentTurns[1].isBust, false);
+    assert.equal(analyzed.recentTurns[2].stepIndex, 4);
+    assert.equal(analyzed.recentTurns[2].isBust, true);
+    assert.equal(analyzed.recentTurns[2].bustCause, "prefix_change");
+    assert.equal(analyzed.bustCount, 1);
+
+    // 2. SessionStart for a brand-new subagent must NOT overwrite last_active_conv,
+    //    and sidecar resolveTargetConversation must never switch the island to a subagent.
+    const repoA = path.join(sb.root, "repo-a");
+    const repoB = path.join(sb.root, "repo-b");
+    fs.mkdirSync(repoA, { recursive: true });
+    fs.mkdirSync(repoB, { recursive: true });
+    fs.writeFileSync(path.join(repoA, "a.js"), "export const a = 1;\n", "utf8");
+    fs.writeFileSync(path.join(repoB, "b.js"), "export const b = 2;\n", "utf8");
+
+    writeFakeTranscript(sb.agyDir, "conv-main-a", [
+      { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(base + 30_000).toISOString(), content: "work A" },
+      { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(base + 31_000).toISOString(), model: "gemini-4-neon-xhigh", input_tokens: 20000, cache_read_tokens: 0, output_tokens: 200 }
+    ]);
+    runHookScript("src/hooks/pre-invocation.mjs", { conversation_id: "conv-main-a", cwd: repoA }, sb.env);
+
+    // Subagent triggers SessionStart BEFORE its transcript/summary exists
+    runHookScript("src/hooks/session-start.mjs", { conversation_id: "conv-sub-new", cwd: repoA }, sb.env);
+    const storeCheck = new StateStore({ dbPath: path.join(sb.dataDir, "pulse.db") });
+    try {
+      assert.equal(storeCheck.getMeta("last_active_conv"), "conv-main-a");
+      assert.equal(storeCheck.resolveSessionWorkspace("conv-sub-new"), "");
+    } finally {
+      storeCheck.close();
+    }
+
+    // Even if last_active_conv is polluted with a subagent ID, Floating Island skips it
+    writeFakeTranscript(sb.agyDir, "conv-sub-new", [
+      { step_index: 1, source: "SYSTEM", type: "SYSTEM_MESSAGE", created_at: new Date(base + 35_000).toISOString(), content: "[Message] sender=conv-main-a recipient=conv-sub-new task" },
+      { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(base + 36_000).toISOString(), model: "gemini-4-neon-xhigh", input_tokens: 15000, cache_read_tokens: 0, output_tokens: 100 }
+    ]);
+    const fakeLauncher = { supported: false, platform: process.platform, dismissed: false, isRunning: () => false, launch: () => ({ ok: false }), stop: () => ({ ok: true }) };
+    const ctrl = createDashboardController({ dataDir: sb.dataDir, env: sb.env, islandLauncher: fakeLauncher });
+    try {
+      ctrl.store.setMeta("last_active_conv", "conv-sub-new");
+      ctrl.store.setMeta("last_active_user_at_ms", base + 40_000);
+      const islandStatus = ctrl.getStatus({});
+      assert.equal(islandStatus.conversationId, "conv-main-a");
+    } finally {
+      await ctrl.close();
+    }
+
+    // 3. Concurrent multi-workspace MCP calls attribute sessionId by cwd/path rather than clobbering last_active_conv
+    writeFakeTranscript(sb.agyDir, "conv-main-b", [
+      { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(base + 45_000).toISOString(), content: "work B" },
+      { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(base + 46_000).toISOString(), model: "gemini-4-neon-xhigh", input_tokens: 22000, cache_read_tokens: 0, output_tokens: 200 }
+    ]);
+    runHookScript("src/hooks/pre-invocation.mjs", { conversation_id: "conv-main-b", cwd: repoB }, sb.env);
+
+    const dbStore = new StateStore({ dbPath: path.join(sb.dataDir, "pulse.db") });
+    try {
+      assert.equal(dbStore.getMeta("last_active_conv"), "conv-main-b");
+      assert.equal(dbStore.findSessionForCwd(repoA, { preferredSessionId: "conv-main-b" }), "conv-main-a");
+      assert.equal(dbStore.findSessionForCwd(path.join(repoA, "sub", "dir"), { preferredSessionId: "conv-main-b" }), "conv-main-a");
+      assert.equal(dbStore.findSessionForCwd(repoB, { preferredSessionId: "conv-main-b" }), "conv-main-b");
+    } finally {
+      dbStore.close();
+    }
+
+    // End-to-end MCP server call for repoA while last_active_conv is conv-main-b must log sessionId=conv-main-a
+    const mcpProc = spawnSync(
+      process.execPath,
+      [path.join(REPO_ROOT, "src/mcp/server.mjs")],
+      {
+        input:
+          `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05" } })}\n` +
+          `${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "batch_search", arguments: { cwd: repoA, queries: [{ type: "text", pattern: "export const a" }] } } })}\n`,
+        encoding: "utf8",
+        env: sb.env,
+        timeout: 8000,
+        windowsHide: true
+      }
+    );
+    assert.equal(mcpProc.status, 0);
+    const diagText = fs.readFileSync(path.join(sb.dataDir, "logs", "runtime.jsonl"), "utf8");
+    const toolCallLine = diagText
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((l) => JSON.parse(l))
+      .find((r) => r.comp === "mcp" && r.event === "tool_call" && r.tool === "batch_search");
+    assert.ok(toolCallLine, "expected mcp tool_call log entry");
+    assert.equal(toolCallLine.sessionId, "conv-main-a");
+
+    // 4. Oversized explicit range (>400 lines) and blind read on large files both advertise the <= 400-line cap
+    const hugeVue = path.join(sb.workDir, "BigView.vue");
+    fs.writeFileSync(hugeVue, `<script setup>\n${"const x = 'padding_text_line';\n".repeat(2000)}</script>\n`, "utf8");
+    const overRange = runHookScript(
+      "src/hooks/pre-tool-use.mjs",
+      { conversation_id: "conv-main-a", cwd: sb.workDir, tool_name: "read_file", tool_input: { Path: hugeVue, StartLine: 1, EndLine: 680 } },
+      sb.env
+    );
+    assert.equal(overRange.hookSpecificOutput?.permissionDecision, "deny");
+    assert.match(overRange.hookSpecificOutput.permissionDecisionReason, /680 lines > 400-line limit/);
+    assert.match(overRange.hookSpecificOutput.permissionDecisionReason, /<= 400 lines/);
+
+    const blindLarge = runHookScript(
+      "src/hooks/pre-tool-use.mjs",
+      { conversation_id: "conv-main-a", cwd: sb.workDir, tool_name: "read_file", tool_input: { Path: hugeVue } },
+      sb.env
+    );
+    assert.equal(blindLarge.hookSpecificOutput?.permissionDecision, "deny");
+    assert.match(blindLarge.hookSpecificOutput.permissionDecisionReason, /<= 400 lines/);
+  } finally {
+    sb.cleanup();
+  }
+});

@@ -662,7 +662,8 @@ function estimateAutoTtl(turns, defaultTtlSec) {
   let minExpiredGap = Infinity;
   for (const t of turns) {
     if (!Number.isFinite(t.gapSec) || t.gapSec <= 0) continue;
-    if (!t.isBust && t.hitRate >= 0.75 && t.cachedTokens >= 4000) {
+    const reuseOk = Number.isFinite(t.prefixReuseRate) && t.prefixReuseRate >= 0.9;
+    if (!t.isBust && (t.hitRate >= 0.75 || reuseOk) && t.cachedTokens >= 4000) {
       if (t.gapSec > maxWarmGap && t.gapSec <= 3600) {
         maxWarmGap = t.gapSec;
       }
@@ -857,6 +858,7 @@ export function analyzeTranscriptCache(
         uncachedTokens: counts.uncached,
         outputTokens: counts.output,
         hitRate: Number(hitRate.toFixed(4)),
+        prefixReuseRate: Number(hitRate.toFixed(4)),
         gapSec,
         isBust: false,
         bustCause: null,
@@ -887,8 +889,12 @@ export function analyzeTranscriptCache(
       const prev = i > 0 ? allTurns[i - 1] : null;
       t.isBust = false;
       t.bustCause = null;
+      const prefixReuseRate =
+        prev && prev.totalInput > 0 ? Math.min(1, t.cachedTokens / prev.totalInput) : t.hitRate;
+      t.prefixReuseRate = Number(prefixReuseRate.toFixed(4));
       if (!prev || t.isColdStart || t.afterCompaction) continue;
-      if (prev.totalInput >= 4000 && t.hitRate < 0.7 && t.uncachedTokens >= 4000) {
+      const lostCached = Math.max(0, prev.totalInput - t.cachedTokens);
+      if (prev.totalInput >= 4000 && t.hitRate < 0.7 && prefixReuseRate < 0.7 && lostCached >= 4000) {
         t.isBust = true;
         if (prev.model && t.model && prev.model !== t.model) {
           t.bustCause = "model_switch";
@@ -966,6 +972,7 @@ export function analyzeTranscriptCache(
     cachedTokens: t.cachedTokens,
     uncachedTokens: t.uncachedTokens,
     hitRate: t.hitRate,
+    prefixReuseRate: t.prefixReuseRate,
     gapSec: t.gapSec,
     isBust: t.isBust,
     bustCause: t.bustCause,

@@ -533,8 +533,9 @@ function handleReadFile(ctx, cfg, store) {
   }
 
   // 3-Tier blind large-file read guard
+  const MAX_EXPLICIT_RANGE_LINES = 400;
   const rangeSpan = hasExplicitRange ? reqEnd - reqStart + 1 : Infinity;
-  const isBlindRead = !hasExplicitRange || rangeSpan > 400;
+  const isBlindRead = !hasExplicitRange || rangeSpan > MAX_EXPLICIT_RANGE_LINES;
 
   if (cfg.readGuard !== false && isBlindRead) {
     if (isNoiseFile(absPath, st.size) && st.size > cfg.noiseMaxReadBytes) {
@@ -559,7 +560,7 @@ function handleReadFile(ctx, cfg, store) {
         returnedBytes: outBytes
       });
       return deny(
-        `[agy-pulse] Blocked blind read on noise/generated file \`${path.basename(absPath)}\` (${(st.size / 1024).toFixed(1)} KB > ${(cfg.noiseMaxReadBytes / 1024).toFixed(0)} KB). Search with \`batch_search\` or read slices with \`read_slices\`.\n${outline}`
+        `[agy-pulse] Blocked ${hasExplicitRange ? `oversized (${rangeSpan} lines > ${MAX_EXPLICIT_RANGE_LINES}-line limit)` : "blind"} read on noise/generated file \`${path.basename(absPath)}\` (${(st.size / 1024).toFixed(1)} KB > ${(cfg.noiseMaxReadBytes / 1024).toFixed(0)} KB). Search with \`batch_search\` or read <= ${MAX_EXPLICIT_RANGE_LINES}-line slices via \`read_slices\`.\n${outline}`
       );
     }
 
@@ -585,7 +586,9 @@ function handleReadFile(ctx, cfg, store) {
         returnedBytes: outBytes
       });
       return deny(
-        `[agy-pulse] Blocked blind read on large file \`${path.basename(absPath)}\` (${(st.size / 1024).toFixed(1)} KB > ${(cfg.maxReadBytes / 1024).toFixed(0)} KB). Pick exact line ranges via \`read_slices\` or \`read_file\` with StartLine/EndLine:\n${outline}`
+        hasExplicitRange
+          ? `[agy-pulse] Blocked oversized read on large file \`${path.basename(absPath)}\` (${rangeSpan} lines > ${MAX_EXPLICIT_RANGE_LINES}-line limit, ${(st.size / 1024).toFixed(1)} KB). Use \`read_slices\` or \`read_file\` with StartLine/EndLine spanning <= ${MAX_EXPLICIT_RANGE_LINES} lines per call:\n${outline}`
+          : `[agy-pulse] Blocked blind read on large file \`${path.basename(absPath)}\` (${(st.size / 1024).toFixed(1)} KB > ${(cfg.maxReadBytes / 1024).toFixed(0)} KB). Pick exact line ranges (<= ${MAX_EXPLICIT_RANGE_LINES} lines per call) via \`read_slices\` or \`read_file\` with StartLine/EndLine:\n${outline}`
       );
     }
 
