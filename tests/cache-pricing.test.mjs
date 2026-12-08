@@ -414,6 +414,106 @@ test("hybrid pricing: builtin zero-network, remote cache, SSRF IPv4/IPv6 guard, 
     // CHECKPOINT: (10k*3 + 400k*0.15 + 10k*15)/1e6 = 0.24; Turn: (10k*3 + 1k*15)/1e6 = 0.045 => total 0.285
     assert.ok(Math.abs(cpAnalyzed.cost.mainSpentUsd - 0.285) < 0.002, `mainSpentUsd=${cpAnalyzed.cost.mainSpentUsd}`);
     assert.equal(cpAnalyzed.cost.hasFallbackPricing, false, "-1m suffix must hit builtin pricing");
+
+    // Fork boundary cost separation + [fork] bloat prefix + update_focus exclusion + UUID brain path stripping
+    const encodeVarint = (n) => {
+      const out = [];
+      let v = BigInt(n);
+      while (v >= 0x80n) {
+        out.push(Number((v & 0x7fn) | 0x80n));
+        v >>= 7n;
+      }
+      out.push(Number(v));
+      return Buffer.from(out);
+    };
+    const encodeLenField = (fieldNum, payload) =>
+      Buffer.concat([encodeVarint((fieldNum << 3) | 2), encodeVarint(payload.length), payload]);
+    const forkAtMs = base + 50_000;
+    const forkSec = Math.floor(forkAtMs / 1000);
+    const tsBuf = Buffer.concat([encodeVarint((1 << 3) | 0), encodeVarint(forkSec)]);
+    const parentId = "db090174-e510-4374-96a7-5abb620a9b92";
+    const forkRawSummary = Buffer.concat([encodeLenField(7, tsBuf), encodeLenField(24, Buffer.from(parentId, "utf8"))]);
+    const forkPath = writeFakeTranscript(sb.agyDir, "conv-forked-v13", [
+      { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(base).toISOString(), content: "v1.2 start" },
+      {
+        step_index: 2,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: new Date(base + 10_000).toISOString(),
+        model: "gemini-4-neon-xhigh",
+        input_tokens: 100000,
+        cache_read_tokens: 0,
+        output_tokens: 10000,
+        tool_calls: [
+          { name: "update_focus", args: { focus: "Writing v1.2 plan" } },
+          { name: "write_file", args: { Path: "/Users/me/.gemini/antigravity/brain/975a87d9-1dca-47bd-9012-89b53b627187/v12_plan.md", Content: "x".repeat(5000) } }
+        ]
+      },
+      {
+        step_index: 3,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: new Date(base + 20_000).toISOString(),
+        model: "gemini-4-neon-xhigh",
+        input_tokens: 24000,
+        cache_read_tokens: 100000,
+        output_tokens: 1000
+      },
+      { step_index: 4, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(forkAtMs + 5_000).toISOString(), content: "v1.3 post-fork" },
+      {
+        step_index: 5,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: new Date(forkAtMs + 10_000).toISOString(),
+        model: "gemini-4-neon-xhigh",
+        input_tokens: 10000,
+        cache_read_tokens: 124000,
+        output_tokens: 2000,
+        tool_calls: [
+          { name: "update_focus", args: { focus: "Building v1.3 script" } },
+          { name: "write_file", args: { Path: "/repo/scripts/build_v13.py", Content: "y".repeat(4000) } }
+        ]
+      },
+      {
+        step_index: 6,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: new Date(forkAtMs + 20_000).toISOString(),
+        model: "gemini-4-neon-xhigh",
+        input_tokens: 18000,
+        cache_read_tokens: 134000,
+        output_tokens: 1000
+      }
+    ]);
+    seedSummariesDb(sb.agyDir, [
+      {
+        id: "conv-forked-v13",
+        title: "乐乐剧本V1.3",
+        workspaceUris: '["file:///tmp/drama-studio"]',
+        lastUserInputTime: new Date(forkAtMs + 5_000).toISOString(),
+        lastModifiedTime: new Date(forkAtMs + 20_000).toISOString(),
+        rawSummary: forkRawSummary
+      }
+    ]);
+    const forkAnalysis = analyzeTranscriptCache(forkPath, {
+      conversationId: "conv-forked-v13",
+      dataDir: sb.dataDir,
+      env: sb.env
+    });
+    assert.equal(forkAnalysis.forkedFromConversationId, parentId);
+    assert.equal(forkAnalysis.forkCreatedAtMs, forkSec * 1000);
+    assert.equal(forkAnalysis.sessionStartMs, forkSec * 1000);
+    assert.equal(forkAnalysis.currentContextTokens, 152000, "context window reflects full active window");
+    assert.equal(forkAnalysis.turnCount, 2, "turnCount scoped to post-fork turns");
+    assert.equal(forkAnalysis.recentTurns.length, 2, "spectrum scoped to post-fork turns");
+    // Pre-fork: step2 (0.45) + step3 (0.102) = 0.552; Post-fork: step5 (0.0786) + step6 (0.0891) = 0.1677
+    assert.ok(Math.abs(forkAnalysis.cost.inheritedSpentUsd - 0.552) < 0.001, `inheritedSpentUsd=${forkAnalysis.cost.inheritedSpentUsd}`);
+    assert.ok(Math.abs(forkAnalysis.cost.mainSpentUsd - 0.1677) < 0.001, `mainSpentUsd=${forkAnalysis.cost.mainSpentUsd}`);
+    // Top deltas skip update_focus, strip brain UUID parent dir, and tag pre-fork delta with [fork]
+    assert.equal(forkAnalysis.topContextDeltas[0].label, "[fork] write_file(v12_plan.md)");
+    assert.equal(forkAnalysis.topContextDeltas[0].inherited, true);
+    assert.equal(forkAnalysis.topContextDeltas[1].label, "write_file(scripts/build_v13.py)");
+    assert.equal(forkAnalysis.topContextDeltas[1].inherited, false);
   } finally {
     await new Promise((r) => mockServer.close(() => r()));
     sb.cleanup();

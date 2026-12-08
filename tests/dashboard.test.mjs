@@ -131,6 +131,53 @@ test("dashboard sidecar: loopback security, 401/403/405/413/415, removed legacy 
     assert.equal(selRes.ok, true);
     assert.equal(selRes.status.conversationId, "conv-1");
 
+    // Host last_user_view_time tracks tab views automatically without hijack from same-tab heartbeats
+    const annDir = path.join(sb.agyDir, "annotations");
+    fs.mkdirSync(annDir, { recursive: true });
+    const viewBaseSec = Math.floor(Date.now() / 1000) + 10;
+    fs.writeFileSync(
+      path.join(annDir, "conv-2.pbtxt"),
+      `title:"Conv Two" last_user_view_time:{seconds:${viewBaseSec} nanos:100000000}\n`,
+      "utf8"
+    );
+    const islandByTabView = await (await fetch(`${bridge.url}/api/status`, { headers: { "X-Pulse-Token": bridge.token } })).json();
+    assert.equal(islandByTabView.conversationId, "conv-2", "viewing conv-2 tab must switch island even without a new message");
+
+    // Manually click conv-1 while still sitting on conv-2 tab -> same-tab heartbeat on conv-2 must NOT snap back
+    const selBack = await (
+      await fetch(`${bridge.url}/api/island`, {
+        method: "POST",
+        headers: { "X-Pulse-Token": bridge.token, "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "selectConversation", conversationId: "conv-1" })
+      })
+    ).json();
+    assert.equal(selBack.status.conversationId, "conv-1");
+
+    fs.writeFileSync(
+      path.join(annDir, "conv-2.pbtxt"),
+      `title:"Conv Two" last_user_view_time:{seconds:${viewBaseSec + 30} nanos:200000000}\n`,
+      "utf8"
+    );
+    const islandHoldManual = await (await fetch(`${bridge.url}/api/status`, { headers: { "X-Pulse-Token": bridge.token } })).json();
+    assert.equal(islandHoldManual.conversationId, "conv-1", "same-tab heartbeat must not override manual chip selection");
+
+    // Switching to a genuinely different tab (conv-1) supersedes manual pin and restores normal view tracking
+    fs.writeFileSync(
+      path.join(annDir, "conv-1.pbtxt"),
+      `title:"Conv One" last_user_view_time:{seconds:${viewBaseSec + 45} nanos:300000000}\n`,
+      "utf8"
+    );
+    const islandConfirm1 = await (await fetch(`${bridge.url}/api/status`, { headers: { "X-Pulse-Token": bridge.token } })).json();
+    assert.equal(islandConfirm1.conversationId, "conv-1");
+
+    fs.writeFileSync(
+      path.join(annDir, "conv-2.pbtxt"),
+      `title:"Conv Two" last_user_view_time:{seconds:${viewBaseSec + 60} nanos:400000000}\n`,
+      "utf8"
+    );
+    const islandFollowBack2 = await (await fetch(`${bridge.url}/api/status`, { headers: { "X-Pulse-Token": bridge.token } })).json();
+    assert.equal(islandFollowBack2.conversationId, "conv-2", "switching back to conv-2 after manual pin cleared must follow immediately");
+
     // Locale switch persists EN / ZH
     const locEnJson = await (
       await fetch(`${bridge.url}/api/island`, {
@@ -269,6 +316,8 @@ test("dashboard UI bundle & native macOS/Windows islands static integrity checks
   assert.match(paneHtml, /st\.dotTone/);
   assert.match(paneHtml, /isPanelLayoutVisible/);
   assert.match(paneHtml, /ResizeObserver/);
+  assert.match(paneHtml, /panelSignalAtMs = wasPanelLayoutVisible \? Date\.now\(\) : 0/);
+  assert.match(paneHtml, /inheritedSpentUsd/);
   // Lightweight inline bridge replaces /preload.js to prevent get-conversation-metadata event accumulation
   assert.doesNotMatch(paneHtml, /<script src="\/preload\.js">/);
   assert.match(paneHtml, /window\.sidecar = \{/);
@@ -285,6 +334,7 @@ test("dashboard UI bundle & native macOS/Windows islands static integrity checks
   assert.match(macIslandSrc, /st\.hitTone/);
   assert.match(macIslandSrc, /st\.dotTone/);
   assert.match(macIslandSrc, /\.toFixed\(2\) \+ "M"/);
+  assert.match(macIslandSrc, /wsCounts\[s\.workspaceName\] > 1/);
 
   // Windows WPF island checks
   const winIslandSrc = fs.readFileSync(path.join(REPO_ROOT, "sidecars/dashboard/island-win.ps1"), "utf8");
@@ -307,6 +357,7 @@ test("dashboard UI bundle & native macOS/Windows islands static integrity checks
   assert.match(winIslandSrc, /FromMilliseconds\(5000\)/);
   assert.match(winIslandSrc, /\$st\.hitTone/);
   assert.match(winIslandSrc, /\$st\.dotTone/);
+  assert.match(winIslandSrc, /\$wsCounts\[\[string\]\$rs\.workspaceName\] -gt 1/);
 
   if (process.platform === "win32") {
     const psOut = spawnSync(

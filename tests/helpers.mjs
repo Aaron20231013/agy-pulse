@@ -94,7 +94,8 @@ export function seedSummariesDb(agyDir, rows = []) {
       nesting_depth INTEGER NOT NULL DEFAULT 0,
       killed INTEGER NOT NULL DEFAULT 0,
       last_modified_time TEXT NOT NULL DEFAULT '',
-      last_user_input_time TEXT NOT NULL DEFAULT ''
+      last_user_input_time TEXT NOT NULL DEFAULT '',
+      raw_summary BLOB
     );
     CREATE TABLE IF NOT EXISTS conversation_parents (
       conversation_id TEXT PRIMARY KEY,
@@ -102,7 +103,7 @@ export function seedSummariesDb(agyDir, rows = []) {
     );
   `);
   const ins = sdb.prepare(
-    "INSERT OR REPLACE INTO conversation_summaries (conversation_id, title, workspace_uris, status, parent_conversation_id, nesting_depth, last_modified_time, last_user_input_time) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    "INSERT OR REPLACE INTO conversation_summaries (conversation_id, title, workspace_uris, status, parent_conversation_id, nesting_depth, last_modified_time, last_user_input_time, raw_summary) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
   );
   for (const r of rows) {
     ins.run(
@@ -113,7 +114,8 @@ export function seedSummariesDb(agyDir, rows = []) {
       r.parentId || "",
       Number(r.nestingDepth || 0),
       r.lastModifiedTime || "",
-      r.lastUserInputTime || ""
+      r.lastUserInputTime || "",
+      r.rawSummary ?? null
     );
   }
   sdb.close();

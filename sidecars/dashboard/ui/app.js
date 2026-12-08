@@ -88,8 +88,8 @@
     return true;
   }
 
-  let panelSignalAtMs = 0;
   let wasPanelLayoutVisible = isPanelLayoutVisible();
+  let panelSignalAtMs = wasPanelLayoutVisible ? Date.now() : 0;
 
   function markPanelActive() {
     if (isPanelLayoutVisible()) {
@@ -324,6 +324,7 @@
     const cost = st.cost || {};
     const spentUsd = Number(cost.spentUsd || 0);
     const subSpentUsd = Number(cost.subagentSpentUsd || 0);
+    const inheritedSpentUsd = Number(cost.inheritedSpentUsd || 0);
     const savedTotalUsd = Number(cost.savedTotalUsd || 0);
     const directSavedUsd = Number(cost.directSavedUsd || 0);
     const reuseSavedUsd = Number(cost.reuseSavedUsd || 0);
@@ -333,9 +334,13 @@
     dom.costSpent.textContent = `≈ ${fmtUsd(spentUsd)}`;
     dom.costSpentSub.textContent = cost.remoteFetchPending
       ? dict.costSubFetching
-      : subSpentUsd > 0
-        ? dict.costSubWithSub(fmtUsd(subSpentUsd))
-        : dict.costSubSession;
+      : inheritedSpentUsd > 0 && subSpentUsd > 0
+        ? dict.costSubForkWithSub(fmtUsd(subSpentUsd), fmtUsd(inheritedSpentUsd))
+        : inheritedSpentUsd > 0
+          ? dict.costSubFork(fmtUsd(inheritedSpentUsd))
+          : subSpentUsd > 0
+            ? dict.costSubWithSub(fmtUsd(subSpentUsd))
+            : dict.costSubSession;
 
     dom.costSaved.textContent = `≈ ${fmtUsd(savedTotalUsd)}`;
     dom.costSavedSub.textContent =
@@ -559,6 +564,7 @@
     const nowVisible = isPanelLayoutVisible();
     if (nowVisible && !wasPanelLayoutVisible) {
       wasPanelLayoutVisible = true;
+      markPanelActive();
       poll();
     } else if (!nowVisible && wasPanelLayoutVisible) {
       wasPanelLayoutVisible = false;
