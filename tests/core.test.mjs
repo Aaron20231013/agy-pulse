@@ -134,8 +134,20 @@ test("state-db: reads, snapshots, per-file savings budget, WAL/user_version, nes
   const sb = makeSandbox("agy-core-db-");
   try {
     withStore(sb.dataDir, (store) => {
-      assert.equal(store.db.prepare("PRAGMA wal_autocheckpoint").get().wal_autocheckpoint, 200);
+      assert.equal(store.db.prepare("PRAGMA wal_autocheckpoint").get().wal_autocheckpoint, 64);
       assert.equal(store.db.prepare("PRAGMA user_version").get().user_version, 2);
+      assert.ok(store.checkpointWal("PASSIVE"));
+
+      // recordFileReadSaving clamps returned_bytes <= raw_bytes and skips 0-saving inserts
+      const tinyFile = path.join(sb.workDir, "tiny.mjs");
+      fs.writeFileSync(tinyFile, "export const t = 1;\n", "utf8");
+      store.recordFileReadSaving({ sessionId: "conv-clamp", kind: "mcp_read_slices", tool: "read_slices", filePath: tinyFile, fileSize: 500, returnedBytes: 600 });
+      assert.equal(store.db.prepare("SELECT count(*) AS c FROM savings_events WHERE session_id = 'conv-clamp'").get().c, 0);
+      store.recordFileReadSaving({ sessionId: "conv-clamp", kind: "mcp_read_slices", tool: "read_slices", filePath: tinyFile, fileSize: 1000, returnedBytes: 400 });
+      store.recordFileReadSaving({ sessionId: "conv-clamp", kind: "mcp_read_slices", tool: "read_slices", filePath: tinyFile, fileSize: 1000, returnedBytes: 900 });
+      const clampRow = store.db.prepare("SELECT raw_bytes, returned_bytes, saved_bytes FROM savings_events WHERE session_id = 'conv-clamp'").get();
+      assert.equal(clampRow.returned_bytes, 1000);
+      assert.equal(clampRow.saved_bytes, 0);
 
       const realFile = path.join(sb.workDir, "sample.mjs");
       fs.writeFileSync(realFile, "export const x = 1;\n", "utf8");
@@ -342,9 +354,27 @@ test("outline extractor, sensitive outline cache skip, and compact unified diff"
 test("cli-rules identifies filterable commands, compacts diffs/45-line tail, and expands tilde in cat guard", () => {
   assert.equal(shouldFilterCommand("git diff").match, true);
   assert.equal(shouldFilterCommand("git diff -- src/app.js").match, false);
+  assert.equal(shouldFilterCommand("git status -s").match, false);
+  assert.equal(shouldFilterCommand("git log -n 10 --oneline").match, false);
+  assert.equal(shouldFilterCommand("docker logs -f app").match, false);
+  assert.equal(shouldFilterCommand("vitest").match, false);
+  assert.equal(shouldFilterCommand("vitest run").match, true);
+  assert.equal(shouldFilterCommand('git commit -m "fix git diff"').match, false);
+  assert.equal(shouldFilterCommand("git status && npm test").rule, "node-test");
   assert.equal(shouldFilterCommand("npm test").match, true);
   assert.equal(shouldFilterCommand("git diff | head -n 20").match, false);
   assert.equal(shouldFilterCommand("echo hello > out.txt").match, false);
+
+  // compactTestOrBuildLog captures TypeError and preserves tail on non-zero exit even when earlier lines say "passed"
+  const crashLog = [
+    "step 1 passed",
+    ...Array.from({ length: 180 }, (_, i) => `ok line ${i} ${".".repeat(50)}`),
+    "TypeError: cannot read properties of undefined",
+    "    at run (src/app.mjs:42:5)"
+  ].join("\n");
+  const crashCompacted = compactCliOutput(crashLog, { rule: "node-test", maxBytes: 3000, exitCode: 1 });
+  assert.equal(crashCompacted.compacted, true);
+  assert.match(crashCompacted.text, /TypeError/);
 
   const bigDiff =
     "diff --git a/src/a.js b/src/a.js\n@@ -1,5 +1,5 @@\n" +

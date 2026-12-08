@@ -402,6 +402,18 @@ test("hybrid pricing: builtin zero-network, remote cache, SSRF IPv4/IPv6 guard, 
     assert.ok(Math.abs(analysis.cost.spentUsd - 1.611) < 0.002, `spentUsd=${analysis.cost.spentUsd}`);
     assert.equal(analysis.cost.modelsUsedCount, 3);
     assert.ok(Math.abs(computeTranscriptCost(mainPath, { dataDir: sb.dataDir, env: sb.env }).spentUsd - 1.386) < 0.002);
+
+    // CHECKPOINT spend accounting + manual /compact deduplication + -1m suffix matching
+    const cpPath = writeFakeTranscript(sb.agyDir, "conv-cp-cost", [
+      { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(base).toISOString(), content: "/compact" },
+      { step_index: 2, source: "SYSTEM", type: "CHECKPOINT", created_at: new Date(base + 1000).toISOString(), model: "gemini-4-neon-xhigh", input_tokens: 10000, cache_read_tokens: 400000, output_tokens: 10000 },
+      { step_index: 3, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(base + 2000).toISOString(), model: "claude-sonnet-4-6-1m", input_tokens: 10000, cache_read_tokens: 0, output_tokens: 1000 }
+    ]);
+    const cpAnalyzed = analyzeTranscriptCache(cpPath, { conversationId: "conv-cp-cost", dataDir: sb.dataDir, env: sb.env });
+    assert.equal(cpAnalyzed.compactionCount, 1, "manual /compact + CHECKPOINT should count as 1 compaction");
+    // CHECKPOINT: (10k*3 + 400k*0.15 + 10k*15)/1e6 = 0.24; Turn: (10k*3 + 1k*15)/1e6 = 0.045 => total 0.285
+    assert.ok(Math.abs(cpAnalyzed.cost.mainSpentUsd - 0.285) < 0.002, `mainSpentUsd=${cpAnalyzed.cost.mainSpentUsd}`);
+    assert.equal(cpAnalyzed.cost.hasFallbackPricing, false, "-1m suffix must hit builtin pricing");
   } finally {
     await new Promise((r) => mockServer.close(() => r()));
     sb.cleanup();

@@ -8,7 +8,7 @@ import { readHookStdin, resolveHookContext, writeHookOutput } from "./runtime.mj
 function extractEditedPaths(toolInput, cwd) {
   const paths = new Set();
   if (!toolInput || typeof toolInput !== "object") return [];
-  for (const key of ["Path", "path", "TargetFile", "targetFile", "AbsolutePath"]) {
+  for (const key of ["Path", "path", "TargetFile", "targetFile", "AbsolutePath", "file_path"]) {
     if (typeof toolInput[key] === "string" && toolInput[key].trim()) {
       const norm = normalizeUserPath(toolInput[key], cwd);
       if (norm) paths.add(norm);
@@ -39,6 +39,9 @@ function stripVerifySection(text) {
 
 function isCancelledResponse(toolResponse, raw) {
   if (raw?.cancelled === true || raw?.canceled === true) return true;
+  if (typeof raw?.error === "string" && /(?:user cancelled|cancelled by user|canceled by user|operation cancelled|aborted by user)/i.test(raw.error)) {
+    return true;
+  }
   if (toolResponse && typeof toolResponse === "object") {
     if (toolResponse.cancelled === true || toolResponse.canceled === true) return true;
     if (toolResponse.ok === true || toolResponse.isError === false) return false;
@@ -46,7 +49,7 @@ function isCancelledResponse(toolResponse, raw) {
   const text = stripVerifySection(
     typeof toolResponse === "string" ? toolResponse : toolResponse ? JSON.stringify(toolResponse) : ""
   );
-  return /(?:user cancelled operation|cancelled by user|canceled by user|operation cancelled)/i.test(text);
+  return /(?:user cancelled operation|cancelled by user|canceled by user|operation cancelled|aborted by user)/i.test(text);
 }
 
 function isFailedResponse(toolResponse, raw) {

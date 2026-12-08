@@ -4,15 +4,16 @@ import path from "node:path";
 import { logDiag } from "../../core/diag-log.mjs";
 import { getOrBuildCachedOutline } from "../../core/outline.mjs";
 import { detectSensitiveFile, normalizeUserPath, redactSecrets } from "../../core/security.mjs";
-import { readConversationMeta } from "../../core/summary-meta.mjs";
 import { buildCompactUnifiedDiff } from "../../core/text-diff.mjs";
-import { syncTranscriptToStore } from "../runtime.mjs";
+import { resolveConversationRole, syncTranscriptToStore } from "../runtime.mjs";
 
 const MAX_EXPLICIT_RANGE_LINES = 400;
+const READ_FILE_MAX_BYTES = 46080;
 const NOISE_EXTS = new Set([".lock", ".map", ".svg", ".csv", ".tsv", ".log", ".har", ".snap"]);
 const NOISE_NAMES = new Set(["package-lock.json", "yarn.lock", "pnpm-lock.yaml", "cargo.lock", "poetry.lock", "composer.lock"]);
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"]);
-const BINARY_MEDIA_EXTS = new Set([...IMAGE_EXTS, ".pdf", ".mp4", ".mov", ".mp3", ".wav", ".zip", ".gz", ".tar", ".wasm"]);
+const MULTIMODAL_EXTS = new Set([...IMAGE_EXTS, ".pdf", ".mp4", ".mov", ".mp3", ".wav"]);
+const BINARY_NON_MULTIMODAL_EXTS = new Set([".zip", ".gz", ".tar", ".wasm"]);
 
 function isMinifiedHead(absPath) {
   let fd;
@@ -58,31 +59,62 @@ function isExempt(absPath, cfg) {
   return false;
 }
 
-function measureHeadBytes(absPath, maxLines, fileSize) {
-  const fallback = Math.min(fileSize, maxLines * 64);
-  if (!absPath || maxLines <= 0 || fileSize <= 0) return fallback;
-  const readCap = Math.min(fileSize, 128 * 1024);
+function measureHeadSlice(absPath, maxLines, fileSize) {
+  const fallbackBytes = Math.min(fileSize, READ_FILE_MAX_BYTES, maxLines * 64);
+  if (!absPath || maxLines <= 0 || fileSize <= 0) {
+    return { bytes: fallbackBytes, actualEndLine: maxLines, fitsAll: false };
+  }
+  const readCap = Math.min(fileSize, READ_FILE_MAX_BYTES);
   let fd;
   try {
     fd = fs.openSync(absPath, "r");
     const buf = Buffer.allocUnsafe(readCap);
     const n = fs.readSync(fd, buf, 0, readCap, 0);
-    let lines = 0;
+    let newlines = 0;
     for (let i = 0; i < n; i++) {
       if (buf[i] === 0x0a) {
-        lines += 1;
-        if (lines >= maxLines) return i + 1;
+        newlines += 1;
+        if (newlines >= maxLines) {
+          const hitEof = i + 1 === fileSize;
+          return { bytes: i + 1, actualEndLine: maxLines, fitsAll: hitEof };
+        }
       }
     }
-    return n < fileSize ? Math.min(fileSize, n) : fileSize;
+    const reachedEof = n >= fileSize;
+    if (reachedEof) {
+      const totalLines = n === 0 ? 0 : buf[n - 1] === 0x0a ? newlines : newlines + 1;
+      return { bytes: fileSize, actualEndLine: totalLines, fitsAll: totalLines <= maxLines };
+    }
+    // Truncated at READ_FILE_MAX_BYTES before hitting maxLines: only complete lines before truncation are guaranteed in context
+    return { bytes: n, actualEndLine: Math.max(1, newlines), fitsAll: false };
   } catch {
-    return fallback;
+    return { bytes: fallbackBytes, actualEndLine: maxLines, fitsAll: false };
   } finally {
     if (fd !== undefined) {
       try {
         fs.closeSync(fd);
       } catch {}
     }
+  }
+}
+
+function clampRecordedRangeEnd(absPath, reqStart, reqEnd, fileSize) {
+  if (!absPath || reqEnd <= reqStart || fileSize <= READ_FILE_MAX_BYTES) return reqEnd;
+  try {
+    const content = fs.readFileSync(absPath, "utf8");
+    const lines = content.split(/\r?\n/);
+    const startIdx = Math.max(0, reqStart - 1);
+    const endIdx = Math.min(lines.length - 1, reqEnd - 1);
+    let accBytes = 0;
+    let lastFitLine = reqStart;
+    for (let i = startIdx; i <= endIdx; i++) {
+      accBytes += Buffer.byteLength(lines[i], "utf8") + 1;
+      if (accBytes > READ_FILE_MAX_BYTES) break;
+      lastFitLine = i + 1;
+    }
+    return lastFitLine;
+  } catch {
+    return reqEnd;
   }
 }
 
@@ -207,7 +239,7 @@ function tryDiffRead({ ctx, cfg, store, absPath, st, prevRead, isSensitive, isSu
     }
 
     const diffRes = buildCompactUnifiedDiff(snap.content, curText, {
-      fileName: path.basename(absPath),
+      label: path.basename(absPath),
       maxBytes: cfg.diffReadMaxBytes
     });
     if (!diffRes.changed || diffRes.truncated || !diffRes.diff) return null;
@@ -326,7 +358,12 @@ function applyLargeFileGuard({ ctx, cfg, store, absPath, st, isSensitive, hasExp
     const startKey = useLower ? "startLine" : "StartLine";
     const endKey = useLower ? "endLine" : "EndLine";
     const maxLines = cfg.readHeadMaxLines || 250;
-    const actualHeadBytes = measureHeadBytes(absPath, maxLines, st.size);
+    const head = measureHeadSlice(absPath, maxLines, st.size);
+    // If the entire file already fits in <= maxLines and <= READ_FILE_MAX_BYTES,
+    // skip rewriting so we avoid useless hook notices and preserve full-read snapshots.
+    if (head.fitsAll && st.size <= READ_FILE_MAX_BYTES) {
+      return null;
+    }
     store.upsertFileRead({
       sessionId: ctx.sessionId,
       subagentId: ctx.subagentId,
@@ -334,9 +371,9 @@ function applyLargeFileGuard({ ctx, cfg, store, absPath, st, isSensitive, hasExp
       mtimeMs: st.mtimeMs,
       fileSize: st.size,
       startLine: 1,
-      endLine: maxLines,
+      endLine: head.actualEndLine,
       isFull: false,
-      readBytes: actualHeadBytes,
+      readBytes: head.bytes,
       turnSeq,
       contextTokens: latestContextTokens
     });
@@ -347,7 +384,7 @@ function applyLargeFileGuard({ ctx, cfg, store, absPath, st, isSensitive, hasExp
       tool: ctx.toolName,
       filePath: absPath,
       fileSize: st.size,
-      returnedBytes: actualHeadBytes
+      returnedBytes: head.bytes
     });
     logAction(cfg, {
       action: "rewrite",
@@ -356,11 +393,12 @@ function applyLargeFileGuard({ ctx, cfg, store, absPath, st, isSensitive, hasExp
       sessionId: ctx.sessionId,
       target: path.basename(absPath),
       maxLines,
+      actualEndLine: head.actualEndLine,
       rawBytes: st.size,
-      returnedBytes: actualHeadBytes
+      returnedBytes: head.bytes
     });
     return allowWithUpdate(
-      { ...ctx.toolInput, [startKey]: 1, [endKey]: maxLines },
+      { [startKey]: 1, [endKey]: maxLines },
       `[agy-pulse] Capped unbounded read of ${path.basename(absPath)} (${(st.size / 1024).toFixed(1)} KB) to lines 1-${maxLines}.`
     );
   }
@@ -411,9 +449,9 @@ export function handleReadFile(ctx, cfg, store, { deny, allowWithUpdate }) {
   }
 
   const ext = path.extname(absPath).toLowerCase();
-  const isImage = IMAGE_EXTS.has(ext);
-  // Skip non-image binary media or exempt files BEFORE touching transcript/summaries DB
-  if (!isImage && (BINARY_MEDIA_EXTS.has(ext) || isExempt(absPath, cfg))) {
+  const isMultimodal = MULTIMODAL_EXTS.has(ext);
+  // Skip non-multimodal binary archives or exempt files BEFORE touching transcript/summaries DB
+  if (!isMultimodal && (BINARY_NON_MULTIMODAL_EXTS.has(ext) || isExempt(absPath, cfg))) {
     return {};
   }
 
@@ -421,28 +459,36 @@ export function handleReadFile(ctx, cfg, store, { deny, allowWithUpdate }) {
   const endLine = Number(ctx.toolInput.EndLine ?? ctx.toolInput.endLine ?? 0);
   const byteOffset = Number(ctx.toolInput.ByteOffset ?? ctx.toolInput.byteOffset ?? 0);
   const hasByteOffset = Number.isFinite(byteOffset) && byteOffset > 0;
-  const hasExplicitRange = startLine > 0 && endLine >= startLine;
+  const isInvertedRange = startLine > 0 && endLine > 0 && endLine < startLine;
+  const hasExplicitRange = (startLine > 0 && endLine >= startLine) || (startLine <= 0 && endLine > 0);
   const hasPartialStart = startLine > 0 && endLine <= 0;
 
-  if (!isImage && (hasByteOffset || hasPartialStart)) {
+  if (!isMultimodal && (hasByteOffset || hasPartialStart || isInvertedRange)) {
     return {};
   }
 
   const { latestContextTokens, transcriptPath } = syncTranscriptToStore(ctx, store, { config: cfg });
   let isSubagent = Boolean(ctx.isSubagent);
+  let subagentChecked = isSubagent;
   const resolveSubagent = () => {
-    if (!isSubagent && ctx.conversationId) {
-      isSubagent = readConversationMeta(ctx.conversationId, { transcriptPath }).isSubagent;
+    if (!subagentChecked && ctx.conversationId) {
+      subagentChecked = true;
+      isSubagent = resolveConversationRole(ctx.conversationId, store, {
+        transcriptPath,
+        isSubagentHint: ctx.isSubagent,
+        parentHint: ctx.parentConversationId
+      }).isSubagent;
     }
     return isSubagent;
   };
 
-  if (isImage) {
+  if (isMultimodal) {
     if (
       cfg.imageGuardMinContextTokens > 0 &&
       latestContextTokens >= cfg.imageGuardMinContextTokens &&
       !resolveSubagent()
     ) {
+      const mediaKind = IMAGE_EXTS.has(ext) ? "image" : "multimodal media";
       logAction(
         cfg,
         {
@@ -451,12 +497,13 @@ export function handleReadFile(ctx, cfg, store, { deny, allowWithUpdate }) {
           tool: ctx.toolName,
           sessionId: ctx.sessionId,
           target: path.basename(absPath),
+          ext,
           contextTokens: latestContextTokens
         },
         "warn"
       );
       return deny(
-        `[agy-pulse] Main context is ${(latestContextTokens / 1000).toFixed(1)}k tokens (>=${(cfg.imageGuardMinContextTokens / 1000).toFixed(0)}k). Reading image \`${path.basename(absPath)}\` directly risks KV-cache invalidation and TTFT spikes. Delegate image inspection to a subagent returning text-only findings.`
+        `[agy-pulse] Main context is ${(latestContextTokens / 1000).toFixed(1)}k tokens (>=${(cfg.imageGuardMinContextTokens / 1000).toFixed(0)}k). Reading ${mediaKind} \`${path.basename(absPath)}\` directly risks KV-cache invalidation and TTFT spikes. Delegate media inspection to a subagent returning text-only findings.`
       );
     }
     return {};
@@ -485,8 +532,8 @@ export function handleReadFile(ctx, cfg, store, { deny, allowWithUpdate }) {
   if (largeVerdict) return largeVerdict;
 
   // Record allowed read and optional snapshot (never store sensitive file contents in SQLite)
-  let isFull = !hasExplicitRange && st.size <= 46080;
-  let recordedEnd = reqEnd;
+  let isFull = !hasExplicitRange && st.size <= READ_FILE_MAX_BYTES;
+  let recordedEnd = hasExplicitRange ? clampRecordedRangeEnd(absPath, reqStart, reqEnd, st.size) : reqEnd;
   let fullContentForSnap = null;
   const needSnap =
     isFull &&

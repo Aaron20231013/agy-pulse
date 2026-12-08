@@ -6,7 +6,7 @@ import { getFileStamp } from "../../src/core/fs-utils.mjs";
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const UI_DIR = path.join(THIS_DIR, "ui");
 
-const SCRIPT_PARTS = ["i18n.js", "format.js", "spectrum.js", "app.js"];
+const SCRIPT_PARTS = ["sidecar-bridge.js", "i18n.js", "format.js", "spectrum.js", "app.js"];
 const ALL_ASSETS = ["index.html", "styles.css", ...SCRIPT_PARTS];
 
 let cachedStamp = "";

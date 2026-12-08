@@ -73,6 +73,7 @@
   let lastBloatKey = "";
   let lastSubagentKey = "";
   let lastSavingsKey = "";
+  let lastTabTitle = "";
 
   function isPanelLayoutVisible() {
     if (document.visibilityState !== "visible") return false;
@@ -87,11 +88,13 @@
     return true;
   }
 
-  let panelSignalAtMs = isPanelLayoutVisible() ? Date.now() : 0;
+  let panelSignalAtMs = 0;
   let wasPanelLayoutVisible = isPanelLayoutVisible();
 
   function markPanelActive() {
-    panelSignalAtMs = Date.now();
+    if (isPanelLayoutVisible()) {
+      panelSignalAtMs = Date.now();
+    }
   }
 
   function t() {
@@ -404,14 +407,18 @@
         : dict.islandUnsupported;
 
     if (window.sidecar?.ui?.setTabTitle && !st.empty) {
-      window.sidecar.ui.setTabTitle(`Pulse ${Math.round(st.usagePct || 0)}%`);
+      const nextTitle = `Pulse ${Math.round(st.usagePct || 0)}%`;
+      if (nextTitle !== lastTabTitle) {
+        lastTabTitle = nextTitle;
+        window.sidecar.ui.setTabTitle(nextTitle);
+      }
     }
   }
 
   async function postIsland(payload) {
     try {
       const visible = isPanelLayoutVisible();
-      if (visible && !panelSignalAtMs) markPanelActive();
+      if (visible) markPanelActive();
       const res = await apiFetch("/api/island", {
         method: "POST",
         body: JSON.stringify({
@@ -419,6 +426,7 @@
           focused: document.hasFocus(),
           visible,
           signalAtMs: panelSignalAtMs,
+          includeRecent: false,
           ...payload
         })
       });
@@ -432,28 +440,37 @@
   let polling = false;
   let pollTimer = null;
 
+  function stopPollTimer() {
+    if (pollTimer) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+  }
+
   function scheduleNextPoll() {
-    if (pollTimer) clearTimeout(pollTimer);
-    const delay = isPanelLayoutVisible() ? 2000 : 8000;
-    pollTimer = setTimeout(poll, delay);
+    stopPollTimer();
+    if (!isPanelLayoutVisible()) return;
+    pollTimer = setTimeout(poll, 2000);
   }
 
   async function poll() {
     if (polling) return;
+    const visible = isPanelLayoutVisible();
+    wasPanelLayoutVisible = visible;
+    if (!visible) {
+      stopPollTimer();
+      return;
+    }
     polling = true;
     try {
-      const visible = isPanelLayoutVisible();
-      if (visible && !wasPanelLayoutVisible) {
-        markPanelActive();
-      }
-      wasPanelLayoutVisible = visible;
       const res = await apiFetch("/api/status", {
         method: "POST",
         body: JSON.stringify({
           conversationId: window.sidecar?.conversationId || "",
           focused: document.hasFocus(),
           visible,
-          signalAtMs: panelSignalAtMs
+          signalAtMs: panelSignalAtMs,
+          includeRecent: false
         })
       });
       if (res.ok) {
@@ -542,16 +559,15 @@
     const nowVisible = isPanelLayoutVisible();
     if (nowVisible && !wasPanelLayoutVisible) {
       wasPanelLayoutVisible = true;
-      markPanelActive();
       poll();
     } else if (!nowVisible && wasPanelLayoutVisible) {
       wasPanelLayoutVisible = false;
+      stopPollTimer();
     }
   }
 
   window.addEventListener("focus", () => {
-    markPanelActive();
-    poll();
+    if (isPanelLayoutVisible()) poll();
   });
   window.addEventListener("pointerdown", markPanelActive, { passive: true });
   window.addEventListener("keydown", markPanelActive, { passive: true });

@@ -3,17 +3,17 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "node -e /\\''/;Promise.all([import(/node:fs/.source),import(/node:path/.source),import(/node:os/.source),import(/node:url/.source)]).then(function(a,f,p,o,u,e,n,s0,s1,s2,g,cg,pl,h,cs,ok,tg){f=a[0];p=a[1];o=a[2];u=a[3];e=process.env;n=/agy-pulse/.source;s0=/src/.source;s1=/hooks/.source;s2=/session-start.mjs/.source;g=/.gemini/.source;cg=/config/.source;pl=/plugins/.source;h=process.platform===/win32/.source?(e.USERPROFILE?e.USERPROFILE:e.HOME?e.HOME:o.homedir()):(e.HOME?e.HOME:e.USERPROFILE?e.USERPROFILE:o.homedir());cs=[e.PLUGIN_ROOT,e.AGY_PLUGIN_ROOT,e.ANTIGRAVITY_CONFIG_DIR?p.join(e.ANTIGRAVITY_CONFIG_DIR,pl,n):0,e.GEMINI_CONFIG_DIR?p.join(e.GEMINI_CONFIG_DIR,pl,n):0,e.GEMINI_HOME?p.join(e.GEMINI_HOME,g,cg,pl,n):0,e.GEMINI_HOME?p.join(e.GEMINI_HOME,cg,pl,n):0,h?p.join(h,g,cg,pl,n):0];ok=function(a,b,r){r=p.relative(a,b);return(r?r===/../.source?0:r.startsWith(/../.source+p.sep)?0:p.isAbsolute(r)?0:f.statSync(b).isFile():0)};cs.forEach(function(c,d,s,m,rd,rs,rm){if(tg){}else{if(c){d=p.resolve(c);s=p.join(d,s0,s1,s2);m=p.join(d,/plugin.json/.source);try{if(f.existsSync(s)){if(f.existsSync(m)){rd=f.realpathSync(d);rs=f.realpathSync(s);rm=f.realpathSync(m);if(ok(rd,rs)){if(ok(rd,rm)){if(JSON.parse(f.readFileSync(rm,/utf8/.source).trim()).name===n){tg=rs}}}}}}catch{}}}});tg?(process.argv[1]=tg,import(u.pathToFileURL(tg).href).catch(function(){console.log(JSON.stringify({}))})):console.log(JSON.stringify({}))}).catch(function(){console.log(JSON.stringify({}))});//'",
+        "command": "node src/hooks/session-start.mjs",
         "timeout": 8
       }
     ],
     "PreToolUse": [
       {
-        "matcher": "run_command|read_file|view_file",
+        "matcher": "^(run_command|read_file|view_file)$",
         "hooks": [
           {
             "type": "command",
-            "command": "node -e /\\''/;Promise.all([import(/node:fs/.source),import(/node:path/.source),import(/node:os/.source),import(/node:url/.source)]).then(function(a,f,p,o,u,e,n,s0,s1,s2,g,cg,pl,h,cs,ok,tg){f=a[0];p=a[1];o=a[2];u=a[3];e=process.env;n=/agy-pulse/.source;s0=/src/.source;s1=/hooks/.source;s2=/pre-tool-use.mjs/.source;g=/.gemini/.source;cg=/config/.source;pl=/plugins/.source;h=process.platform===/win32/.source?(e.USERPROFILE?e.USERPROFILE:e.HOME?e.HOME:o.homedir()):(e.HOME?e.HOME:e.USERPROFILE?e.USERPROFILE:o.homedir());cs=[e.PLUGIN_ROOT,e.AGY_PLUGIN_ROOT,e.ANTIGRAVITY_CONFIG_DIR?p.join(e.ANTIGRAVITY_CONFIG_DIR,pl,n):0,e.GEMINI_CONFIG_DIR?p.join(e.GEMINI_CONFIG_DIR,pl,n):0,e.GEMINI_HOME?p.join(e.GEMINI_HOME,g,cg,pl,n):0,e.GEMINI_HOME?p.join(e.GEMINI_HOME,cg,pl,n):0,h?p.join(h,g,cg,pl,n):0];ok=function(a,b,r){r=p.relative(a,b);return(r?r===/../.source?0:r.startsWith(/../.source+p.sep)?0:p.isAbsolute(r)?0:f.statSync(b).isFile():0)};cs.forEach(function(c,d,s,m,rd,rs,rm){if(tg){}else{if(c){d=p.resolve(c);s=p.join(d,s0,s1,s2);m=p.join(d,/plugin.json/.source);try{if(f.existsSync(s)){if(f.existsSync(m)){rd=f.realpathSync(d);rs=f.realpathSync(s);rm=f.realpathSync(m);if(ok(rd,rs)){if(ok(rd,rm)){if(JSON.parse(f.readFileSync(rm,/utf8/.source).trim()).name===n){tg=rs}}}}}}catch{}}}});tg?(process.argv[1]=tg,import(u.pathToFileURL(tg).href).catch(function(){console.log(JSON.stringify({decision:/allow/.source}))})):console.log(JSON.stringify({decision:/allow/.source}))}).catch(function(){console.log(JSON.stringify({decision:/allow/.source}))});//'",
+            "command": "node src/hooks/pre-tool-use.mjs",
             "timeout": 10
           }
         ]
@@ -25,7 +25,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node -e /\\''/;Promise.all([import(/node:fs/.source),import(/node:path/.source),import(/node:os/.source),import(/node:url/.source)]).then(function(a,f,p,o,u,e,n,s0,s1,s2,g,cg,pl,h,cs,ok,tg){f=a[0];p=a[1];o=a[2];u=a[3];e=process.env;n=/agy-pulse/.source;s0=/src/.source;s1=/hooks/.source;s2=/post-tool-use.mjs/.source;g=/.gemini/.source;cg=/config/.source;pl=/plugins/.source;h=process.platform===/win32/.source?(e.USERPROFILE?e.USERPROFILE:e.HOME?e.HOME:o.homedir()):(e.HOME?e.HOME:e.USERPROFILE?e.USERPROFILE:o.homedir());cs=[e.PLUGIN_ROOT,e.AGY_PLUGIN_ROOT,e.ANTIGRAVITY_CONFIG_DIR?p.join(e.ANTIGRAVITY_CONFIG_DIR,pl,n):0,e.GEMINI_CONFIG_DIR?p.join(e.GEMINI_CONFIG_DIR,pl,n):0,e.GEMINI_HOME?p.join(e.GEMINI_HOME,g,cg,pl,n):0,e.GEMINI_HOME?p.join(e.GEMINI_HOME,cg,pl,n):0,h?p.join(h,g,cg,pl,n):0];ok=function(a,b,r){r=p.relative(a,b);return(r?r===/../.source?0:r.startsWith(/../.source+p.sep)?0:p.isAbsolute(r)?0:f.statSync(b).isFile():0)};cs.forEach(function(c,d,s,m,rd,rs,rm){if(tg){}else{if(c){d=p.resolve(c);s=p.join(d,s0,s1,s2);m=p.join(d,/plugin.json/.source);try{if(f.existsSync(s)){if(f.existsSync(m)){rd=f.realpathSync(d);rs=f.realpathSync(s);rm=f.realpathSync(m);if(ok(rd,rs)){if(ok(rd,rm)){if(JSON.parse(f.readFileSync(rm,/utf8/.source).trim()).name===n){tg=rs}}}}}}catch{}}}});tg?(process.argv[1]=tg,import(u.pathToFileURL(tg).href).catch(function(){console.log(JSON.stringify({}))})):console.log(JSON.stringify({}))}).catch(function(){console.log(JSON.stringify({}))});//'",
+            "command": "node src/hooks/post-tool-use.mjs",
             "timeout": 5
           }
         ]
@@ -34,7 +34,7 @@
     "PreInvocation": [
       {
         "type": "command",
-        "command": "node -e /\\''/;Promise.all([import(/node:fs/.source),import(/node:path/.source),import(/node:os/.source),import(/node:url/.source)]).then(function(a,f,p,o,u,e,n,s0,s1,s2,g,cg,pl,h,cs,ok,tg){f=a[0];p=a[1];o=a[2];u=a[3];e=process.env;n=/agy-pulse/.source;s0=/src/.source;s1=/hooks/.source;s2=/pre-invocation.mjs/.source;g=/.gemini/.source;cg=/config/.source;pl=/plugins/.source;h=process.platform===/win32/.source?(e.USERPROFILE?e.USERPROFILE:e.HOME?e.HOME:o.homedir()):(e.HOME?e.HOME:e.USERPROFILE?e.USERPROFILE:o.homedir());cs=[e.PLUGIN_ROOT,e.AGY_PLUGIN_ROOT,e.ANTIGRAVITY_CONFIG_DIR?p.join(e.ANTIGRAVITY_CONFIG_DIR,pl,n):0,e.GEMINI_CONFIG_DIR?p.join(e.GEMINI_CONFIG_DIR,pl,n):0,e.GEMINI_HOME?p.join(e.GEMINI_HOME,g,cg,pl,n):0,e.GEMINI_HOME?p.join(e.GEMINI_HOME,cg,pl,n):0,h?p.join(h,g,cg,pl,n):0];ok=function(a,b,r){r=p.relative(a,b);return(r?r===/../.source?0:r.startsWith(/../.source+p.sep)?0:p.isAbsolute(r)?0:f.statSync(b).isFile():0)};cs.forEach(function(c,d,s,m,rd,rs,rm){if(tg){}else{if(c){d=p.resolve(c);s=p.join(d,s0,s1,s2);m=p.join(d,/plugin.json/.source);try{if(f.existsSync(s)){if(f.existsSync(m)){rd=f.realpathSync(d);rs=f.realpathSync(s);rm=f.realpathSync(m);if(ok(rd,rs)){if(ok(rd,rm)){if(JSON.parse(f.readFileSync(rm,/utf8/.source).trim()).name===n){tg=rs}}}}}}catch{}}}});tg?(process.argv[1]=tg,import(u.pathToFileURL(tg).href).catch(function(){console.log(JSON.stringify({decision:/allow/.source}))})):console.log(JSON.stringify({decision:/allow/.source}))}).catch(function(){console.log(JSON.stringify({decision:/allow/.source}))});//'",
+        "command": "node src/hooks/pre-invocation.mjs",
         "timeout": 5
       }
     ]

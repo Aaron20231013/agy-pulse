@@ -20,12 +20,21 @@ export function resolveModelProfile(modelName = "") {
       defaultTtlSec: 900
     };
   }
-  if (/gemini-4|neon/.test(m)) {
+  if (/gemini-4|neon|argon|carbon|hydrogen/.test(m)) {
     return {
       model: modelName,
       windowTokens: 512000,
       warnTokens: 256000,
       criticalTokens: 409600,
+      defaultTtlSec: 900
+    };
+  }
+  if (/gpt-5/.test(m)) {
+    return {
+      model: modelName,
+      windowTokens: 400000,
+      warnTokens: 240000,
+      criticalTokens: 320000,
       defaultTtlSec: 900
     };
   }
@@ -239,10 +248,12 @@ export function extractTokenCounts(entry) {
   );
   const safeCached = Number.isFinite(cached) && cached >= 0 ? cached : 0;
   const rawCacheCreateTotal = Math.max(0, Number(u?.cache_creation_input_tokens || 0) || 0);
-  const rawCacheCreateBreakdown =
-    Math.max(0, Number(u?.cache_creation_5m_input_tokens || 0) || 0) +
-    Math.max(0, Number(u?.cache_creation_1h_input_tokens || 0) || 0);
+  const raw5m = Math.max(0, Number(u?.cache_creation_5m_input_tokens || 0) || 0);
+  const raw1h = Math.max(0, Number(u?.cache_creation_1h_input_tokens || 0) || 0);
+  const rawCacheCreateBreakdown = raw5m + raw1h;
   const cacheCreate = rawCacheCreateTotal > 0 ? rawCacheCreateTotal : rawCacheCreateBreakdown;
+  const cacheCreate5m = rawCacheCreateBreakdown > 0 ? raw5m : cacheCreate;
+  const cacheCreate1h = rawCacheCreateBreakdown > 0 ? raw1h : 0;
 
   let safeUncached = 0;
   if (u?.input_tokens !== undefined && u?.input_tokens !== null) {
@@ -263,6 +274,8 @@ export function extractTokenCounts(entry) {
   return {
     uncached: safeUncached,
     cached: safeCached,
+    cacheCreate5m,
+    cacheCreate1h,
     totalInput: safeUncached + safeCached,
     output: safeOutput
   };

@@ -48,10 +48,17 @@ export function computePluginSavedUsd(
           ? []
           : defaultTl;
     if (ev.kind !== "idle_wakeup_blocked" && ev.tsMs > 0 && Array.isArray(tl) && tl.length > 0) {
+      // Binary search for the first timeline entry strictly after ev.tsMs
+      let lo = 0;
+      let hi = tl.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (tl[mid].tsMs <= ev.tsMs) lo = mid + 1;
+        else hi = mid;
+      }
       let tailTurns = 0;
-      for (const item of tl) {
-        if (item.tsMs <= ev.tsMs) continue;
-        if (item.type === "CP") break;
+      for (let i = lo; i < tl.length; i++) {
+        if (tl[i].type === "CP") break;
         tailTurns += 1;
       }
       if (tailTurns > 0) {

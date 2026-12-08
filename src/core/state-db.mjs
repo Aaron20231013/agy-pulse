@@ -2,7 +2,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { resolveDefaultDbPath } from "./config.mjs";
-import { normalizePathKey } from "./fs-utils.mjs";
+import { createLruCache, normalizePathKey } from "./fs-utils.mjs";
 
 export { normalizePathKey };
 
@@ -56,7 +56,7 @@ export class StateStore {
     this.dbPath = options.dbPath ? path.resolve(options.dbPath) : resolveDefaultDbPath(options.env);
     this.hookMode = Boolean(options.hookMode);
     this.db = null;
-    this._stmtCache = new Map();
+    this._stmtCache = createLruCache(64);
   }
 
   _stmt(sql) {
@@ -112,7 +112,7 @@ export class StateStore {
           db.exec("PRAGMA journal_mode = WAL;");
         } catch {}
       }
-      db.exec("PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -1024; PRAGMA mmap_size = 0; PRAGMA wal_autocheckpoint = 200; PRAGMA journal_size_limit = 1048576;");
+      db.exec("PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -1024; PRAGMA mmap_size = 0; PRAGMA wal_autocheckpoint = 64; PRAGMA journal_size_limit = 1048576;");
       const hasMeta = db
         .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta' LIMIT 1")
         .get();
@@ -564,50 +564,51 @@ export class StateStore {
 
     const effModel = String(model || "").trim() || this.getSessionModel(sid);
     this._tx(() => {
-      const windowRow = this.db.prepare("SELECT value_json FROM meta WHERE key = ?").get(`read_window_id:${sid}`);
+      const windowRow = this._stmt("SELECT value_json FROM meta WHERE key = ?").get(`read_window_id:${sid}`);
       let windowId = 0;
       if (windowRow) {
         try {
           windowId = safeInt(JSON.parse(windowRow.value_json), 0);
         } catch {}
       }
-      const existing = this.db
-        .prepare(
-          `SELECT id, raw_bytes, returned_bytes, saved_bytes
-           FROM savings_events
-           WHERE session_id = ? AND path = ? AND raw_bytes = ? AND id > ?
-             AND kind IN ('read_head_cap', 'mcp_read_slices', 'read_guard_large', 'read_guard_noise', 'shell_dump_guard')
-           ORDER BY id DESC LIMIT 1`
-        )
-        .get(sid, normPath, raw, windowId);
+      const existing = this._stmt(
+        `SELECT id, raw_bytes, returned_bytes, saved_bytes
+         FROM savings_events
+         WHERE session_id = ? AND path = ? AND raw_bytes = ? AND id > ?
+           AND kind IN ('read_head_cap', 'mcp_read_slices', 'read_guard_large', 'read_guard_noise', 'shell_dump_guard')
+         ORDER BY id DESC LIMIT 1`
+      ).get(sid, normPath, raw, windowId);
 
       if (existing) {
-        const nextRet = safeInt(existing.returned_bytes) + ret;
+        // Clamp returned_bytes to raw_bytes so saved_bytes == raw_bytes - returned_bytes always holds
+        const nextRet = Math.min(safeInt(existing.raw_bytes), safeInt(existing.returned_bytes) + ret);
         const nextSaved = Math.max(0, safeInt(existing.raw_bytes) - nextRet);
-        this.db
-          .prepare("UPDATE savings_events SET returned_bytes = ?, saved_bytes = ? WHERE id = ?")
-          .run(nextRet, nextSaved, existing.id);
+        this._stmt("UPDATE savings_events SET returned_bytes = ?, saved_bytes = ? WHERE id = ?").run(
+          nextRet,
+          nextSaved,
+          existing.id
+        );
         return;
       }
 
-      const saved = Math.max(0, raw - ret);
-      this.db
-        .prepare(
-          `INSERT INTO savings_events (ts_ms, session_id, worktree, kind, tool, path, raw_bytes, returned_bytes, saved_bytes, model)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run(
-          Date.now(),
-          sid,
-          String(worktree || ""),
-          String(kind || "mcp_read_slices"),
-          String(tool || ""),
-          normPath,
-          raw,
-          ret,
-          saved,
-          effModel
-        );
+      // Skip inserting zero-savings rows (e.g. small files where formatting headers exceed file size)
+      if (ret >= raw) return;
+      const saved = raw - ret;
+      this._stmt(
+        `INSERT INTO savings_events (ts_ms, session_id, worktree, kind, tool, path, raw_bytes, returned_bytes, saved_bytes, model)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        Date.now(),
+        sid,
+        String(worktree || ""),
+        String(kind || "mcp_read_slices"),
+        String(tool || ""),
+        normPath,
+        raw,
+        ret,
+        saved,
+        effModel
+      );
     });
   }
 
@@ -761,6 +762,22 @@ export class StateStore {
     return result;
   }
 
+  checkpointWal(mode = "PASSIVE") {
+    this.open();
+    const safeMode = mode === "TRUNCATE" || mode === "FULL" || mode === "RESTART" ? mode : "PASSIVE";
+    try {
+      const row = this.db.prepare(`PRAGMA wal_checkpoint(${safeMode});`).get();
+      return {
+        mode: safeMode,
+        busy: Number(row?.busy || 0),
+        log: Number(row?.log || 0),
+        checkpointed: Number(row?.checkpointed || 0)
+      };
+    } catch {
+      return null;
+    }
+  }
+
   pruneStale(days = 7, savingsDays = 180) {
     const cutoffMs = Date.now() - Math.max(1, days) * 86400000;
     const savingsCutoffMs = Date.now() - Math.max(7, savingsDays) * 86400000;
@@ -770,11 +787,9 @@ export class StateStore {
       this._stmt("DELETE FROM outline_cache WHERE updated_at_ms < ?").run(cutoffMs);
       this._stmt("DELETE FROM savings_events WHERE ts_ms < ?").run(savingsCutoffMs);
       this._stmt(
-        "DELETE FROM meta WHERE updated_at_ms < ? AND key NOT IN ('last_active_conv','last_active_user_at_ms','last_prune_ms','island_panel_conv','island_panel_signal_ms','island_manual_conv','island_manual_at_ms')"
+        "DELETE FROM meta WHERE updated_at_ms < ? AND key NOT IN ('last_active_conv','last_active_user_at_ms','prev_main_active_conv','prev_main_user_at_ms','last_prune_ms','island_panel_conv','island_panel_signal_ms','island_manual_conv','island_manual_at_ms')"
       ).run(cutoffMs);
     });
-    try {
-      this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
-    } catch {}
+    this.checkpointWal("TRUNCATE");
   }
 }

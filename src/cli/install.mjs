@@ -1,5 +1,7 @@
 #!/usr/bin/env node
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { getConfigPath, getDataDir } from "../core/config.mjs";
@@ -274,6 +276,80 @@ export function runDoctor({ env = process.env } = {}) {
     ok: true,
     required: true,
     detail: `${dataDir} (log: ${logPath})`
+  });
+
+  // Validate native Antigravity protojson output contracts for all 4 hooks in an isolated tmp dir
+  const hookSpecs = [
+    {
+      name: "SessionStart",
+      script: path.join(REPO_ROOT, "src", "hooks", "session-start.mjs"),
+      payload: { conversationId: "doctor-probe", cwd: REPO_ROOT },
+      allowedKeys: new Set(["injectSteps"])
+    },
+    {
+      name: "PreInvocation",
+      script: path.join(REPO_ROOT, "src", "hooks", "pre-invocation.mjs"),
+      payload: { conversationId: "doctor-probe", cwd: REPO_ROOT, invocationNum: 0 },
+      allowedKeys: new Set(["injectSteps", "terminationBehavior"])
+    },
+    {
+      name: "PreToolUse",
+      script: path.join(REPO_ROOT, "src", "hooks", "pre-tool-use.mjs"),
+      payload: {
+        conversationId: "doctor-probe",
+        cwd: REPO_ROOT,
+        toolCall: { name: "run_command", args: { CommandLine: "echo ok" } }
+      },
+      allowedKeys: new Set(["decision", "reason", "permissionOverrides", "overwrite"])
+    },
+    {
+      name: "PostToolUse",
+      script: path.join(REPO_ROOT, "src", "hooks", "post-tool-use.mjs"),
+      payload: {
+        conversationId: "doctor-probe",
+        cwd: REPO_ROOT,
+        toolCall: { name: "edit_file", args: { Path: path.join(REPO_ROOT, "README.md") } }
+      },
+      allowedKeys: new Set(["overwriteResult"])
+    }
+  ];
+  const probeTmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-pulse-doctor-"));
+  const hookIssues = [];
+  try {
+    const probeEnv = { ...env, AGY_PULSE_DATA_DIR: probeTmp, AGY_PULSE_DIAG_LOG: "0" };
+    for (const spec of hookSpecs) {
+      const r = spawnSync(process.execPath, [spec.script], {
+        input: JSON.stringify(spec.payload),
+        encoding: "utf8",
+        timeout: 4000,
+        env: probeEnv
+      });
+      if (r.status !== 0) {
+        hookIssues.push(`${spec.name}: exit ${r.status}`);
+        continue;
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse(String(r.stdout || "").trim() || "{}");
+      } catch {
+        hookIssues.push(`${spec.name}: invalid JSON`);
+        continue;
+      }
+      const badKeys = Object.keys(parsed).filter((k) => !spec.allowedKeys.has(k));
+      if (badKeys.length > 0) {
+        hookIssues.push(`${spec.name}: unknown protojson key(s) ${badKeys.join(",")}`);
+      }
+    }
+  } finally {
+    try {
+      fs.rmSync(probeTmp, { recursive: true, force: true });
+    } catch {}
+  }
+  checks.push({
+    name: "hook_contracts",
+    ok: hookIssues.length === 0,
+    required: true,
+    detail: hookIssues.length === 0 ? "all 4 hooks match Antigravity protojson schema" : hookIssues.join("; ")
   });
 
   const requiredFailed = checks.some((c) => c.required && !c.ok);

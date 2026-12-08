@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 import path from "node:path";
+import { getEffectiveConfig } from "../core/config.mjs";
 import { logDiag, logDiagError } from "../core/diag-log.mjs";
 import { StateStore } from "../core/state-db.mjs";
 import { readConversationMeta } from "../core/summary-meta.mjs";
@@ -193,6 +194,7 @@ async function handleRequest(msg, emit = writeMessage) {
     const name = params?.name;
     const toolArgs = params?.arguments || {};
     const t0 = Date.now();
+    const cfg = getEffectiveConfig();
     const attr = resolveActiveSessionAttribution(toolArgs);
     const activeConv = attr.sessionId;
     try {
@@ -205,6 +207,9 @@ async function handleRequest(msg, emit = writeMessage) {
         recordToolSavings("read_slices", res, toolArgs.cwd, activeConv);
       } else if (name === "apply_edits") {
         res = await executeApplyEdits(toolArgs, { store: getStore(), sessionId: activeConv });
+        if (Number(res?.rawBytes || 0) > Number(res?.returnedBytes || 0)) {
+          recordToolSavings("apply_edits", res, toolArgs.cwd, activeConv);
+        }
       } else if (name === "run_checks") {
         res = await executeRunChecks(toolArgs);
         recordToolSavings("run_checks", res, toolArgs.cwd, activeConv);
@@ -218,16 +223,21 @@ async function handleRequest(msg, emit = writeMessage) {
       }
 
       const isErr = Boolean(res?.isError);
-      logDiag("mcp", "tool_call", {
-        tool: name,
-        sessionId: activeConv || "",
-        attribution: attr.source,
-        hintDir: attr.hintCwd ? path.basename(attr.hintCwd) : "",
-        durationMs: Date.now() - t0,
-        isError: isErr,
-        rawBytes: Number(res?.rawBytes || 0),
-        returnedBytes: Number(res?.returnedBytes || Buffer.byteLength(String(res?.text || ""), "utf8"))
-      });
+      logDiag(
+        "mcp",
+        "tool_call",
+        {
+          tool: name,
+          sessionId: activeConv || "",
+          attribution: attr.source,
+          hintDir: attr.hintCwd ? path.basename(attr.hintCwd) : "",
+          durationMs: Date.now() - t0,
+          isError: isErr,
+          rawBytes: Number(res?.rawBytes || 0),
+          returnedBytes: Number(res?.returnedBytes || Buffer.byteLength(String(res?.text || ""), "utf8"))
+        },
+        { config: cfg }
+      );
 
       emit({
         jsonrpc: "2.0",
@@ -238,7 +248,7 @@ async function handleRequest(msg, emit = writeMessage) {
         }
       });
     } catch (err) {
-      logDiagError("mcp", "tool_error", err, { tool: name, sessionId: activeConv || "" });
+      logDiagError("mcp", "tool_error", err, { tool: name, sessionId: activeConv || "" }, { config: cfg });
       emit({
         jsonrpc: "2.0",
         id,
@@ -325,7 +335,10 @@ function drainBuffer() {
       start += 1;
     }
     if (start > 0) rxBuf = rxBuf.subarray(start);
-    if (rxBuf.length === 0) break;
+    if (rxBuf.length === 0) {
+      rxBuf = Buffer.alloc(0);
+      break;
+    }
 
     if (rxBuf[0] !== 0x7b && rxBuf[0] !== 0x5b) {
       const crlfEnd = rxBuf.indexOf("\r\n\r\n");
@@ -400,6 +413,12 @@ process.stdin.on("end", () => {
   }
   stdinEnded = true;
   maybeExitAfterDrain();
+});
+
+process.stdout.on("error", (err) => {
+  if (err?.code === "EPIPE" || err?.code === "ERR_STREAM_DESTROYED") {
+    shutdownAndExit(0);
+  }
 });
 
 process.on("SIGINT", () => shutdownAndExit(0));

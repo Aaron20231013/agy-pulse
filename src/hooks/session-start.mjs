@@ -1,11 +1,16 @@
 import fs from "node:fs";
 import path from "node:path";
-import { findTranscriptForConversation } from "../core/transcript-io.mjs";
 import { getEffectiveConfig } from "../core/config.mjs";
 import { logDiag, logDiagError } from "../core/diag-log.mjs";
 import { StateStore } from "../core/state-db.mjs";
-import { readConversationMeta } from "../core/summary-meta.mjs";
-import { maybePruneDaily, readHookStdin, resolveHookContext, writeHookOutput } from "./runtime.mjs";
+import {
+  maybePruneDaily,
+  readHookStdin,
+  resolveConversationRole,
+  resolveHookContext,
+  resolveHookTranscriptPath,
+  writeHookOutput
+} from "./runtime.mjs";
 
 const SKIP_ENTRIES = new Set([".git", "node_modules", ".DS_Store", ".idea", ".vscode", ".agy-pulse"]);
 
@@ -54,11 +59,15 @@ async function main() {
     maybePruneDaily(store);
 
     let isSubagent = false;
-    let found = null;
+    let transcriptPath = "";
     if (ctx.conversationId) {
-      found = findTranscriptForConversation(ctx.conversationId, { exactOnly: true });
-      const meta = readConversationMeta(ctx.conversationId, { transcriptPath: found?.transcriptPath || "" });
-      isSubagent = meta.isSubagent;
+      transcriptPath = resolveHookTranscriptPath(ctx);
+      const role = resolveConversationRole(ctx.conversationId, store, {
+        transcriptPath,
+        isSubagentHint: ctx.isSubagent,
+        parentHint: ctx.parentConversationId
+      });
+      isSubagent = role.isSubagent;
     }
 
     if (isSubagent) {
@@ -69,8 +78,11 @@ async function main() {
     // Never overwrite last_active_conv/last_active_user_at_ms during SessionStart:
     // Antigravity may fire SessionStart for subagents before transcript/parent metadata
     // is flushed. pre-invocation.mjs updates active-session state once verified.
-    if (ctx.conversationId && ctx.cwd && found) {
+    if (ctx.conversationId && ctx.cwd && transcriptPath) {
       store.rememberSessionWorkspace(ctx.conversationId, ctx.cwd);
+    }
+    if (ctx.conversationId && ctx.modelName && ctx.modelName.toLowerCase() !== "auto") {
+      store.setSessionModel(ctx.conversationId, ctx.modelName);
     }
 
     if (cfg.sessionStartSnapshot === false) {
@@ -89,11 +101,21 @@ async function main() {
       "session_start",
       {
         sessionId: ctx.conversationId || ctx.sessionId,
-        injected: Boolean(snapshot)
+        injected: true,
+        snapshotBytes: Buffer.byteLength(snapshot, "utf8")
       },
       { config: cfg }
     );
-    writeHookOutput({ systemMessage: snapshot });
+    // Antigravity SessionStartHookResult protojson contract: injectSteps[].systemMessage.systemMessage
+    writeHookOutput({
+      injectSteps: [
+        {
+          systemMessage: {
+            systemMessage: snapshot
+          }
+        }
+      ]
+    });
   } catch (err) {
     logDiagError("hook", "session_start_error", err, {}, { config: cfg });
     writeHookOutput({});

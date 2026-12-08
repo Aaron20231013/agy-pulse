@@ -97,11 +97,25 @@ test("dashboard sidecar: loopback security, 401/403/405/413/415, removed legacy 
     assert.ok(Math.abs(stAfterGuard.cost.reuseSavedUsd - 0.015) < 0.002);
     assert.ok(Math.abs(stAfterGuard.cost.savedTotalUsd - 0.315) < 0.002);
 
-    // Background tool loop must not hijack island; newer human message switches; manual click switches back
+    // Sidebar opt-out includeRecent:false skips recentSessions computation
+    const stNoRecent = await (
+      await fetch(`${bridge.url}/api/status`, {
+        method: "POST",
+        headers: { "X-Pulse-Token": bridge.token, "Content-Type": "application/json" },
+        body: JSON.stringify({ conversationId: "conv-1", focused: true, visible: true, signalAtMs: sig1, includeRecent: false })
+      })
+    ).json();
+    assert.deepEqual(stNoRecent.recentSessions, []);
+
+    // Background tool loop must not hijack island; small skew (<=1500ms) absorbed by hysteresis; newer human message switches; manual click switches back
     ctrl.store.setMeta("last_active_conv", "conv-2");
     ctrl.store.setMeta("last_active_user_at_ms", sig1 - 500);
     const islandStable = await (await fetch(`${bridge.url}/api/status`, { headers: { "X-Pulse-Token": bridge.token } })).json();
     assert.equal(islandStable.conversationId, "conv-1");
+
+    ctrl.store.setMeta("last_active_user_at_ms", sig1 + 800);
+    const islandHysteresis = await (await fetch(`${bridge.url}/api/status`, { headers: { "X-Pulse-Token": bridge.token } })).json();
+    assert.equal(islandHysteresis.conversationId, "conv-1");
 
     ctrl.store.setMeta("last_active_user_at_ms", sig1 + 2000);
     const islandByUserMsg = await (await fetch(`${bridge.url}/api/status`, { headers: { "X-Pulse-Token": bridge.token } })).json();
@@ -255,6 +269,10 @@ test("dashboard UI bundle & native macOS/Windows islands static integrity checks
   assert.match(paneHtml, /st\.dotTone/);
   assert.match(paneHtml, /isPanelLayoutVisible/);
   assert.match(paneHtml, /ResizeObserver/);
+  // Lightweight inline bridge replaces /preload.js to prevent get-conversation-metadata event accumulation
+  assert.doesNotMatch(paneHtml, /<script src="\/preload\.js">/);
+  assert.match(paneHtml, /window\.sidecar = \{/);
+  assert.doesNotMatch(paneHtml, /\/_sidecar\/get-conversation-metadata/);
 
   // Pure native AppKit macOS island checks
   const macIslandSrc = fs.readFileSync(path.join(REPO_ROOT, "sidecars/dashboard/island-mac.js"), "utf8");

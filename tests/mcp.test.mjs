@@ -350,6 +350,26 @@ test("MCP apply_edits, read_slices, run_checks head+tail capture, and workspace 
     assert.equal(dirAttrLog.ver, APP_VERSION_LABEL);
     assert.equal(dirAttrLog.sessionId, "conv-mono-child");
     assert.equal(dirAttrLog.attribution, "cwd_match");
+
+    // apply_edits propagates verify failure and all-failed bestEffort as isError: true
+    const verifyFail = await executeApplyEdits(
+      {
+        cwd: sb.workDir,
+        edits: [{ path: "verify-fail.txt", create: "hello\n", overwrite: true }],
+        verify: "exit 1"
+      },
+      { env: sb.env }
+    );
+    assert.equal(verifyFail.isError, true);
+    const bestEffortAllFail = await executeApplyEdits(
+      {
+        cwd: sb.workDir,
+        bestEffort: true,
+        edits: [{ path: "verify-fail.txt", hunks: [{ target: "MISSING_NEEDLE", replacement: "x" }] }]
+      },
+      { env: sb.env }
+    );
+    assert.equal(bestEffortAllFail.isError, true);
   } finally {
     sb.cleanup();
   }

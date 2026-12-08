@@ -11,7 +11,9 @@ test("hooks: session-start, dedup, failed-edit unlock, diff-read redaction, pagi
   try {
     fs.writeFileSync(path.join(sb.workDir, "package.json"), JSON.stringify({ name: "demo", scripts: { test: "echo ok" } }));
     const sess = runHookScript("src/hooks/session-start.mjs", { conversation_id: "conv-A", cwd: sb.workDir }, sb.env);
-    assert.match(sess.systemMessage, /\[agy-pulse scripts\] test/);
+    assert.equal(sess.systemMessage, undefined);
+    assert.ok(Array.isArray(sess.injectSteps) && sess.injectSteps.length === 1);
+    assert.match(sess.injectSteps[0].systemMessage.systemMessage, /\[agy-pulse scripts\] test/);
 
     // Subagent SessionStart fast-path skips snapshot & DB pollution
     const subSess = runHookScript(
@@ -19,7 +21,7 @@ test("hooks: session-start, dedup, failed-edit unlock, diff-read redaction, pagi
       { conversation_id: "conv-sub-fast", common: { isSubagent: true }, cwd: sb.workDir },
       sb.env
     );
-    assert.equal(subSess.systemMessage, undefined);
+    assert.deepEqual(subSess, {});
 
     // Native toolCall payload returns explicit decision:"allow"
     const nativeAllow = runHookScript(
@@ -70,6 +72,8 @@ test("hooks: session-start, dedup, failed-edit unlock, diff-read redaction, pagi
     );
     assert.equal(r4.hookSpecificOutput?.permissionDecision, "deny");
     assert.match(r4.hookSpecificOutput.permissionDecisionReason, /Compact diff/);
+    assert.match(r4.hookSpecificOutput.permissionDecisionReason, /--- a\/module\.js/);
+    assert.match(r4.hookSpecificOutput.permissionDecisionReason, /\+\+\+ b\/module\.js/);
     assert.match(r4.hookSpecificOutput.permissionDecisionReason, /UPDATED_VALUE/);
     assert.doesNotMatch(r4.hookSpecificOutput.permissionDecisionReason, /ghp_abcdef/);
     assert.match(r4.hookSpecificOutput.permissionDecisionReason, /\[REDACTED\]/);
@@ -121,9 +125,37 @@ test("hooks: session-start, dedup, failed-edit unlock, diff-read redaction, pagi
     assert.equal(cap2.hookSpecificOutput?.permissionDecision, "deny");
     assert.match(cap2.hookSpecificOutput?.permissionDecisionReason || "", /Read dedup/);
 
-    // 4. Large file blind read + >400-line explicit range guard
+    // 3b. 24-45KB file with <= 250 lines skips read_head_cap and stays full-read
+    const wideShortFile = path.join(sb.workDir, "wide-short-lines.js");
+    fs.writeFileSync(wideShortFile, `${Array.from({ length: 120 }, (_, i) => `export const row${i} = "${"z".repeat(220)}";`).join("\n")}\n`);
+    const noCap = runHookScript(
+      "src/hooks/pre-tool-use.mjs",
+      { common: { conversationId: "conv-head-cap", cwd: sb.workDir }, toolCall: { name: "read_file", args: { Path: wideShortFile } } },
+      sb.env
+    );
+    assert.equal(noCap.decision, "allow");
+    assert.equal(noCap.overwrite, undefined);
+
+    // 3c. EndLine-only request on large file is treated as explicit 1..EndLine (not blind read)
     const hugeVue = path.join(sb.workDir, "BigView.vue");
     fs.writeFileSync(hugeVue, `<script setup>\nexport function hugeEntry() {}\n${"const x = 'padding_text_line';\n".repeat(2000)}</script>\n`, "utf8");
+    const endOnly = runHookScript(
+      "src/hooks/pre-tool-use.mjs",
+      { common: { conversationId: "conv-A", cwd: sb.workDir }, toolCall: { name: "read_file", args: { Path: hugeVue, EndLine: 100 } } },
+      sb.env
+    );
+    assert.equal(endOnly.decision, "allow");
+
+    // 3d. IsDaemon: true skips cli-filter rewrite
+    const daemonRes = runHookScript(
+      "src/hooks/pre-tool-use.mjs",
+      { common: { conversationId: "conv-A", cwd: sb.workDir }, toolCall: { name: "run_command", args: { CommandLine: "npm test", IsDaemon: true } } },
+      sb.env
+    );
+    assert.equal(daemonRes.decision, "allow");
+    assert.equal(daemonRes.overwrite, undefined);
+
+    // 4. Large file blind read + >400-line explicit range guard
     const overRange = runHookScript(
       "src/hooks/pre-tool-use.mjs",
       { conversation_id: "conv-A", cwd: sb.workDir, tool_name: "read_file", tool_input: { Path: hugeVue, StartLine: 1, EndLine: 680 } },
@@ -163,27 +195,41 @@ test("hooks: multi-session anti-hijack, subagent recovery, idle wake-up guard, a
       { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(now - 60000).toISOString(), content: "older" },
       { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(now - 1000).toISOString(), input_tokens: 1000, cache_read_tokens: 9000 }
     ]);
-    assert.equal(runHookScript("src/hooks/pre-invocation.mjs", { conversation_id: "conv-A", cwd: sb.workDir }, sb.env).decision, "allow");
+    assert.deepEqual(runHookScript("src/hooks/pre-invocation.mjs", { conversation_id: "conv-A", cwd: sb.workDir }, sb.env), {});
     runHookScript("src/hooks/pre-invocation.mjs", { conversation_id: "conv-B", cwd: sb.workDir }, sb.env);
     withStore(sb.dataDir, (st) => assert.equal(st.getMeta("last_active_conv"), "conv-A"));
+
+    // invocationNum > 0 must NOT bump turn_seq
+    const seqBefore = withStore(sb.dataDir, (st) => st.getSessionTurnSeq("conv-A"));
+    assert.deepEqual(
+      runHookScript("src/hooks/pre-invocation.mjs", { conversationId: "conv-A", invocationNum: 2, cwd: sb.workDir }, sb.env),
+      {}
+    );
+    withStore(sb.dataDir, (st) => assert.equal(st.getSessionTurnSeq("conv-A"), seqBefore));
 
     // Brand-new main conversation immediately becomes active
     runHookScript("src/hooks/pre-invocation.mjs", { conversation_id: "conv-brand-new", cwd: sb.workDir }, sb.env);
     withStore(sb.dataDir, (st) => assert.equal(st.getMeta("last_active_conv"), "conv-brand-new"));
 
-    // Subagent pre-invocation pollution self-recovery
+    // Concurrent subagent startup must NOT corrupt prev_main_active_conv
     writeFakeTranscript(sb.agyDir, "conv-real-main", [
       { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(now + 2000).toISOString(), content: "main work" }
     ]);
     runHookScript("src/hooks/pre-invocation.mjs", { conversation_id: "conv-real-main", cwd: sb.workDir }, sb.env);
     runHookScript("src/hooks/pre-invocation.mjs", { conversation_id: "conv-late-sub", cwd: sb.workDir }, sb.env);
-    writeFakeTranscript(sb.agyDir, "conv-late-sub", [
-      { step_index: 1, source: "SYSTEM", type: "SYSTEM_MESSAGE", created_at: new Date(now + 3000).toISOString(), content: "[Message] sender=conv-real-main recipient=conv-late-sub run task" }
+    runHookScript("src/hooks/pre-invocation.mjs", { conversation_id: "conv-late-sub-2", cwd: sb.workDir }, sb.env);
+    withStore(sb.dataDir, (st) => {
+      assert.equal(st.getMeta("prev_main_active_conv"), "conv-real-main");
+      assert.equal(st.resolveSessionWorkspace("conv-late-sub"), "");
+      assert.equal(st.resolveSessionWorkspace("conv-late-sub-2"), "");
+    });
+    writeFakeTranscript(sb.agyDir, "conv-late-sub-2", [
+      { step_index: 1, source: "SYSTEM", type: "SYSTEM_MESSAGE", created_at: new Date(now + 3000).toISOString(), content: "[Message] sender=conv-real-main recipient=conv-late-sub-2 run task" }
     ]);
-    runHookScript("src/hooks/pre-invocation.mjs", { conversation_id: "conv-real-main", cwd: sb.workDir }, sb.env);
+    runHookScript("src/hooks/pre-invocation.mjs", { conversation_id: "conv-late-sub-2", cwd: sb.workDir }, sb.env);
     withStore(sb.dataDir, (st) => {
       assert.equal(st.getMeta("last_active_conv"), "conv-real-main");
-      assert.equal(st.resolveSessionWorkspace("conv-late-sub"), "");
+      assert.equal(st.resolveSessionWorkspace("conv-late-sub-2"), "");
     });
 
     // Idle wake-up notice classifier & guard
@@ -202,22 +248,50 @@ test("hooks: multi-session anti-hijack, subagent recovery, idle wake-up guard, a
       { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(withinTtlTs).toISOString(), model: "gemini-4-neon", input_tokens: 10000, cache_read_tokens: 140000 },
       { step_index: 3, source: "SYSTEM", type: "SYSTEM_MESSAGE", created_at: new Date(Date.now() - 1000).toISOString(), content: "[Notice] server restarted" }
     ]);
-    assert.equal(runHookScript("src/hooks/pre-invocation.mjs", { conversation_id: "conv-idle-within", cwd: sb.workDir }, sb.env).decision, "allow");
+    assert.deepEqual(runHookScript("src/hooks/pre-invocation.mjs", { conversation_id: "conv-idle-within", cwd: sb.workDir }, sb.env), {});
 
     const oldTs = Date.now() - 1_000_000;
     writeFakeTranscript(sb.agyDir, "conv-idle-ok", [
       { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(oldTs - 1000).toISOString(), content: "hi" },
       { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(oldTs).toISOString(), model: "gemini-4-neon", input_tokens: 10000, cache_read_tokens: 140000 }
     ]);
-    assert.equal(runHookScript("src/hooks/pre-invocation.mjs", { conversation_id: "conv-idle-ok", cwd: sb.workDir }, sb.env).decision, "allow");
+    assert.deepEqual(runHookScript("src/hooks/pre-invocation.mjs", { conversation_id: "conv-idle-ok", cwd: sb.workDir }, sb.env), {});
 
     writeFakeTranscript(sb.agyDir, "conv-idle-sys", [
       { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(oldTs - 1000).toISOString(), content: "hi" },
       { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(oldTs).toISOString(), model: "gemini-4-neon", input_tokens: 10000, cache_read_tokens: 140000 },
       { step_index: 3, source: "SYSTEM", type: "SYSTEM_MESSAGE", created_at: new Date(Date.now() - 1000).toISOString(), content: "[Notice] server restarted" }
     ]);
-    assert.equal(runHookScript("src/hooks/pre-invocation.mjs", { conversation_id: "conv-idle-sys", cwd: sb.workDir }, sb.env).decision, "block");
+    // invocationNum > 0 must never terminate mid-turn
+    assert.deepEqual(
+      runHookScript("src/hooks/pre-invocation.mjs", { conversationId: "conv-idle-sys", invocationNum: 1, cwd: sb.workDir }, sb.env),
+      {}
+    );
+    const blocked = runHookScript("src/hooks/pre-invocation.mjs", { conversationId: "conv-idle-sys", invocationNum: 0, cwd: sb.workDir }, sb.env);
+    assert.equal(blocked.decision, undefined);
+    assert.equal(blocked.terminationBehavior, "terminate");
+    assert.match(blocked.injectSteps?.[0]?.errorMessage?.userMessage || "", /Blocked idle wake-up/);
     assert.ok(readDiagLogs(sb.dataDir).some((l) => l.event === "idle_wakeup_guard"));
+
+    // post-tool-use: raw.error user cancellation must NOT clear snapshot (Antigravity native omits toolResponse)
+    const cancelTarget = path.join(sb.workDir, "cancel-target.mjs");
+    fs.writeFileSync(cancelTarget, "export const keep = 1;\n", "utf8");
+    withStore(sb.dataDir, (st) => {
+      st.upsertSnapshot({ sessionId: "conv-real-main", absPath: cancelTarget, mtimeMs: 1, fileSize: 50, sha256: "xyz", content: "old\n", fullReadSeq: 1 });
+    });
+    runHookScript(
+      "src/hooks/post-tool-use.mjs",
+      {
+        conversationId: "conv-real-main",
+        cwd: sb.workDir,
+        toolCall: { name: "edit_file", args: { Path: cancelTarget } },
+        error: "user cancelled operation"
+      },
+      sb.env
+    );
+    withStore(sb.dataDir, (st) => {
+      assert.ok(st.getSnapshot("conv-real-main", cancelTarget), "raw.error user cancellation must preserve snapshot");
+    });
 
     // post-tool-use: verify "0 failed" and filename containing "failed" must NOT drop snapshots
     const namedFailed = path.join(sb.workDir, "failed.test.mjs");
