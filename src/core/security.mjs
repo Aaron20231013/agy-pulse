@@ -1,7 +1,6 @@
-import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveHomeDir, resolveRealPathWithAncestors } from "./fs-utils.mjs";
 
 const SECRET_PATTERNS = [
   { name: "private_key", re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g },
@@ -26,6 +25,19 @@ const SENSITIVE_BASENAME_RE =
 
 const SENSITIVE_PATH_SEG_RE = /(?:^|\/)(?:\.ssh|\.aws|\.gnupg|\.kube|\.docker\/config\.json)(?:\/|$)/i;
 const SAFE_CONV_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+// Single source of truth for ripgrep --iglob pre-exclusions (omits .env.* so .env.example stays searchable
+// while filterSensitiveRgLines accurately enforces detectSensitiveFile on every matched/context line).
+export const RG_SENSITIVE_IGLOBS = Object.freeze([
+  "!.env", "!*.env", "!.envrc",
+  "!*.pem", "!*.key", "!*.p12", "!*.pfx", "!*.jks", "!*.keystore", "!master.key",
+  "!id_rsa", "!id_ed25519", "!id_ecdsa", "!id_dsa",
+  "!credentials.json", "!service_account*.json", "!service-account*.json", "!serviceaccount*.json",
+  "!secrets.json", "!secret.json", "!secrets.yml", "!secret.yml", "!secrets.yaml", "!secret.yaml",
+  "!secrets.toml", "!secret.toml", "!secrets.local.json", "!secret.local.json",
+  "!.npmrc", "!.pypirc", "!.netrc", "!_netrc", "!.git-credentials",
+  "!**/.ssh/**", "!**/.aws/**", "!**/.gnupg/**", "!**/.kube/**", "!**/.docker/config.json"
+]);
 
 export function isSafeConversationId(id) {
   if (typeof id !== "string") return false;
@@ -77,7 +89,7 @@ export function redactSecrets(input) {
   return { text, count };
 }
 
-function resolveLexicalUserPath(rawPath, cwd = process.cwd()) {
+function resolveLexicalUserPath(rawPath, cwd = process.cwd(), env = process.env) {
   if (typeof rawPath !== "string") return "";
   let s = rawPath.trim();
   if (!s) return "";
@@ -90,21 +102,17 @@ function resolveLexicalUserPath(rawPath, cwd = process.cwd()) {
   }
   s = s.replace(/^\\\\\?\\(?!UNC\\)/i, "");
   if (s === "~") {
-    s = os.homedir();
+    s = resolveHomeDir(env);
   } else if (s.startsWith("~/") || s.startsWith("~\\")) {
-    s = path.join(os.homedir(), s.slice(2));
+    s = path.join(resolveHomeDir(env), s.slice(2));
   }
   return path.isAbsolute(s) ? path.resolve(s) : path.resolve(cwd || process.cwd(), s);
 }
 
-export function normalizeUserPath(rawPath, cwd = process.cwd()) {
-  const abs = resolveLexicalUserPath(rawPath, cwd);
+export function normalizeUserPath(rawPath, cwd = process.cwd(), env = process.env) {
+  const abs = resolveLexicalUserPath(rawPath, cwd, env);
   if (!abs) return "";
-  try {
-    return fs.realpathSync.native(abs);
-  } catch {
-    return abs;
-  }
+  return resolveRealPathWithAncestors(abs);
 }
 
 function checkSensitiveSinglePath(candidatePath) {
@@ -125,10 +133,10 @@ function checkSensitiveSinglePath(candidatePath) {
   return null;
 }
 
-export function detectSensitiveFile(rawPath, cwd = process.cwd()) {
-  const lexical = resolveLexicalUserPath(rawPath, cwd);
+export function detectSensitiveFile(rawPath, cwd = process.cwd(), env = process.env) {
+  const lexical = resolveLexicalUserPath(rawPath, cwd, env);
   if (!lexical) return { sensitive: false, reason: "" };
-  const normalized = normalizeUserPath(rawPath, cwd);
+  const normalized = resolveRealPathWithAncestors(lexical);
   const hitLex = checkSensitiveSinglePath(lexical);
   if (hitLex) return { ...hitLex, path: normalized || lexical };
   if (normalized && normalized !== lexical) {

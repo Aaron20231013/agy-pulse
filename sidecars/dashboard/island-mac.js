@@ -241,11 +241,15 @@ var myPid = $.NSProcessInfo.processInfo.processIdentifier;
 var prevLock = readJsonFile(LOCK_PATH);
 if (prevLock && prevLock.pid && prevLock.pid !== myPid && isPidAlive(prevLock.pid) && isIslandMacProcess(prevLock.pid)) {
   try {
-    var killTask = $.NSTask.alloc.init;
-    killTask.launchPath = $("/bin/kill");
-    killTask.arguments = $(["-TERM", String(prevLock.pid)]);
-    killTask.launch;
-    killTask.waitUntilExit;
+    if (hasPosixKill) {
+      $.kill(prevLock.pid, 15);
+    } else {
+      var killTask = $.NSTask.alloc.init;
+      killTask.launchPath = $("/bin/kill");
+      killTask.arguments = $(["-TERM", String(prevLock.pid)]);
+      killTask.launch;
+      killTask.waitUntilExit;
+    }
   } catch (e) {}
 }
 writeJsonFile(LOCK_PATH, { pid: myPid, parentPid: PARENT_PID, ts: Date.now() });
@@ -293,7 +297,10 @@ function clampOrigin(x, topY, w, h) {
   return { x: Math.round(nx), topY: Math.round(nTopY) };
 }
 
+var maskImageCache = {};
 function makeRoundedMaskImage(w, h, r) {
+  var key = w + "x" + h + "x" + r;
+  if (maskImageCache[key]) return maskImageCache[key];
   var img = $.NSImage.alloc.initWithSize($.NSMakeSize(w, h));
   img.lockFocus;
   $.NSColor.clearColor.set;
@@ -302,6 +309,7 @@ function makeRoundedMaskImage(w, h, r) {
   var bp = $.NSBezierPath.bezierPathWithRoundedRectXRadiusYRadius($.NSMakeRect(0, 0, w, h), r, r);
   bp.fill;
   img.unlockFocus;
+  maskImageCache[key] = img;
   return img;
 }
 
@@ -318,7 +326,7 @@ function resolveGlassMode(mode) {
 
 function fmtTok(n) {
   var v = Number(n || 0);
-  if (v >= 1000000) return (v / 1000000).toFixed(1) + "M";
+  if (v >= 1000000) return (v / 1000000).toFixed(2) + "M";
   if (v >= 1000) return (v / 1000).toFixed(1) + "k";
   return String(Math.round(v));
 }
@@ -396,6 +404,9 @@ var collapseTimer = null;
 var pollTimer = null;
 var currentPollInterval = 0;
 var lastRenderKey = "";
+var lastSavedPosKey = currentX + "," + currentTopY;
+var detailDirty = false;
+var pendingDetail = null;
 
 var app = $.NSApplication.sharedApplication;
 app.setActivationPolicy($.NSApplicationActivationPolicyAccessory);
@@ -561,7 +572,11 @@ ObjC.registerSubclass({
         }
         if (isDragging) {
           isDragging = false;
-          writeJsonFile(POS_PATH, { x: currentX, topY: currentTopY });
+          var posKey = currentX + "," + currentTopY;
+          if (posKey !== lastSavedPosKey) {
+            lastSavedPosKey = posKey;
+            writeJsonFile(POS_PATH, { x: currentX, topY: currentTopY });
+          }
           scheduleCollapseCheck();
         }
       }
@@ -746,8 +761,22 @@ function resizePanel(targetH, cornerRadius) {
   applyRoundedGeometry(WIDTH, currentH, currentR);
 }
 
+function flushDetailView() {
+  if (!pendingDetail) return;
+  detailDirty = false;
+  var d = pendingDetail;
+  titleField.setStringValue($(d.titleText));
+  costField.setStringValue($(d.costText));
+  barFill.setFillColor(d.wmColor);
+  turnField.setStringValue($(d.turnText));
+  savedField.setStringValue($(d.savedText));
+  layoutDetailRows(d.st.usagePct);
+  layoutSessionChips(d.st, d.pal);
+}
+
 function updateDesiredSize() {
   if (isExpanded) {
+    if (detailDirty) flushDetailView();
     var targetH = visibleSessions.length >= 2 ? EXPANDED_SESS_H : EXPANDED_BASE_H;
     resizePanel(targetH, EXPANDED_R);
   } else {
@@ -897,31 +926,44 @@ function applyStatus(st) {
     ? fmtUsd(savedUsd)
     : fmtTok(st.savings && st.savings.session ? st.savings.session.estSavedTokens : 0);
   var savedText = d.savedFmt(savedRaw);
-  var hitToneKey = (Number(st.turnCount || 0) <= 0 || !hasSample || weightedHit < 0.7)
-    ? "muted"
-    : weightedHit < 0.85
+  var weightedPrefix = Number(st.weightedPrefixReuseRate || 0);
+  var effHit = Math.max(weightedHit, weightedPrefix);
+  var hitToneKey = typeof st.hitTone === "string" && st.hitTone
+    ? st.hitTone
+    : (Number(st.turnCount || 0) <= 0 || !hasSample || effHit < 0.7)
+      ? "muted"
+      : effHit < 0.85
+        ? "amber"
+        : "jade";
+  var rawDotTone = typeof st.dotTone === "string"
+    ? st.dotTone
+    : st.watermark === "critical"
+      ? "critical"
+      : (st.watermark === "warn" || st.ttlStatus === "expiring")
+        ? "warn"
+        : isCold
+          ? "muted"
+          : "";
+  var dotToneKey = rawDotTone === "critical"
+    ? "high"
+    : rawDotTone === "warn"
       ? "amber"
-      : "jade";
+      : rawDotTone === "muted"
+        ? "muted"
+        : "jade";
 
   var sessKey = visibleSessions.map(function (s) {
     return (s.conversationId || "") + ":" + Math.round(s.usagePct || 0) + ":" + (s.workspaceName || s.title || "");
   }).join("|");
   var renderKey = [
     activeTheme, LOCALE, st.conversationId || "", st.watermark || "", st.ttlStatus || "",
-    isCold ? 1 : 0, hasSample ? 1 : 0, hitToneKey, ctxText, pctText, hitText, ttlText,
+    isCold ? 1 : 0, hasSample ? 1 : 0, hitToneKey, dotToneKey, ctxText, pctText, hitText, ttlText,
     titleText, costText, turnText, savedText, sessKey
   ].join("\t");
   if (renderKey === lastRenderKey) return;
   lastRenderKey = renderKey;
 
   var wmColor = st.watermark === "critical" ? pal.high : st.watermark === "warn" ? pal.amber : pal.jade;
-  var dotToneKey = st.watermark === "critical"
-    ? "high"
-    : (st.watermark === "warn" || st.ttlStatus === "expiring")
-      ? "amber"
-      : isCold
-        ? "muted"
-        : "jade";
   var dotColor = dotToneKey === "high"
     ? pal.high
     : dotToneKey === "amber"
@@ -936,11 +978,11 @@ function applyStatus(st) {
       : dotToneKey === "jade"
         ? pal.jadeGlowRgb
         : null;
-  var hitColor = (Number(st.turnCount || 0) <= 0 || !hasSample || weightedHit < 0.7)
-    ? pal.muted
-    : weightedHit < 0.85
+  var hitColor = hitToneKey === "jade"
+    ? pal.jade
+    : hitToneKey === "amber"
       ? pal.amber
-      : pal.jade;
+      : pal.muted;
   var ttlFg = isCold ? pal.muted : st.ttlStatus === "expiring" ? pal.amber : pal.jade;
   var ttlBg = isCold ? pal.mutedSoft : st.ttlStatus === "expiring" ? pal.amberSoft : pal.jadeSoft;
 
@@ -961,13 +1003,20 @@ function applyStatus(st) {
   ttlPill.setFillColor(ttlBg);
   layoutCompactBar();
 
-  titleField.setStringValue($(titleText));
-  costField.setStringValue($(costText));
-  barFill.setFillColor(wmColor);
-  turnField.setStringValue($(turnText));
-  savedField.setStringValue($(savedText));
-  layoutDetailRows(st.usagePct);
-  layoutSessionChips(st, pal);
+  pendingDetail = {
+    st: st,
+    pal: pal,
+    wmColor: wmColor,
+    titleText: titleText,
+    costText: costText,
+    turnText: turnText,
+    savedText: savedText
+  };
+  if (isExpanded) {
+    flushDetailView();
+  } else {
+    detailDirty = true;
+  }
 }
 
 function sendAction(payload) {
@@ -1000,8 +1049,8 @@ function pollNow() {
     return;
   }
   if (isHiddenByHost) syncConfigHostOnlyIfChanged();
-  syncHostVisibility();
-  if (isHiddenByHost) return;
+  var didFetch = syncHostVisibility();
+  if (isHiddenByHost || didFetch) return;
   var st = httpRequestJson("GET", "/api/status", null);
   if (st) applyStatus(st);
 }
@@ -1041,6 +1090,7 @@ function syncHostVisibility() {
     reschedulePollTimer(POLL_VISIBLE_SEC);
     var st = httpRequestJson("GET", "/api/status", null);
     if (st) applyStatus(st);
+    return true;
   } else if (!shouldShow && !isHiddenByHost) {
     isHiddenByHost = true;
     cancelCollapseTimer();
@@ -1049,6 +1099,7 @@ function syncHostVisibility() {
     panel.orderOut($());
     reschedulePollTimer(POLL_HIDDEN_SEC);
   }
+  return false;
 }
 
 function cancelCollapseTimer() {
@@ -1202,6 +1253,7 @@ retainedObjects.push(controller);
 applyGlassTheme(activeTheme);
 applyRoundedGeometry(WIDTH, currentH, currentR);
 layoutCompactBar();
+layoutDetailRows(0);
 
 $.NSWorkspace.sharedWorkspace.notificationCenter.addObserverSelectorNameObject(
   controller,

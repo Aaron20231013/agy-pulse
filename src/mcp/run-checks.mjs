@@ -1,74 +1,118 @@
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { compactCliOutput } from "../core/cli-rules.mjs";
 import { getEffectiveConfig } from "../core/config.mjs";
 import { clipUtf8, redactSecrets } from "../core/security.mjs";
+import { buildShellCommand, terminateChildTree } from "../core/shell-exec.mjs";
 
 const HARD_MAX_CHARS = 8800;
+const MAX_COMMANDS = 12;
+const MAX_HEAD_CAPTURE = 512 * 1024;
+const MAX_TAIL_CAPTURE = 1536 * 1024;
 
-function spawnShell(command, cwd, timeoutMs) {
+function spawnShell(command, cwd, timeoutMs, env = process.env) {
   return new Promise((resolve) => {
-    const isWin = process.platform === "win32";
-    const shellCmd = isWin ? "powershell.exe" : "/bin/sh";
-    const shellArgs = isWin
-      ? [
-          "-NoProfile",
-          "-NonInteractive",
-          "-Command",
-          `$global:LASTEXITCODE = $null\n$__ok = $true\ntry {\n  & {\n${command}\n    if (-not $?) { $script:__ok = $false }\n  } | Out-Default\n} catch { Write-Error $_; $__ok = $false }\nif ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE } elseif (-not $__ok) { exit 1 } else { exit 0 }`
-        ]
-      : ["-c", command];
-
-    const child = spawn(shellCmd, shellArgs, {
+    const shell = buildShellCommand(command, env);
+    const child = spawn(shell.bin, shell.args, {
       cwd,
-      detached: !isWin,
+      env,
+      detached: shell.detached,
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true
     });
 
-    const chunks = [];
-    let totalLen = 0;
-    const maxCollect = 2 * 1024 * 1024;
+    const headChunks = [];
+    let headLen = 0;
+    let tailChunks = [];
+    let tailHead = 0;
+    let tailLen = 0;
+    let truncatedCapture = false;
+
     const onData = (buf) => {
-      if (totalLen >= maxCollect) return;
-      const slice = totalLen + buf.length > maxCollect ? buf.subarray(0, maxCollect - totalLen) : buf;
-      chunks.push(slice);
-      totalLen += slice.length;
+      if (headLen < MAX_HEAD_CAPTURE) {
+        const need = MAX_HEAD_CAPTURE - headLen;
+        if (buf.length <= need) {
+          headChunks.push(buf);
+          headLen += buf.length;
+          return;
+        }
+        headChunks.push(buf.subarray(0, need));
+        headLen += need;
+        buf = buf.subarray(need);
+      }
+      tailChunks.push(buf);
+      tailLen += buf.length;
+      while (tailLen > MAX_TAIL_CAPTURE && tailChunks.length - tailHead > 1) {
+        tailLen -= tailChunks[tailHead].length;
+        tailHead += 1;
+        truncatedCapture = true;
+      }
+      if (tailHead > 1024 && tailHead * 2 >= tailChunks.length) {
+        tailChunks = tailChunks.slice(tailHead);
+        tailHead = 0;
+      }
+      if (tailLen > MAX_TAIL_CAPTURE && tailChunks.length - tailHead === 1) {
+        const only = tailChunks[tailHead];
+        tailChunks[tailHead] = only.subarray(only.length - MAX_TAIL_CAPTURE);
+        tailLen = tailChunks[tailHead].length;
+        truncatedCapture = true;
+      }
     };
+
+    const collectOutput = () => {
+      const activeTail = tailHead > 0 ? tailChunks.slice(tailHead) : tailChunks;
+      const parts = truncatedCapture
+        ? [...headChunks, Buffer.from("\n...[middle output omitted >2MB]...\n"), ...activeTail]
+        : [...headChunks, ...activeTail];
+      return Buffer.concat(parts).toString("utf8");
+    };
+
     child.stdout.on("data", onData);
     child.stderr.on("data", onData);
 
+    let settled = false;
     let timedOut = false;
+    let forceTimer = null;
+
+    const done = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (forceTimer) clearTimeout(forceTimer);
+      resolve(result);
+    };
+
     const timer = setTimeout(() => {
       timedOut = true;
-      try {
-        if (!isWin && child.pid) {
-          process.kill(-child.pid, "SIGKILL");
-        } else if (isWin && child.pid) {
-          execFile("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true }, () => {});
-        } else {
-          child.kill("SIGKILL");
-        }
-      } catch {}
+      terminateChildTree(child, { signal: "SIGTERM" });
+      forceTimer = setTimeout(() => {
+        terminateChildTree(child, { signal: "SIGKILL" });
+        try {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+        } catch {}
+        done({ exitCode: 124, output: collectOutput(), timedOut: true });
+      }, 2000);
+      forceTimer.unref?.();
     }, timeoutMs);
+    timer.unref?.();
 
     child.on("error", (err) => {
-      clearTimeout(timer);
-      resolve({ exitCode: 1, output: err?.message || "spawn error", timedOut });
+      done({ exitCode: 1, output: err?.message || "spawn error", timedOut });
     });
 
     child.on("close", (code) => {
-      clearTimeout(timer);
-      const output = Buffer.concat(chunks).toString("utf8");
-      resolve({ exitCode: timedOut ? 124 : code ?? 1, output, timedOut });
+      done({ exitCode: timedOut ? 124 : code ?? 1, output: collectOutput(), timedOut });
     });
   });
 }
 
-export async function executeRunChecks(args = {}) {
+export async function executeRunChecks(args = {}, opts = {}) {
+  const env = opts.env || process.env;
   const baseCwd = path.resolve(args.cwd || process.cwd());
-  const commands = Array.isArray(args.commands) ? args.commands.slice(0, 12) : [];
+  const rawCommands = Array.isArray(args.commands) ? args.commands : [];
+  const commands = rawCommands.slice(0, MAX_COMMANDS);
   if (commands.length === 0) {
     return { text: "Error: commands must be a non-empty array.", rawBytes: 0, returnedBytes: 0, isError: true };
   }
@@ -77,7 +121,7 @@ export async function executeRunChecks(args = {}) {
   const maxChars = Math.min(HARD_MAX_CHARS, Math.max(512, Number(args.maxChars || HARD_MAX_CHARS)));
   const defaultTimeoutSec = Math.min(180, Math.max(2, Number(args.timeoutSec || 30)));
   const outputMode = args.outputMode === "full" ? "full" : "compact";
-  const cfg = getEffectiveConfig();
+  const cfg = getEffectiveConfig(env);
 
   const results = new Array(commands.length);
   let nextIdx = 0;
@@ -93,12 +137,16 @@ export async function executeRunChecks(args = {}) {
         continue;
       }
       const cwd = item.cwd ? path.resolve(baseCwd, item.cwd) : baseCwd;
-      if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) {
+      let isDir = false;
+      try {
+        isDir = fs.statSync(cwd).isDirectory();
+      } catch {}
+      if (!isDir) {
         results[i] = { name, exitCode: 1, output: `Directory not found: ${cwd}`, rawBytes: 0, timedOut: false };
         continue;
       }
       const timeoutMs = Math.min(180, Math.max(2, Number(item.timeoutSec || defaultTimeoutSec))) * 1000;
-      const res = await spawnShell(cmd, cwd, timeoutMs);
+      const res = await spawnShell(cmd, cwd, timeoutMs, env);
       const rawBytes = Buffer.byteLength(res.output, "utf8");
       const perBudget = Math.max(800, Math.floor((maxChars - 256) / commands.length));
       const text =
@@ -123,6 +171,9 @@ export async function executeRunChecks(args = {}) {
     totalRawBytes += r.rawBytes;
     const badge = r.timedOut ? "TIMEOUT" : r.exitCode === 0 ? "PASS" : `FAIL(${r.exitCode})`;
     blocks.push(`### [${badge}] ${r.name}\n${r.output}`);
+  }
+  if (rawCommands.length > MAX_COMMANDS) {
+    blocks.push(`Note: ${rawCommands.length - MAX_COMMANDS} additional command(s) omitted (max ${MAX_COMMANDS} per run_checks call).`);
   }
 
   let text = blocks.join("\n\n");

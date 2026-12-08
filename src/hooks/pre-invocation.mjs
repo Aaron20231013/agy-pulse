@@ -1,11 +1,11 @@
-import { findTranscriptForConversation, inspectTranscriptReadState, resolveModelProfile } from "../core/cache-analyzer.mjs";
 import { getEffectiveConfig } from "../core/config.mjs";
 import { logDiag, logDiagError } from "../core/diag-log.mjs";
 import { StateStore } from "../core/state-db.mjs";
 import { readConversationMeta } from "../core/summary-meta.mjs";
-import { readHookStdin, resolveHookContext, writeHookOutput } from "./runtime.mjs";
+import { findTranscriptForConversation, resolveModelProfile } from "../core/transcript-io.mjs";
+import { readHookStdin, resolveHookContext, syncTranscriptToStore, writeHookOutput } from "./runtime.mjs";
 
-function revertSubagentPollution(store, subagentId, parentConvId = "") {
+function revertSubagentPollution(store, subagentId, parentConvId = "", cfg = null) {
   if (!subagentId) return;
   store.deleteMeta(`workspace:${subagentId}`);
   const curActive = String(store.getMeta("last_active_conv", "") || "");
@@ -19,11 +19,16 @@ function revertSubagentPollution(store, subagentId, parentConvId = "") {
     store.setMeta("last_active_conv", "");
     store.setMeta("last_active_user_at_ms", 0);
   }
-  logDiag("hook", "subagent_pollution_reverted", {
-    subagentId,
-    restoredConvId: fallbackMain || "",
-    restoredUserAtMs: prevMainUserAtMs
-  });
+  logDiag(
+    "hook",
+    "subagent_pollution_reverted",
+    {
+      subagentId,
+      restoredConvId: fallbackMain || "",
+      restoredUserAtMs: prevMainUserAtMs
+    },
+    { config: cfg }
+  );
 }
 
 async function main() {
@@ -38,11 +43,16 @@ async function main() {
 
     if (!ctx.conversationId || ctx.isSubagent) {
       if (ctx.conversationId && ctx.isSubagent) {
-        revertSubagentPollution(store, ctx.conversationId, "");
-        logDiag("hook", "pre_invocation_subagent_skip", {
-          convId: ctx.conversationId,
-          source: "payload"
-        });
+        revertSubagentPollution(store, ctx.conversationId, "", cfg);
+        logDiag(
+          "hook",
+          "pre_invocation_subagent_skip",
+          {
+            convId: ctx.conversationId,
+            source: "payload"
+          },
+          { config: cfg }
+        );
       }
       writeHookOutput({ decision: "allow" });
       return;
@@ -51,12 +61,17 @@ async function main() {
     const found = findTranscriptForConversation(ctx.conversationId, { exactOnly: true });
     const meta = readConversationMeta(ctx.conversationId, { transcriptPath: found?.transcriptPath || "" });
     if (meta.isSubagent) {
-      revertSubagentPollution(store, ctx.conversationId, meta.parentConversationId);
-      logDiag("hook", "pre_invocation_subagent_skip", {
-        convId: ctx.conversationId,
-        source: "meta",
-        parentConversationId: meta.parentConversationId || ""
-      });
+      revertSubagentPollution(store, ctx.conversationId, meta.parentConversationId, cfg);
+      logDiag(
+        "hook",
+        "pre_invocation_subagent_skip",
+        {
+          convId: ctx.conversationId,
+          source: "meta",
+          parentConversationId: meta.parentConversationId || ""
+        },
+        { config: cfg }
+      );
       writeHookOutput({ decision: "allow" });
       return;
     }
@@ -79,12 +94,17 @@ async function main() {
         }
         store.setMeta("last_active_conv", ctx.conversationId);
         store.setMeta("last_active_user_at_ms", nextTs);
-        logDiag("hook", "active_conv_switched", {
-          from: prevActive,
-          to: ctx.conversationId,
-          userAtMs: nextTs,
-          reason: "new_conversation"
-        });
+        logDiag(
+          "hook",
+          "active_conv_switched",
+          {
+            from: prevActive,
+            to: ctx.conversationId,
+            userAtMs: nextTs,
+            reason: "new_conversation"
+          },
+          { config: cfg }
+        );
       } else if (nowMs > prevUserAtMs) {
         store.setMeta("last_active_user_at_ms", nowMs);
       }
@@ -92,7 +112,15 @@ async function main() {
       return;
     }
 
-    const state = inspectTranscriptReadState(found.transcriptPath);
+    const { state } = syncTranscriptToStore(ctx, store, {
+      config: cfg,
+      force: true,
+      transcriptPath: found.transcriptPath
+    });
+    if (!state) {
+      writeHookOutput({ decision: "allow" });
+      return;
+    }
 
     // Multi-session anti-hijack rule: only switch last_active_conv when this conversation
     // has a strictly newer genuine user input (never hijack on background tool loops).
@@ -116,36 +144,31 @@ async function main() {
       const restoredTs = Math.max(state.latestUserInputAtMs, Number(store.getMeta("prev_main_user_at_ms", 0) || 0));
       store.setMeta("last_active_conv", ctx.conversationId);
       store.setMeta("last_active_user_at_ms", restoredTs);
-      logDiag("hook", "active_conv_recovered_from_subagent", {
-        fromSubagent: prevActive,
-        to: ctx.conversationId,
-        userAtMs: restoredTs
-      });
+      logDiag(
+        "hook",
+        "active_conv_recovered_from_subagent",
+        {
+          fromSubagent: prevActive,
+          to: ctx.conversationId,
+          userAtMs: restoredTs
+        },
+        { config: cfg }
+      );
     } else if (state.latestUserInputAtMs > prevUserAtMs) {
+      store.setMeta("prev_main_active_conv", prevActive);
+      store.setMeta("prev_main_user_at_ms", prevUserAtMs);
       store.setMeta("last_active_conv", ctx.conversationId);
       store.setMeta("last_active_user_at_ms", state.latestUserInputAtMs);
-      logDiag("hook", "active_conv_switched", {
-        from: prevActive,
-        to: ctx.conversationId,
-        userAtMs: state.latestUserInputAtMs
-      });
-    }
-
-    if (state.latestContextTokens > 0) {
-      store.setSessionContextTokens(ctx.sessionId, state.latestContextTokens);
-    }
-    if (state.lastModel) {
-      store.setSessionModel(ctx.sessionId, state.lastModel);
-    }
-
-    if (state.compactionStep >= 0) {
-      const seenKey = `compaction_step:${ctx.sessionId}`;
-      const seen = Number(store.getMeta(seenKey, -1));
-      if (state.compactionStep > seen) {
-        store.invalidateSessionReads(ctx.sessionId, { clearSnapshots: true });
-        store.setMeta(seenKey, state.compactionStep);
-        logDiag("hook", "compaction_cache_reset", { sessionId: ctx.sessionId, step: state.compactionStep });
-      }
+      logDiag(
+        "hook",
+        "active_conv_switched",
+        {
+          from: prevActive,
+          to: ctx.conversationId,
+          userAtMs: state.latestUserInputAtMs
+        },
+        { config: cfg }
+      );
     }
 
     // Idle wake-up guard: prevent cold-cache refill on isolated system wake-ups at high context
@@ -169,7 +192,7 @@ async function main() {
             "hook",
             "idle_wakeup_guard",
             { decision: "block", sessionId: ctx.sessionId, idleSec, ttlSec, tokens: state.latestContextTokens },
-            { level: "warn" }
+            { level: "warn", config: cfg }
           );
           writeHookOutput({
             decision: "block",
@@ -182,7 +205,7 @@ async function main() {
             "hook",
             "idle_wakeup_guard",
             { decision: "warn", sessionId: ctx.sessionId, idleSec, ttlSec, tokens: state.latestContextTokens },
-            { level: "warn" }
+            { level: "warn", config: cfg }
           );
           writeHookOutput({ decision: "allow" });
           return;
@@ -192,7 +215,7 @@ async function main() {
 
     writeHookOutput({ decision: "allow" });
   } catch (err) {
-    logDiagError("hook", "pre_invocation_error", err);
+    logDiagError("hook", "pre_invocation_error", err, {}, { config: cfg });
     writeHookOutput({ decision: "allow" });
   } finally {
     if (store) store.close();

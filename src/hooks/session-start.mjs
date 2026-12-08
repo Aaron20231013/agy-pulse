@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { findTranscriptForConversation } from "../core/cache-analyzer.mjs";
+import { findTranscriptForConversation } from "../core/transcript-io.mjs";
 import { getEffectiveConfig } from "../core/config.mjs";
 import { logDiag, logDiagError } from "../core/diag-log.mjs";
 import { StateStore } from "../core/state-db.mjs";
@@ -43,14 +43,19 @@ async function main() {
   const ctx = resolveHookContext(payload);
   const cfg = getEffectiveConfig();
 
+  if (ctx.isSubagent) {
+    writeHookOutput({});
+    return;
+  }
+
   let store;
   try {
     store = new StateStore({ hookMode: true });
     maybePruneDaily(store);
 
-    let isSubagent = Boolean(ctx.isSubagent);
+    let isSubagent = false;
     let found = null;
-    if (!isSubagent && ctx.conversationId) {
+    if (ctx.conversationId) {
       found = findTranscriptForConversation(ctx.conversationId, { exactOnly: true });
       const meta = readConversationMeta(ctx.conversationId, { transcriptPath: found?.transcriptPath || "" });
       isSubagent = meta.isSubagent;
@@ -79,13 +84,18 @@ async function main() {
       return;
     }
 
-    logDiag("hook", "session_start", {
-      sessionId: ctx.conversationId || ctx.sessionId,
-      injected: Boolean(snapshot)
-    });
+    logDiag(
+      "hook",
+      "session_start",
+      {
+        sessionId: ctx.conversationId || ctx.sessionId,
+        injected: Boolean(snapshot)
+      },
+      { config: cfg }
+    );
     writeHookOutput({ systemMessage: snapshot });
   } catch (err) {
-    logDiagError("hook", "session_start_error", err);
+    logDiagError("hook", "session_start_error", err, {}, { config: cfg });
     writeHookOutput({});
   } finally {
     if (store) store.close();

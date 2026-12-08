@@ -4,6 +4,7 @@ import { CLI_MAX_BYTES, compactCliOutput } from "../core/cli-rules.mjs";
 import { getEffectiveConfig } from "../core/config.mjs";
 import { logDiag, logDiagError } from "../core/diag-log.mjs";
 import { redactSecrets } from "../core/security.mjs";
+import { buildShellCommand, terminateChildTree } from "../core/shell-exec.mjs";
 import { StateStore } from "../core/state-db.mjs";
 
 function parseArgs(argv) {
@@ -41,29 +42,31 @@ if (!cmd.trim()) {
   process.exit(0);
 }
 
-const isWin = process.platform === "win32";
-const shellCmd = isWin ? "powershell.exe" : "/bin/sh";
-const shellArgs = isWin
-  ? [
-      "-NoProfile",
-      "-NonInteractive",
-      "-Command",
-      `$global:LASTEXITCODE = $null\n$__ok = $true\ntry {\n  & {\n${cmd}\n    if (-not $?) { $script:__ok = $false }\n  } | Out-Default\n} catch { Write-Error $_; $__ok = $false }\nif ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE } elseif (-not $__ok) { exit 1 } else { exit 0 }`
-    ]
-  : ["-c", cmd];
-
-const child = spawn(shellCmd, shellArgs, {
+const cfg = getEffectiveConfig();
+const shell = buildShellCommand(cmd);
+const child = spawn(shell.bin, shell.args, {
   cwd: args.cwd || process.cwd(),
-  detached: !isWin,
-  stdio: ["inherit", "pipe", "pipe"],
+  detached: shell.detached,
+  stdio: ["ignore", "pipe", "pipe"],
   windowsHide: true
 });
 
+let killFallbackTimer = null;
+const clearKillFallback = () => {
+  if (killFallbackTimer) {
+    clearTimeout(killFallbackTimer);
+    killFallbackTimer = null;
+  }
+};
+
 const forwardSignal = (sig) => {
-  try {
-    if (!isWin && child.pid) process.kill(-child.pid, sig);
-    else child.kill(sig);
-  } catch {}
+  terminateChildTree(child, { signal: sig });
+  if (!killFallbackTimer) {
+    killFallbackTimer = setTimeout(() => {
+      terminateChildTree(child, { signal: "SIGKILL" });
+    }, 2000);
+    killFallbackTimer.unref?.();
+  }
 };
 
 process.on("SIGINT", () => forwardSignal("SIGINT"));
@@ -113,19 +116,20 @@ child.stdout.on("data", onData);
 child.stderr.on("data", onData);
 
 child.on("error", (err) => {
-  logDiagError("cli-filter", "spawn_error", err, { rule: args.rule });
+  clearKillFallback();
+  logDiagError("cli-filter", "spawn_error", err, { rule: args.rule }, { config: cfg });
   process.stderr.write(`${err?.message || "spawn error"}\n`);
   process.exit(1);
 });
 
 child.on("close", (code, signal) => {
+  clearKillFallback();
   const activeTail = tailHead > 0 ? tailChunks.slice(tailHead) : tailChunks;
   const parts = truncatedCapture
     ? [...headChunks, Buffer.from("\n...[middle output omitted >4MB]...\n"), ...activeTail]
     : [...headChunks, ...activeTail];
   const raw = Buffer.concat(parts).toString("utf8");
   const exitCode = code !== null && code !== undefined ? code : signal ? 1 : 0;
-  const cfg = getEffectiveConfig();
   const res = compactCliOutput(raw, { rule: args.rule, maxBytes: CLI_MAX_BYTES });
   const finalText = cfg.secretRedaction !== false ? redactSecrets(res.text).text : res.text;
   process.stdout.write(finalText.endsWith("\n") || !finalText ? finalText : `${finalText}\n`);
@@ -142,18 +146,29 @@ child.on("close", (code, signal) => {
         rawBytes: res.rawBytes,
         returnedBytes: res.returnedBytes
       });
-      logDiag("cli-filter", "compacted", {
-        rule: args.rule || "run_command",
-        sessionId: args.sid || "default",
-        code: exitCode,
-        rawBytes: res.rawBytes,
-        returnedBytes: res.returnedBytes
-      });
+      logDiag(
+        "cli-filter",
+        "compacted",
+        {
+          rule: args.rule || "run_command",
+          sessionId: args.sid || "default",
+          code: exitCode,
+          rawBytes: res.rawBytes,
+          returnedBytes: res.returnedBytes
+        },
+        { config: cfg }
+      );
     } catch (err) {
-      logDiagError("cli-filter", "record_saving_failed", err, {
-        rule: args.rule || "run_command",
-        sessionId: args.sid || "default"
-      });
+      logDiagError(
+        "cli-filter",
+        "record_saving_failed",
+        err,
+        {
+          rule: args.rule || "run_command",
+          sessionId: args.sid || "default"
+        },
+        { config: cfg }
+      );
     } finally {
       if (store) store.close();
     }

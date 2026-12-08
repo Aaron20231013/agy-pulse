@@ -1,11 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
 import { getEffectiveConfig } from "../core/config.mjs";
-import { buildOutline } from "../core/outline.mjs";
+import { logDiag } from "../core/diag-log.mjs";
+import { getOrBuildCachedOutline } from "../core/outline.mjs";
 import { clipUtf8, detectSensitiveFile, normalizeUserPath, redactSecrets } from "../core/security.mjs";
 
 const HARD_MAX_CHARS = 8800;
 const MAX_READ_FILE_BYTES = 4 * 1024 * 1024;
+const MAX_ITEMS_PER_FIELD = 40;
 
 function parseLineRangeSpec(spec) {
   const s = String(spec || "").trim();
@@ -21,27 +23,63 @@ function parseLineRangeSpec(spec) {
   return { path: rawPath, ranges };
 }
 
-export async function executeReadSlices(args = {}, { store = null } = {}) {
+function validateReadableFile(rawPath, cwd, cfg, { header, tooLargeLabel, env, dataDir }) {
+  const abs = normalizeUserPath(rawPath, cwd, env);
+  if (!abs) {
+    return { ok: false, message: `${header}\n(file not found)` };
+  }
+  const sens = detectSensitiveFile(rawPath, cwd, env);
+  if (sens.sensitive && cfg.sensitiveFileGuard === "deny") {
+    return { ok: false, message: `${header}\n(blocked by sensitiveFileGuard: ${sens.reason})` };
+  }
+  let st;
+  try {
+    st = fs.statSync(abs);
+  } catch {
+    return { ok: false, message: `${header}\n(file not found)` };
+  }
+  if (!st.isFile()) {
+    return { ok: false, message: `${header}\n(not a regular file)` };
+  }
+  if (st.size > MAX_READ_FILE_BYTES) {
+    return { ok: false, message: `${header}\n(${tooLargeLabel}: ${(st.size / 1024 / 1024).toFixed(1)} MB)` };
+  }
+  if (sens.sensitive && cfg.sensitiveFileGuard === "warn") {
+    logDiag(
+      "mcp",
+      "read_slices_sensitive_warn",
+      { target: path.basename(abs), reason: sens.reason },
+      { level: "warn", config: cfg, env, dataDir }
+    );
+  }
+  return { ok: true, abs, st, sens };
+}
+
+export async function executeReadSlices(args = {}, { store = null, env = process.env, dataDir = "" } = {}) {
   const cwd = path.resolve(args.cwd || process.cwd());
   const maxChars = Math.min(HARD_MAX_CHARS, Math.max(512, Number(args.maxChars || HARD_MAX_CHARS)));
-  const cfg = getEffectiveConfig();
+  const cfg = getEffectiveConfig(env);
 
-  const outlines = Array.isArray(args.outlines) ? args.outlines : [];
+  const rawOutlines = Array.isArray(args.outlines) ? args.outlines : [];
+  const rawLineRanges = Array.isArray(args.lineRanges) ? args.lineRanges : [];
+  const rawSlices = Array.isArray(args.slices) ? args.slices : [];
+
+  const outlines = rawOutlines.slice(0, MAX_ITEMS_PER_FIELD);
   const sliceItems = [];
+  let truncatedCount = Math.max(0, rawOutlines.length - outlines.length);
 
-  if (Array.isArray(args.lineRanges)) {
-    for (const lr of args.lineRanges) {
-      const parsed = parseLineRangeSpec(lr);
-      if (parsed) sliceItems.push(parsed);
+  for (const lr of rawLineRanges.slice(0, MAX_ITEMS_PER_FIELD)) {
+    const parsed = parseLineRangeSpec(lr);
+    if (parsed) sliceItems.push(parsed);
+  }
+  truncatedCount += Math.max(0, rawLineRanges.length - MAX_ITEMS_PER_FIELD);
+
+  for (const s of rawSlices.slice(0, MAX_ITEMS_PER_FIELD)) {
+    if (s && typeof s.path === "string" && Array.isArray(s.ranges)) {
+      sliceItems.push({ path: s.path, ranges: s.ranges });
     }
   }
-  if (Array.isArray(args.slices)) {
-    for (const s of args.slices) {
-      if (s && typeof s.path === "string" && Array.isArray(s.ranges)) {
-        sliceItems.push({ path: s.path, ranges: s.ranges });
-      }
-    }
-  }
+  truncatedCount += Math.max(0, rawSlices.length - MAX_ITEMS_PER_FIELD);
 
   if (outlines.length === 0 && sliceItems.length === 0) {
     return { text: "Error: provide at least one entry in outlines, lineRanges, or slices.", rawBytes: 0, returnedBytes: 0, isError: true };
@@ -52,41 +90,22 @@ export async function executeReadSlices(args = {}, { store = null } = {}) {
   let totalRawBytes = 0;
 
   for (const rawPath of outlines) {
-    const abs = normalizeUserPath(rawPath, cwd);
-    if (!abs || !fs.existsSync(abs)) {
-      chunks.push(`## Outline: ${rawPath}\n(file not found)`);
+    const check = validateReadableFile(rawPath, cwd, cfg, {
+      header: `## Outline: ${rawPath}`,
+      tooLargeLabel: "file too large for outline",
+      env,
+      dataDir
+    });
+    if (!check.ok) {
+      chunks.push(check.message);
       continue;
     }
-    const sens = detectSensitiveFile(rawPath, cwd);
-    if (sens.sensitive && cfg.sensitiveFileGuard === "deny") {
-      chunks.push(`## Outline: ${rawPath}\n(blocked by sensitiveFileGuard: ${sens.reason})`);
-      continue;
-    }
-    const st = fs.statSync(abs);
-    if (!st.isFile()) {
-      chunks.push(`## Outline: ${rawPath}\n(not a regular file)`);
-      continue;
-    }
-    if (st.size > MAX_READ_FILE_BYTES) {
-      chunks.push(`## Outline: ${rawPath}\n(file too large for outline: ${(st.size / 1024 / 1024).toFixed(1)} MB)`);
-      continue;
-    }
+    const { abs, st, sens } = check;
     totalRawBytes += st.size;
-    let outline = null;
-    if (store && cfg.outlineDb !== false && !sens.sensitive) {
-      try {
-        outline = store.getCachedOutline(abs, st.mtimeMs, st.size);
-      } catch {}
-    }
-    if (!outline) {
-      const content = fs.readFileSync(abs, "utf8");
-      outline = buildOutline(content, abs);
-      if (store && cfg.outlineDb !== false && !sens.sensitive) {
-        try {
-          store.setCachedOutline(abs, st.mtimeMs, st.size, outline);
-        } catch {}
-      }
-    }
+    let outline = getOrBuildCachedOutline(store, abs, st, cfg, {
+      sensitive: sens.sensitive,
+      maxBytes: MAX_READ_FILE_BYTES
+    });
     if (sens.sensitive && cfg.sensitiveFileGuard === "warn") {
       outline = `! Warning: ${sens.reason}\n${outline}`;
     }
@@ -95,27 +114,25 @@ export async function executeReadSlices(args = {}, { store = null } = {}) {
   }
 
   for (const item of sliceItems) {
-    const abs = normalizeUserPath(item.path, cwd);
-    if (!abs || !fs.existsSync(abs)) {
-      chunks.push(`### ${item.path}\n(file not found)`);
+    const check = validateReadableFile(item.path, cwd, cfg, {
+      header: `### ${item.path}`,
+      tooLargeLabel: "file too large",
+      env,
+      dataDir
+    });
+    if (!check.ok) {
+      chunks.push(check.message);
       continue;
     }
-    const sens = detectSensitiveFile(item.path, cwd);
-    if (sens.sensitive && cfg.sensitiveFileGuard === "deny") {
-      chunks.push(`### ${item.path}\n(blocked by sensitiveFileGuard: ${sens.reason})`);
-      continue;
-    }
-    const st = fs.statSync(abs);
-    if (!st.isFile()) {
-      chunks.push(`### ${item.path}\n(not a regular file)`);
-      continue;
-    }
-    if (st.size > MAX_READ_FILE_BYTES) {
-      chunks.push(`### ${item.path}\n(file too large: ${(st.size / 1024 / 1024).toFixed(1)} MB)`);
+    const { abs, st, sens } = check;
+    let content;
+    try {
+      content = fs.readFileSync(abs, "utf8");
+    } catch (err) {
+      chunks.push(`### ${item.path}\n(unable to read file: ${err?.message || "read error"})`);
       continue;
     }
     totalRawBytes += st.size;
-    const content = fs.readFileSync(abs, "utf8");
     const lines = content.split(/\r?\n/);
     const rel = path.relative(cwd, abs).replace(/\\/g, "/") || path.basename(abs);
     const out = [`### ${rel} (${lines.length} lines)`];
@@ -134,6 +151,10 @@ export async function executeReadSlices(args = {}, { store = null } = {}) {
     const sliceText = out.join("\n");
     chunks.push(sliceText);
     fileItems.push({ path: abs, fileSize: st.size, chunkBytes: Buffer.byteLength(sliceText, "utf8") });
+  }
+
+  if (truncatedCount > 0) {
+    chunks.push(`Note: ${truncatedCount} additional entry(ies) omitted (max ${MAX_ITEMS_PER_FIELD} per field).`);
   }
 
   let text = chunks.join("\n\n");

@@ -1,8 +1,8 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { logDiag } from "./diag-log.mjs";
+import { createLruCache, getFileStamp, isPathInsideDir, resolveHomeDir } from "./fs-utils.mjs";
 import { isSafeConversationId, isUncPath } from "./security.mjs";
 import { getDatabaseSync } from "./state-db.mjs";
 
@@ -20,11 +20,7 @@ export function resolveAntigravityRoot(env = process.env) {
     if (!isUncPath(resolved) && fs.existsSync(resolved)) return resolved;
   }
 
-  const home =
-    process.platform === "win32"
-      ? env.USERPROFILE || env.HOME || os.homedir()
-      : env.HOME || os.homedir();
-  return path.join(home, ".gemini", "antigravity");
+  return path.join(resolveHomeDir(env), ".gemini", "antigravity");
 }
 
 function decodeWorkspaceUri(raw) {
@@ -112,17 +108,6 @@ function decodePbtxtString(raw) {
   return Buffer.from(bytes).toString("utf8");
 }
 
-function isPathInsideDir(dirPath, targetPath) {
-  try {
-    const rd = fs.realpathSync(dirPath);
-    const rt = fs.realpathSync(targetPath);
-    const rel = path.relative(rd, rt);
-    return Boolean(rel && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
-  } catch {
-    return false;
-  }
-}
-
 function readPbtxtTitle(root, convId) {
   if (!isSafeConversationId(convId)) return "";
   try {
@@ -143,36 +128,18 @@ const RECENT_MAIN_CACHE_MAX = 8;
 const CONV_META_CACHE_MAX = 64;
 const CHILD_IDS_CACHE_MAX = 32;
 
-const subagentHeadCache = new Map();
-const recentMainCache = new Map();
-const convMetaCache = new Map();
-const childIdsCache = new Map();
-
-function lruSet(map, key, value, maxSize) {
-  if (map.has(key)) map.delete(key);
-  else if (map.size >= maxSize) {
-    const oldest = map.keys().next().value;
-    if (oldest !== undefined) map.delete(oldest);
-  }
-  map.set(key, value);
-}
-
-function statStamp(filePath) {
-  if (!filePath) return "";
-  try {
-    const st = fs.statSync(filePath);
-    return `${st.mtimeMs}:${st.size}`;
-  } catch {
-    return "";
-  }
-}
+const subagentHeadCache = createLruCache(64);
+const recentMainCache = createLruCache(8);
+const convMetaCache = createLruCache(48);
+const childIdsCache = createLruCache(24);
+const schemaColsCache = createLruCache(8);
 
 export function getSummariesDbStamp(root) {
   if (!root) return "";
   const dbPath = path.join(root, "conversation_summaries.db");
-  const mainStamp = statStamp(dbPath);
+  const mainStamp = getFileStamp(dbPath);
   if (!mainStamp) return "";
-  const walStamp = statStamp(`${dbPath}-wal`);
+  const walStamp = getFileStamp(`${dbPath}-wal`);
   return walStamp ? `${mainStamp}|${walStamp}` : mainStamp;
 }
 
@@ -180,8 +147,8 @@ export function getSummariesDbStampForEnv(env = process.env) {
   return getSummariesDbStamp(resolveAntigravityRoot(env));
 }
 
-export function detectSubagentFromTranscriptHead(transcriptPath) {
-  const stamp = statStamp(transcriptPath);
+export function detectSubagentFromTranscriptHead(transcriptPath, { env = process.env, dataDir = null } = {}) {
+  const stamp = getFileStamp(transcriptPath);
   if (!stamp) return { isSubagent: false, parentConversationId: "" };
   const cacheKey = `${transcriptPath}|${stamp}`;
   const cached = subagentHeadCache.get(cacheKey);
@@ -219,11 +186,16 @@ export function detectSubagentFromTranscriptHead(transcriptPath) {
                 result = { isSubagent: true, parentConversationId: "" };
               }
               if (result.isSubagent) {
-                logDiag("meta", "subagent_head_fallback_match", {
-                  transcript: path.basename(transcriptPath),
-                  parentConversationId: result.parentConversationId,
-                  headBytes: bytes
-                });
+                logDiag(
+                  "meta",
+                  "subagent_head_fallback_match",
+                  {
+                    transcript: path.basename(transcriptPath),
+                    parentConversationId: result.parentConversationId,
+                    headBytes: bytes
+                  },
+                  { env, dataDir }
+                );
               }
             }
           }
@@ -233,7 +205,7 @@ export function detectSubagentFromTranscriptHead(transcriptPath) {
       fs.closeSync(fd);
     }
   } catch {}
-  lruSet(subagentHeadCache, cacheKey, result, SUBAGENT_HEAD_CACHE_MAX);
+  subagentHeadCache.set(cacheKey, result);
   return result;
 }
 
@@ -252,7 +224,6 @@ function openSummariesDb(root) {
   }
 }
 
-const schemaColsCache = new Map();
 function getSummariesCols(db, root, dbStamp) {
   const key = `${root}|${dbStamp}`;
   const cached = schemaColsCache.get(key);
@@ -263,7 +234,7 @@ function getSummariesCols(db, root, dbStamp) {
       if (r?.name) cols.add(String(r.name));
     }
   } catch {}
-  lruSet(schemaColsCache, key, cols, 8);
+  schemaColsCache.set(key, cols);
   return cols;
 }
 
@@ -283,8 +254,8 @@ export function readConversationMeta(convId, { env = process.env, transcriptPath
 
   const root = resolveAntigravityRoot(env);
   const dbStamp = getSummariesDbStamp(root);
-  const pbStamp = statStamp(path.join(root, "annotations", `${id}.pbtxt`));
-  const tStamp = transcriptPath ? statStamp(transcriptPath) : "";
+  const pbStamp = getFileStamp(path.join(root, "annotations", `${id}.pbtxt`));
+  const tStamp = transcriptPath ? getFileStamp(transcriptPath) : "";
   const cacheKey = `${root}|${id}|${dbStamp}|${pbStamp}|${tStamp}`;
   const cached = convMetaCache.get(cacheKey);
   if (cached) return { ...cached };
@@ -338,7 +309,7 @@ export function readConversationMeta(convId, { env = process.env, transcriptPath
   }
 
   if (!out.isSubagent && tStamp) {
-    const head = detectSubagentFromTranscriptHead(transcriptPath);
+    const head = detectSubagentFromTranscriptHead(transcriptPath, { env });
     if (head.isSubagent) {
       out.isSubagent = true;
       if (head.parentConversationId && !out.parentConversationId) {
@@ -347,7 +318,7 @@ export function readConversationMeta(convId, { env = process.env, transcriptPath
     }
   }
 
-  lruSet(convMetaCache, cacheKey, out, CONV_META_CACHE_MAX);
+  convMetaCache.set(cacheKey, out);
   return { ...out };
 }
 
@@ -387,7 +358,7 @@ export function listChildConversationIds(parentConvId, { env = process.env } = {
     } catch {}
   }
   const list = [...children];
-  lruSet(childIdsCache, cacheKey, list, CHILD_IDS_CACHE_MAX);
+  childIdsCache.set(cacheKey, list);
   return [...list];
 }
 
@@ -409,7 +380,7 @@ export function listRecentMainConversations({ limit = 6, env = process.env } = {
   const brainDir = path.join(root, "brain");
   const maxItems = Math.max(1, Math.min(20, Number(limit) || 6));
   const dbStamp = getSummariesDbStamp(root);
-  const brainStamp = statStamp(brainDir);
+  const brainStamp = getFileStamp(brainDir);
   if (dbStamp) {
     const cacheKey = `${root}|${maxItems}|${dbStamp}|${brainStamp}`;
     const cached = recentMainCache.get(cacheKey);
@@ -447,7 +418,7 @@ export function listRecentMainConversations({ limit = 6, env = process.env } = {
         if (!isSafeConversationId(id) || seen.has(id)) continue;
         const tPath = path.join(brainDir, id, ".system_generated", "logs", "transcript.jsonl");
         if (!fs.existsSync(tPath) || !isPathInsideDir(brainDir, tPath)) continue;
-        const head = detectSubagentFromTranscriptHead(tPath);
+        const head = detectSubagentFromTranscriptHead(tPath, { env });
         if (head.isSubagent) continue;
         seen.add(id);
         const wsPath = decodeWorkspaceUri(String(row.workspace_uris || ""));
@@ -475,7 +446,7 @@ export function listRecentMainConversations({ limit = 6, env = process.env } = {
 
   if (items.length > 0) {
     if (dbStamp) {
-      lruSet(recentMainCache, `${root}|${maxItems}|${dbStamp}|${brainStamp}`, items, RECENT_MAIN_CACHE_MAX);
+      recentMainCache.set(`${root}|${maxItems}|${dbStamp}|${brainStamp}`, items);
     }
     return items.slice();
   }
@@ -486,11 +457,12 @@ export function listRecentMainConversations({ limit = 6, env = process.env } = {
   try {
     const entries = fs.readdirSync(brainDir, { withFileTypes: true });
     for (const ent of entries) {
-      if (!ent.isDirectory()) continue;
+      if (!ent.isDirectory() || !isSafeConversationId(ent.name)) continue;
       const tPath = path.join(brainDir, ent.name, ".system_generated", "logs", "transcript.jsonl");
       try {
+        if (!isPathInsideDir(brainDir, tPath)) continue;
         const st = fs.statSync(tPath);
-        const head = detectSubagentFromTranscriptHead(tPath);
+        const head = detectSubagentFromTranscriptHead(tPath, { env });
         if (head.isSubagent) continue;
         scanned.push({
           conversationId: ent.name,

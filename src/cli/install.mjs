@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { getConfigPath, getDataDir } from "../core/config.mjs";
 import { getDiagLogPath, logDiag } from "../core/diag-log.mjs";
+import { isMainModule, isPathInsideDir, normalizePathKey, resolveHomeDir } from "../core/fs-utils.mjs";
 import { getDatabaseSync } from "../core/state-db.mjs";
 import { APP_VERSION, APP_VERSION_LABEL } from "../core/version.mjs";
 import { resolveRgBinary } from "../mcp/batch-search.mjs";
@@ -34,10 +34,7 @@ export function resolvePluginsRoot(env = process.env) {
   if (env.GEMINI_HOME && env.GEMINI_HOME.trim()) {
     return path.join(path.resolve(env.GEMINI_HOME.trim()), ".gemini", "config", "plugins");
   }
-  const home =
-    process.platform === "win32"
-      ? env.USERPROFILE || env.HOME || os.homedir()
-      : env.HOME || os.homedir();
+  const home = resolveHomeDir(env);
   return path.join(home, ".gemini", "config", "plugins");
 }
 
@@ -52,53 +49,34 @@ function checkNodeVersion(verStr = process.versions.node) {
   return (maj === 22 && min >= 16) || maj >= 24;
 }
 
-function normComparePath(p) {
-  let r;
-  try {
-    r = fs.realpathSync(p);
-  } catch {
-    r = path.resolve(p);
-  }
-  return process.platform === "win32" ? r.toLowerCase() : r;
-}
-
-function isSameOrInside(parentDir, childDir) {
-  const a = normComparePath(parentDir);
-  const b = normComparePath(childDir);
-  if (a === b) return true;
-  const rel = path.relative(a, b);
-  return Boolean(rel && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
-}
-
 function assertSafeManagedDir(dirPath, { env = process.env, requirePluginManifest = false, label = "target" } = {}) {
   const resolved = path.resolve(dirPath);
   const parsed = path.parse(resolved);
   if (resolved === parsed.root) {
     throw new Error(`Refusing to modify filesystem root as ${label}: ${resolved}`);
   }
-  const home =
-    process.platform === "win32"
-      ? env.USERPROFILE || env.HOME || os.homedir()
-      : env.HOME || os.homedir();
-  if (home && normComparePath(resolved) === normComparePath(home)) {
+  const home = resolveHomeDir(env);
+  if (home && normalizePathKey(resolved) === normalizePathKey(home)) {
     throw new Error(`Refusing to modify home directory as ${label}: ${resolved}`);
   }
-  if (isSameOrInside(resolved, REPO_ROOT) || isSameOrInside(REPO_ROOT, resolved)) {
+  if (isPathInsideDir(resolved, REPO_ROOT, { allowSame: true }) || isPathInsideDir(REPO_ROOT, resolved, { allowSame: true })) {
     throw new Error(`Refusing to modify source repository path as ${label}: ${resolved}`);
   }
   if (requirePluginManifest && fs.existsSync(resolved)) {
+    const entries = fs.readdirSync(resolved);
+    if (entries.length === 0) return;
     const manifestPath = path.join(resolved, "plugin.json");
     if (!fs.existsSync(manifestPath)) {
-      throw new Error(`Refusing to remove ${resolved}: missing plugin.json`);
+      throw new Error(`Refusing to modify ${resolved}: missing plugin.json`);
     }
     let parsedManifest;
     try {
       parsedManifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
     } catch {
-      throw new Error(`Refusing to remove ${resolved}: invalid plugin.json`);
+      throw new Error(`Refusing to modify ${resolved}: invalid plugin.json`);
     }
     if (parsedManifest?.name !== PLUGIN_NAME) {
-      throw new Error(`Refusing to remove ${resolved}: plugin.json name is "${parsedManifest?.name || ""}", expected "${PLUGIN_NAME}"`);
+      throw new Error(`Refusing to modify ${resolved}: plugin.json name is "${parsedManifest?.name || ""}", expected "${PLUGIN_NAME}"`);
     }
   }
 }
@@ -107,52 +85,86 @@ export function installPlugin({ env = process.env, silent = false } = {}) {
   const targetDir = resolvePluginInstallDir(env);
   const dataDir = getDataDir(env);
   const cfgPath = getConfigPath(env);
-  assertSafeManagedDir(targetDir, { env, label: "plugin install dir" });
+  assertSafeManagedDir(targetDir, { env, requirePluginManifest: true, label: "plugin install dir" });
   assertSafeManagedDir(dataDir, { env, label: "data dir" });
-  if (isSameOrInside(targetDir, dataDir) || isSameOrInside(dataDir, targetDir)) {
+  if (isPathInsideDir(targetDir, dataDir, { allowSame: true }) || isPathInsideDir(dataDir, targetDir, { allowSame: true })) {
     throw new Error(`Plugin dir (${targetDir}) and data dir (${dataDir}) must not overlap.`);
   }
 
-  fs.mkdirSync(path.dirname(targetDir), { recursive: true });
+  const pluginsRoot = path.dirname(targetDir);
+  fs.mkdirSync(pluginsRoot, { recursive: true });
   fs.mkdirSync(dataDir, { recursive: true });
 
+  const suffix = Math.random().toString(36).slice(2, 6);
+  const stagingDir = path.join(pluginsRoot, `.${PLUGIN_NAME}-staging-${process.pid}-${Date.now()}-${suffix}`);
   let backupDir = "";
   let inPlaceFallback = false;
-  if (fs.existsSync(targetDir)) {
-    const backupsRoot = path.join(dataDir, "backups");
-    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-    backupDir = path.join(backupsRoot, `${PLUGIN_NAME}-${stamp}`);
-    fs.mkdirSync(backupsRoot, { recursive: true });
-    fs.cpSync(targetDir, backupDir, { recursive: true });
-    // Keep only the 2 most recent install backups to avoid disk clutter
-    try {
-      const prevBackups = fs
-        .readdirSync(backupsRoot, { withFileTypes: true })
-        .filter((e) => e.isDirectory() && e.name.startsWith(`${PLUGIN_NAME}-`))
-        .map((e) => e.name)
-        .sort()
-        .reverse();
-      for (const oldName of prevBackups.slice(2)) {
-        fs.rmSync(path.join(backupsRoot, oldName), { recursive: true, force: true });
-      }
-    } catch {}
-    try {
-      fs.rmSync(targetDir, { recursive: true, force: true });
-    } catch (err) {
-      if (err && (err.code === "EBUSY" || err.code === "EPERM" || err.code === "EACCES")) {
-        inPlaceFallback = true;
-      } else {
-        throw err;
+
+  try {
+    fs.mkdirSync(stagingDir, { recursive: true });
+    for (const rel of COPY_ITEMS) {
+      const src = path.join(REPO_ROOT, rel);
+      const dst = path.join(stagingDir, rel);
+      if (!fs.existsSync(src)) continue;
+      fs.cpSync(src, dst, { recursive: true, force: true });
+    }
+
+    if (fs.existsSync(targetDir)) {
+      const backupsRoot = path.join(dataDir, "backups");
+      const stamp = `${new Date().toISOString().replace(/[:.]/g, "-")}-${suffix}`;
+      backupDir = path.join(backupsRoot, `${PLUGIN_NAME}-${stamp}`);
+      fs.mkdirSync(backupsRoot, { recursive: true });
+      fs.cpSync(targetDir, backupDir, { recursive: true });
+      // Keep only the 2 most recent install backups to avoid disk clutter
+      try {
+        const prevBackups = fs
+          .readdirSync(backupsRoot, { withFileTypes: true })
+          .filter((e) => e.isDirectory() && e.name.startsWith(`${PLUGIN_NAME}-`))
+          .map((e) => e.name)
+          .sort()
+          .reverse();
+        for (const oldName of prevBackups.slice(2)) {
+          fs.rmSync(path.join(backupsRoot, oldName), { recursive: true, force: true });
+        }
+      } catch {}
+      try {
+        fs.rmSync(targetDir, { recursive: true, force: true });
+      } catch (err) {
+        if (err && (err.code === "EBUSY" || err.code === "EPERM" || err.code === "EACCES")) {
+          inPlaceFallback = true;
+        } else {
+          throw err;
+        }
       }
     }
-  }
 
-  fs.mkdirSync(targetDir, { recursive: true });
-  for (const rel of COPY_ITEMS) {
-    const src = path.join(REPO_ROOT, rel);
-    const dst = path.join(targetDir, rel);
-    if (!fs.existsSync(src)) continue;
-    fs.cpSync(src, dst, { recursive: true, force: true });
+    if (inPlaceFallback) {
+      fs.mkdirSync(targetDir, { recursive: true });
+      fs.cpSync(stagingDir, targetDir, { recursive: true, force: true });
+    } else {
+      try {
+        fs.renameSync(stagingDir, targetDir);
+      } catch (err) {
+        if (err && (err.code === "EXDEV" || err.code === "EBUSY" || err.code === "EPERM" || err.code === "EACCES")) {
+          inPlaceFallback = true;
+          fs.mkdirSync(targetDir, { recursive: true });
+          fs.cpSync(stagingDir, targetDir, { recursive: true, force: true });
+        } else {
+          throw err;
+        }
+      }
+    }
+  } catch (err) {
+    if (backupDir && fs.existsSync(backupDir) && !fs.existsSync(targetDir)) {
+      try {
+        fs.cpSync(backupDir, targetDir, { recursive: true, force: true });
+      } catch {}
+    }
+    throw err;
+  } finally {
+    try {
+      if (fs.existsSync(stagingDir)) fs.rmSync(stagingDir, { recursive: true, force: true });
+    } catch {}
   }
 
   if (!fs.existsSync(cfgPath)) {
@@ -163,7 +175,7 @@ export function installPlugin({ env = process.env, silent = false } = {}) {
     "cli",
     "plugin_installed",
     { version: APP_VERSION, versionLabel: APP_VERSION_LABEL, targetDir, inPlaceFallback, backupDir },
-    { dataDir }
+    { dataDir, env }
   );
 
   if (!silent) {
@@ -304,21 +316,6 @@ function main() {
   console.log("Usage: agy-pulse <install|uninstall|doctor> [--json] [--purge]");
 }
 
-function isMainModule() {
-  if (!process.argv[1]) return false;
-  const selfPath = fileURLToPath(import.meta.url);
-  const norm = (p) => {
-    let r;
-    try {
-      r = fs.realpathSync(p);
-    } catch {
-      r = path.resolve(p);
-    }
-    return process.platform === "win32" ? r.toLowerCase() : r;
-  };
-  return norm(process.argv[1]) === norm(selfPath);
-}
-
-if (isMainModule()) {
+if (isMainModule(import.meta.url)) {
   main();
 }

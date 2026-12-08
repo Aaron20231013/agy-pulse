@@ -1,0 +1,545 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { logDiag } from "../../core/diag-log.mjs";
+import { getOrBuildCachedOutline } from "../../core/outline.mjs";
+import { detectSensitiveFile, normalizeUserPath, redactSecrets } from "../../core/security.mjs";
+import { readConversationMeta } from "../../core/summary-meta.mjs";
+import { buildCompactUnifiedDiff } from "../../core/text-diff.mjs";
+import { syncTranscriptToStore } from "../runtime.mjs";
+
+const MAX_EXPLICIT_RANGE_LINES = 400;
+const NOISE_EXTS = new Set([".lock", ".map", ".svg", ".csv", ".tsv", ".log", ".har", ".snap"]);
+const NOISE_NAMES = new Set(["package-lock.json", "yarn.lock", "pnpm-lock.yaml", "cargo.lock", "poetry.lock", "composer.lock"]);
+const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"]);
+const BINARY_MEDIA_EXTS = new Set([...IMAGE_EXTS, ".pdf", ".mp4", ".mov", ".mp3", ".wav", ".zip", ".gz", ".tar", ".wasm"]);
+
+function isMinifiedHead(absPath) {
+  let fd;
+  try {
+    fd = fs.openSync(absPath, "r");
+    const buf = Buffer.allocUnsafe(4096);
+    const n = fs.readSync(fd, buf, 0, buf.length, 0);
+    if (n < 2000) return false;
+    const sample = buf.subarray(0, n).toString("utf8");
+    return sample.split(/\r?\n/).some((l) => l.length >= 2000);
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+  }
+}
+
+function isNoiseFile(absPath, fileSize = 0) {
+  const base = path.basename(absPath).toLowerCase();
+  if (NOISE_NAMES.has(base)) return true;
+  if (/\.min\.(?:js|css)$/i.test(base)) return true;
+  const ext = path.extname(base);
+  if (NOISE_EXTS.has(ext)) return true;
+  if ((ext === ".js" || ext === ".mjs" || ext === ".cjs" || ext === ".css") && fileSize >= 16384) {
+    return isMinifiedHead(absPath);
+  }
+  return false;
+}
+
+function isExempt(absPath, cfg) {
+  const ext = path.extname(absPath).toLowerCase();
+  if (Array.isArray(cfg.exemptExtensions) && cfg.exemptExtensions.some((e) => e.toLowerCase() === ext)) {
+    return true;
+  }
+  const slash = absPath.replace(/\\/g, "/").toLowerCase();
+  if (Array.isArray(cfg.exemptPaths) && cfg.exemptPaths.some((p) => slash.includes(String(p).replace(/\\/g, "/").toLowerCase()))) {
+    return true;
+  }
+  return false;
+}
+
+function measureHeadBytes(absPath, maxLines, fileSize) {
+  const fallback = Math.min(fileSize, maxLines * 64);
+  if (!absPath || maxLines <= 0 || fileSize <= 0) return fallback;
+  const readCap = Math.min(fileSize, 128 * 1024);
+  let fd;
+  try {
+    fd = fs.openSync(absPath, "r");
+    const buf = Buffer.allocUnsafe(readCap);
+    const n = fs.readSync(fd, buf, 0, readCap, 0);
+    let lines = 0;
+    for (let i = 0; i < n; i++) {
+      if (buf[i] === 0x0a) {
+        lines += 1;
+        if (lines >= maxLines) return i + 1;
+      }
+    }
+    return n < fileSize ? Math.min(fileSize, n) : fileSize;
+  } catch {
+    return fallback;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+  }
+}
+
+function logAction(cfg, fields, level = "info") {
+  logDiag("hook", "pre_tool_action", fields, { level, config: cfg });
+}
+
+function tryReadDedup({ ctx, cfg, store, absPath, st, prevRead, latestContextTokens, hasExplicitRange, reqStart, reqEnd, deny }) {
+  if (
+    cfg.readDedup === false ||
+    !prevRead ||
+    prevRead.unlocked_for_edit ||
+    st.size < cfg.readDedupMinBytes ||
+    prevRead.mtime_ms !== st.mtimeMs ||
+    prevRead.file_size !== st.size
+  ) {
+    return null;
+  }
+  const ageMs = Date.now() - Number(prevRead.read_at_ms || 0);
+  const tokenDelta =
+    latestContextTokens > 0 && Number(prevRead.context_tokens || 0) > 0
+      ? Math.max(0, latestContextTokens - Number(prevRead.context_tokens))
+      : 0;
+  const headCapCovered =
+    !hasExplicitRange &&
+    cfg.readGuard !== false &&
+    cfg.readHeadOverwrite !== false &&
+    st.size >= cfg.readHeadMinBytes &&
+    st.size <= cfg.maxReadBytes &&
+    Number(prevRead.start_line) <= 1 &&
+    Number(prevRead.end_line) >= (cfg.readHeadMaxLines || 250);
+  const covers =
+    Boolean(prevRead.is_full) ||
+    headCapCovered ||
+    (hasExplicitRange && Number(prevRead.start_line) <= reqStart && Number(prevRead.end_line) >= reqEnd);
+  const withinDelta = cfg.readDedupMaxTokenDelta === 0 || tokenDelta <= cfg.readDedupMaxTokenDelta;
+
+  if (!covers || ageMs > cfg.readDedupMaxAgeMs || !withinDelta) return null;
+
+  const estRawBytes = hasExplicitRange
+    ? Math.min(st.size, Math.max(256, (reqEnd - reqStart + 1) * 64))
+    : st.size;
+  store.recordSaving({
+    sessionId: ctx.sessionId,
+    worktree: ctx.cwd,
+    kind: "read_dedup",
+    tool: ctx.toolName,
+    filePath: absPath,
+    rawBytes: estRawBytes,
+    returnedBytes: 180
+  });
+  logAction(cfg, {
+    action: "deny",
+    kind: "read_dedup",
+    tool: ctx.toolName,
+    sessionId: ctx.sessionId,
+    target: path.basename(absPath),
+    rawBytes: estRawBytes,
+    returnedBytes: 180
+  });
+  return deny(
+    `[agy-pulse] Read dedup: \`${path.basename(absPath)}\` (${(st.size / 1024).toFixed(1)} KB) is unchanged since your earlier read in this session. Reuse the version already in context, or request a smaller slice via \`read_slices\`.`
+  );
+}
+
+function tryDiffRead({ ctx, cfg, store, absPath, st, prevRead, isSensitive, isSubagent, hasExplicitRange, turnSeq, latestContextTokens, deny }) {
+  if (
+    cfg.diffRead === false ||
+    hasExplicitRange ||
+    isSubagent ||
+    isSensitive ||
+    prevRead?.unlocked_for_edit ||
+    st.size < cfg.diffReadMinBytes ||
+    st.size > cfg.reviewMaxReadBytes
+  ) {
+    return null;
+  }
+  const snap = store.getSnapshot(ctx.sessionId, absPath);
+  if (
+    !snap ||
+    Date.now() - Number(snap.full_read_at_ms || 0) > cfg.diffReadMaxAgeMs ||
+    turnSeq - Number(snap.full_read_seq || 0) > cfg.diffReadMaxTurns
+  ) {
+    return null;
+  }
+
+  try {
+    const curText = fs.readFileSync(absPath, "utf8");
+    const curHash = crypto.createHash("sha256").update(curText).digest("hex");
+    if (curHash === snap.sha256) {
+      store.upsertFileRead({
+        sessionId: ctx.sessionId,
+        subagentId: ctx.subagentId,
+        absPath,
+        mtimeMs: st.mtimeMs,
+        fileSize: st.size,
+        isFull: true,
+        readBytes: st.size,
+        turnSeq,
+        contextTokens: latestContextTokens
+      });
+      store.recordSaving({
+        sessionId: ctx.sessionId,
+        worktree: ctx.cwd,
+        kind: "read_dedup",
+        tool: ctx.toolName,
+        filePath: absPath,
+        rawBytes: st.size,
+        returnedBytes: 150
+      });
+      logAction(cfg, {
+        action: "deny",
+        kind: "read_dedup",
+        subkind: "hash_identical",
+        tool: ctx.toolName,
+        sessionId: ctx.sessionId,
+        target: path.basename(absPath),
+        rawBytes: st.size,
+        returnedBytes: 150
+      });
+      return deny(`[agy-pulse] \`${path.basename(absPath)}\` is byte-identical to your previous full read in this session. Reuse the version in context.`);
+    }
+
+    const diffRes = buildCompactUnifiedDiff(snap.content, curText, {
+      fileName: path.basename(absPath),
+      maxBytes: cfg.diffReadMaxBytes
+    });
+    if (!diffRes.changed || diffRes.truncated || !diffRes.diff) return null;
+
+    const finalDiff = cfg.secretRedaction !== false ? redactSecrets(diffRes.diff).text : diffRes.diff;
+    const diffBytes = Buffer.byteLength(finalDiff, "utf8");
+    if (diffBytes >= st.size) return null;
+
+    store.upsertSnapshot({
+      sessionId: ctx.sessionId,
+      absPath,
+      mtimeMs: st.mtimeMs,
+      fileSize: st.size,
+      sha256: curHash,
+      content: curText,
+      fullReadSeq: turnSeq
+    });
+    store.upsertFileRead({
+      sessionId: ctx.sessionId,
+      subagentId: ctx.subagentId,
+      absPath,
+      mtimeMs: st.mtimeMs,
+      fileSize: st.size,
+      isFull: true,
+      readBytes: diffBytes,
+      turnSeq,
+      contextTokens: latestContextTokens
+    });
+    store.recordSaving({
+      sessionId: ctx.sessionId,
+      worktree: ctx.cwd,
+      kind: "diff_read",
+      tool: ctx.toolName,
+      filePath: absPath,
+      rawBytes: st.size,
+      returnedBytes: diffBytes
+    });
+    logAction(cfg, {
+      action: "deny",
+      kind: "diff_read",
+      tool: ctx.toolName,
+      sessionId: ctx.sessionId,
+      target: path.basename(absPath),
+      rawBytes: st.size,
+      returnedBytes: diffBytes
+    });
+    return deny(
+      `[agy-pulse] Compact diff since your last full read of \`${path.basename(absPath)}\` (saved ${st.size - diffBytes} B):\n\`\`\`diff\n${finalDiff}\n\`\`\``
+    );
+  } catch {
+    return null;
+  }
+}
+
+function applyLargeFileGuard({ ctx, cfg, store, absPath, st, isSensitive, hasExplicitRange, reqStart, reqEnd, turnSeq, latestContextTokens, deny, allowWithUpdate }) {
+  const rangeSpan = hasExplicitRange ? reqEnd - reqStart + 1 : Infinity;
+  const isBlindRead = !hasExplicitRange || rangeSpan > MAX_EXPLICIT_RANGE_LINES;
+  if (cfg.readGuard === false || !isBlindRead) return null;
+
+  if (isNoiseFile(absPath, st.size) && st.size > cfg.noiseMaxReadBytes) {
+    const outline = getOrBuildCachedOutline(store, absPath, st, cfg, { sensitive: isSensitive });
+    const outBytes = Buffer.byteLength(outline, "utf8");
+    store.recordFileReadSaving({
+      sessionId: ctx.sessionId,
+      worktree: ctx.cwd,
+      kind: "read_guard_noise",
+      tool: ctx.toolName,
+      filePath: absPath,
+      fileSize: st.size,
+      returnedBytes: outBytes
+    });
+    logAction(cfg, {
+      action: "deny",
+      kind: "read_guard_noise",
+      tool: ctx.toolName,
+      sessionId: ctx.sessionId,
+      target: path.basename(absPath),
+      rawBytes: st.size,
+      returnedBytes: outBytes
+    });
+    return deny(
+      `[agy-pulse] Blocked ${hasExplicitRange ? `oversized (${rangeSpan} lines > ${MAX_EXPLICIT_RANGE_LINES}-line limit)` : "blind"} read on noise/generated file \`${path.basename(absPath)}\` (${(st.size / 1024).toFixed(1)} KB > ${(cfg.noiseMaxReadBytes / 1024).toFixed(0)} KB). Search with \`batch_search\` or read <= ${MAX_EXPLICIT_RANGE_LINES}-line slices via \`read_slices\`.\n${outline}`
+    );
+  }
+
+  if (st.size > cfg.maxReadBytes) {
+    const outline = getOrBuildCachedOutline(store, absPath, st, cfg, { sensitive: isSensitive });
+    const outBytes = Buffer.byteLength(outline, "utf8");
+    store.recordFileReadSaving({
+      sessionId: ctx.sessionId,
+      worktree: ctx.cwd,
+      kind: "read_guard_large",
+      tool: ctx.toolName,
+      filePath: absPath,
+      fileSize: st.size,
+      returnedBytes: outBytes
+    });
+    logAction(cfg, {
+      action: "deny",
+      kind: "read_guard_large",
+      tool: ctx.toolName,
+      sessionId: ctx.sessionId,
+      target: path.basename(absPath),
+      rawBytes: st.size,
+      returnedBytes: outBytes
+    });
+    return deny(
+      hasExplicitRange
+        ? `[agy-pulse] Blocked oversized read on large file \`${path.basename(absPath)}\` (${rangeSpan} lines > ${MAX_EXPLICIT_RANGE_LINES}-line limit, ${(st.size / 1024).toFixed(1)} KB). Use \`read_slices\` or \`read_file\` with StartLine/EndLine spanning <= ${MAX_EXPLICIT_RANGE_LINES} lines per call:\n${outline}`
+        : `[agy-pulse] Blocked blind read on large file \`${path.basename(absPath)}\` (${(st.size / 1024).toFixed(1)} KB > ${(cfg.maxReadBytes / 1024).toFixed(0)} KB). Pick exact line ranges (<= ${MAX_EXPLICIT_RANGE_LINES} lines per call) via \`read_slices\` or \`read_file\` with StartLine/EndLine:\n${outline}`
+    );
+  }
+
+  if (cfg.readHeadOverwrite !== false && !hasExplicitRange && st.size >= cfg.readHeadMinBytes) {
+    const useLower = "startLine" in ctx.toolInput || "endLine" in ctx.toolInput;
+    const startKey = useLower ? "startLine" : "StartLine";
+    const endKey = useLower ? "endLine" : "EndLine";
+    const maxLines = cfg.readHeadMaxLines || 250;
+    const actualHeadBytes = measureHeadBytes(absPath, maxLines, st.size);
+    store.upsertFileRead({
+      sessionId: ctx.sessionId,
+      subagentId: ctx.subagentId,
+      absPath,
+      mtimeMs: st.mtimeMs,
+      fileSize: st.size,
+      startLine: 1,
+      endLine: maxLines,
+      isFull: false,
+      readBytes: actualHeadBytes,
+      turnSeq,
+      contextTokens: latestContextTokens
+    });
+    store.recordFileReadSaving({
+      sessionId: ctx.sessionId,
+      worktree: ctx.cwd,
+      kind: "read_head_cap",
+      tool: ctx.toolName,
+      filePath: absPath,
+      fileSize: st.size,
+      returnedBytes: actualHeadBytes
+    });
+    logAction(cfg, {
+      action: "rewrite",
+      kind: "read_head_cap",
+      tool: ctx.toolName,
+      sessionId: ctx.sessionId,
+      target: path.basename(absPath),
+      maxLines,
+      rawBytes: st.size,
+      returnedBytes: actualHeadBytes
+    });
+    return allowWithUpdate(
+      { ...ctx.toolInput, [startKey]: 1, [endKey]: maxLines },
+      `[agy-pulse] Capped unbounded read of ${path.basename(absPath)} (${(st.size / 1024).toFixed(1)} KB) to lines 1-${maxLines}.`
+    );
+  }
+
+  return null;
+}
+
+export function handleReadFile(ctx, cfg, store, { deny, allowWithUpdate }) {
+  const pathKey =
+    "Path" in ctx.toolInput
+      ? "Path"
+      : "AbsolutePath" in ctx.toolInput
+        ? "AbsolutePath"
+        : "file_path" in ctx.toolInput
+          ? "file_path"
+          : "path";
+  const rawPath = String(ctx.toolInput[pathKey] || "").trim();
+  if (!rawPath) return {};
+
+  const absPath = normalizeUserPath(rawPath, ctx.cwd);
+  if (!absPath || !fs.existsSync(absPath)) return {};
+
+  let st;
+  try {
+    st = fs.statSync(absPath);
+    if (!st.isFile()) return {};
+  } catch {
+    return {};
+  }
+
+  const sens = detectSensitiveFile(rawPath, ctx.cwd);
+  if (cfg.sensitiveFileGuard !== "off" && sens.sensitive) {
+    logAction(
+      cfg,
+      {
+        action: cfg.sensitiveFileGuard === "deny" ? "deny" : "warn",
+        kind: "sensitive_file_guard",
+        tool: ctx.toolName,
+        sessionId: ctx.sessionId,
+        target: path.basename(absPath),
+        reason: sens.reason
+      },
+      "warn"
+    );
+    if (cfg.sensitiveFileGuard === "deny") {
+      return deny(`[agy-pulse] Blocked reading ${sens.reason}: ${path.basename(absPath)} (sensitiveFileGuard=deny).`);
+    }
+  }
+
+  const ext = path.extname(absPath).toLowerCase();
+  const isImage = IMAGE_EXTS.has(ext);
+  // Skip non-image binary media or exempt files BEFORE touching transcript/summaries DB
+  if (!isImage && (BINARY_MEDIA_EXTS.has(ext) || isExempt(absPath, cfg))) {
+    return {};
+  }
+
+  const startLine = Number(ctx.toolInput.StartLine ?? ctx.toolInput.startLine ?? 0);
+  const endLine = Number(ctx.toolInput.EndLine ?? ctx.toolInput.endLine ?? 0);
+  const byteOffset = Number(ctx.toolInput.ByteOffset ?? ctx.toolInput.byteOffset ?? 0);
+  const hasByteOffset = Number.isFinite(byteOffset) && byteOffset > 0;
+  const hasExplicitRange = startLine > 0 && endLine >= startLine;
+  const hasPartialStart = startLine > 0 && endLine <= 0;
+
+  if (!isImage && (hasByteOffset || hasPartialStart)) {
+    return {};
+  }
+
+  const { latestContextTokens, transcriptPath } = syncTranscriptToStore(ctx, store, { config: cfg });
+  let isSubagent = Boolean(ctx.isSubagent);
+  const resolveSubagent = () => {
+    if (!isSubagent && ctx.conversationId) {
+      isSubagent = readConversationMeta(ctx.conversationId, { transcriptPath }).isSubagent;
+    }
+    return isSubagent;
+  };
+
+  if (isImage) {
+    if (
+      cfg.imageGuardMinContextTokens > 0 &&
+      latestContextTokens >= cfg.imageGuardMinContextTokens &&
+      !resolveSubagent()
+    ) {
+      logAction(
+        cfg,
+        {
+          action: "deny",
+          kind: "image_guard",
+          tool: ctx.toolName,
+          sessionId: ctx.sessionId,
+          target: path.basename(absPath),
+          contextTokens: latestContextTokens
+        },
+        "warn"
+      );
+      return deny(
+        `[agy-pulse] Main context is ${(latestContextTokens / 1000).toFixed(1)}k tokens (>=${(cfg.imageGuardMinContextTokens / 1000).toFixed(0)}k). Reading image \`${path.basename(absPath)}\` directly risks KV-cache invalidation and TTFT spikes. Delegate image inspection to a subagent returning text-only findings.`
+      );
+    }
+    return {};
+  }
+
+  const reqStart = startLine > 0 ? startLine : 1;
+  const reqEnd = hasExplicitRange ? endLine : 0;
+  const turnSeq = store.getSessionTurnSeq(ctx.sessionId);
+  const prevRead = store.getFileRead(ctx.sessionId, absPath, ctx.subagentId);
+
+  const dedupVerdict = tryReadDedup({
+    ctx, cfg, store, absPath, st, prevRead, latestContextTokens, hasExplicitRange, reqStart, reqEnd, deny
+  });
+  if (dedupVerdict) return dedupVerdict;
+
+  const diffVerdict = tryDiffRead({
+    ctx, cfg, store, absPath, st, prevRead, isSensitive: sens.sensitive, isSubagent: resolveSubagent(),
+    hasExplicitRange, turnSeq, latestContextTokens, deny
+  });
+  if (diffVerdict) return diffVerdict;
+
+  const largeVerdict = applyLargeFileGuard({
+    ctx, cfg, store, absPath, st, isSensitive: sens.sensitive, hasExplicitRange, reqStart, reqEnd,
+    turnSeq, latestContextTokens, deny, allowWithUpdate
+  });
+  if (largeVerdict) return largeVerdict;
+
+  // Record allowed read and optional snapshot (never store sensitive file contents in SQLite)
+  let isFull = !hasExplicitRange && st.size <= 46080;
+  let recordedEnd = reqEnd;
+  let fullContentForSnap = null;
+  const needSnap =
+    isFull &&
+    !sens.sensitive &&
+    cfg.diffRead !== false &&
+    st.size >= cfg.diffReadMinBytes &&
+    st.size <= cfg.reviewMaxReadBytes &&
+    !resolveSubagent();
+
+  if (isFull && (st.size >= cfg.readDedupMinBytes || needSnap)) {
+    try {
+      const content = fs.readFileSync(absPath, "utf8");
+      const lineCount = content.split(/\r?\n/).length;
+      if (lineCount > 800) {
+        isFull = false;
+        recordedEnd = 800;
+      } else if (needSnap) {
+        fullContentForSnap = content;
+      }
+    } catch {}
+  }
+
+  const recordedBytes = hasExplicitRange
+    ? Math.min(st.size, Math.max(256, (reqEnd - reqStart + 1) * 64))
+    : st.size;
+  store.upsertFileRead({
+    sessionId: ctx.sessionId,
+    subagentId: ctx.subagentId,
+    absPath,
+    mtimeMs: st.mtimeMs,
+    fileSize: st.size,
+    startLine: reqStart,
+    endLine: recordedEnd,
+    isFull,
+    readBytes: recordedBytes,
+    turnSeq,
+    contextTokens: latestContextTokens
+  });
+
+  if (isFull && needSnap && fullContentForSnap !== null) {
+    try {
+      const sha256 = crypto.createHash("sha256").update(fullContentForSnap).digest("hex");
+      store.upsertSnapshot({
+        sessionId: ctx.sessionId,
+        absPath,
+        mtimeMs: st.mtimeMs,
+        fileSize: st.size,
+        sha256,
+        content: fullContentForSnap,
+        fullReadSeq: turnSeq
+      });
+    } catch {}
+  }
+
+  return {};
+}
