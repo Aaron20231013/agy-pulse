@@ -404,6 +404,8 @@ var collapseTimer = null;
 var pollTimer = null;
 var currentPollInterval = 0;
 var lastRenderKey = "";
+var lastBaseRenderKey = "";
+var lastTtlText = "";
 var lastSavedPosKey = currentX + "," + currentTopY;
 var detailDirty = false;
 var pendingDetail = null;
@@ -893,6 +895,8 @@ function applyStatus(st) {
   if (nextTheme !== activeTheme) {
     applyGlassTheme(nextTheme);
     lastRenderKey = "";
+    lastBaseRenderKey = "";
+    lastTtlText = "";
   }
   var pal = PALETTES[activeTheme] || PALETTES.dark;
   var d = dict();
@@ -955,13 +959,27 @@ function applyStatus(st) {
   var sessKey = visibleSessions.map(function (s) {
     return (s.conversationId || "") + ":" + Math.round(s.usagePct || 0) + ":" + (s.workspaceName || s.title || "");
   }).join("|");
-  var renderKey = [
+  var baseRenderKey = [
     activeTheme, LOCALE, st.conversationId || "", st.watermark || "", st.ttlStatus || "",
-    isCold ? 1 : 0, hasSample ? 1 : 0, hitToneKey, dotToneKey, ctxText, pctText, hitText, ttlText,
+    isCold ? 1 : 0, hasSample ? 1 : 0, hitToneKey, dotToneKey, ctxText, pctText, hitText,
     titleText, costText, turnText, savedText, sessKey
   ].join("\t");
+  var renderKey = baseRenderKey + "\t" + ttlText;
   if (renderKey === lastRenderKey) return;
   lastRenderKey = renderKey;
+
+  // Lightweight fast-path when only the TTL countdown ticked: skip glow/dot/label/detail re-renders
+  if (baseRenderKey === lastBaseRenderKey && lastBaseRenderKey !== "") {
+    var prevTtlLen = lastTtlText.length;
+    lastTtlText = ttlText;
+    ttlField.setStringValue($(ttlText));
+    if (ttlText.length !== prevTtlLen) {
+      layoutCompactBar();
+    }
+    return;
+  }
+  lastBaseRenderKey = baseRenderKey;
+  lastTtlText = ttlText;
 
   var wmColor = st.watermark === "critical" ? pal.high : st.watermark === "warn" ? pal.amber : pal.jade;
   var dotColor = dotToneKey === "high"

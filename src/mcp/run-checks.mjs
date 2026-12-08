@@ -28,8 +28,10 @@ function spawnShell(command, cwd, timeoutMs, env = process.env) {
     let tailHead = 0;
     let tailLen = 0;
     let truncatedCapture = false;
+    let totalStreamedBytes = 0;
 
     const onData = (buf) => {
+      totalStreamedBytes += buf.length;
       if (headLen < MAX_HEAD_CAPTURE) {
         const need = MAX_HEAD_CAPTURE - headLen;
         if (buf.length <= need) {
@@ -92,18 +94,18 @@ function spawnShell(command, cwd, timeoutMs, env = process.env) {
           child.stdout?.destroy();
           child.stderr?.destroy();
         } catch {}
-        done({ exitCode: 124, output: collectOutput(), timedOut: true });
+        done({ exitCode: 124, output: collectOutput(), streamedBytes: totalStreamedBytes, timedOut: true });
       }, 2000);
       forceTimer.unref?.();
     }, timeoutMs);
     timer.unref?.();
 
     child.on("error", (err) => {
-      done({ exitCode: 1, output: err?.message || "spawn error", timedOut });
+      done({ exitCode: 1, output: err?.message || "spawn error", streamedBytes: totalStreamedBytes, timedOut });
     });
 
     child.on("close", (code) => {
-      done({ exitCode: timedOut ? 124 : code ?? 1, output: collectOutput(), timedOut });
+      done({ exitCode: timedOut ? 124 : code ?? 1, output: collectOutput(), streamedBytes: totalStreamedBytes, timedOut });
     });
   });
 }
@@ -147,11 +149,11 @@ export async function executeRunChecks(args = {}, opts = {}) {
       }
       const timeoutMs = Math.min(180, Math.max(2, Number(item.timeoutSec || defaultTimeoutSec))) * 1000;
       const res = await spawnShell(cmd, cwd, timeoutMs, env);
-      const rawBytes = Buffer.byteLength(res.output, "utf8");
+      const rawBytes = Math.max(Buffer.byteLength(res.output, "utf8"), Number(res.streamedBytes || 0));
       const perBudget = Math.max(800, Math.floor((maxChars - 256) / commands.length));
       const text =
         outputMode === "compact"
-          ? compactCliOutput(res.output, { maxBytes: perBudget }).text
+          ? compactCliOutput(res.output, { maxBytes: perBudget, exitCode: res.exitCode }).text
           : res.output;
       results[i] = {
         name,
@@ -166,9 +168,11 @@ export async function executeRunChecks(args = {}, opts = {}) {
   await Promise.all(Array.from({ length: Math.min(concurrency, commands.length) }, () => worker()));
 
   let totalRawBytes = 0;
+  let failedCount = 0;
   const blocks = [];
   for (const r of results) {
     totalRawBytes += r.rawBytes;
+    if (r.timedOut || r.exitCode !== 0) failedCount += 1;
     const badge = r.timedOut ? "TIMEOUT" : r.exitCode === 0 ? "PASS" : `FAIL(${r.exitCode})`;
     blocks.push(`### [${badge}] ${r.name}\n${r.output}`);
   }
@@ -185,6 +189,7 @@ export async function executeRunChecks(args = {}, opts = {}) {
   return {
     text,
     rawBytes: Math.max(totalRawBytes, returnedBytes),
-    returnedBytes
+    returnedBytes,
+    failedCount
   };
 }

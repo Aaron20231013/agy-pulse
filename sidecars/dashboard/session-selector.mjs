@@ -3,6 +3,8 @@ import { listRecentMainConversations, readConversationMeta } from "../../src/cor
 import { findTranscriptForConversation } from "../../src/core/transcript-io.mjs";
 import { parseBoolFlag } from "./http-security.mjs";
 
+const SIGNAL_HYSTERESIS_MS = 1500;
+
 export function createSessionSelector({ store, env = process.env, dataDir = "" }) {
   let lastIslandConvId = "";
   let lastIgnoredPinSubagentId = "";
@@ -105,20 +107,45 @@ export function createSessionSelector({ store, env = process.env, dataDir = "" }
     }
 
     candidates.sort((a, b) => b.tsMs - a.tsMs);
+    const validCandidates = [];
     for (const cand of candidates) {
       const hit = findTranscriptForConversation(cand.convId, { exactOnly: true, env });
       if (hit && isMainTranscriptHit(hit)) {
-        if (hit.conversationId && hit.conversationId !== lastIslandConvId) {
-          logDiag(
-            "sidecar",
-            "island_target_changed",
-            { from: lastIslandConvId || "", to: hit.conversationId, reason: cand.kind },
-            { dataDir, env }
-          );
-          lastIslandConvId = hit.conversationId;
-        }
-        return { found: hit };
+        validCandidates.push({ cand, hit });
       }
+    }
+
+    if (validCandidates.length > 0) {
+      let chosen = validCandidates[0];
+      // Hysteresis: absorb second vs millisecond vs microsecond timestamp skew across
+      // transcript.jsonl, conversation_summaries.db, and panel signals so the island
+      // does not ping-pong between two active conversations. Explicit manual clicks
+      // always switch immediately.
+      if (lastIslandConvId && chosen.hit.conversationId !== lastIslandConvId && chosen.cand.kind !== "manual") {
+        const curEntry = validCandidates.find((entry) => entry.hit.conversationId === lastIslandConvId);
+        if (curEntry && chosen.cand.tsMs - curEntry.cand.tsMs <= SIGNAL_HYSTERESIS_MS) {
+          chosen = curEntry;
+        }
+      }
+      if (chosen.hit.conversationId && chosen.hit.conversationId !== lastIslandConvId) {
+        const curEntry = lastIslandConvId
+          ? validCandidates.find((entry) => entry.hit.conversationId === lastIslandConvId)
+          : null;
+        logDiag(
+          "sidecar",
+          "island_target_changed",
+          {
+            from: lastIslandConvId || "",
+            to: chosen.hit.conversationId,
+            reason: chosen.cand.kind,
+            candTsMs: chosen.cand.tsMs,
+            ...(curEntry ? { prevTsMs: curEntry.cand.tsMs, deltaMs: chosen.cand.tsMs - curEntry.cand.tsMs } : {})
+          },
+          { dataDir, env }
+        );
+        lastIslandConvId = chosen.hit.conversationId;
+      }
+      return { found: chosen.hit };
     }
 
     // 3. Cold-start fallback when no human timestamp exists yet

@@ -59,6 +59,15 @@ export function createDashboardController({ dataDir = null, env = process.env, i
   let bridgeUrl = "";
   let dismissTimer = null;
   let dismissTargetPid = 0;
+  const walCheckpointTimer = setInterval(() => {
+    try {
+      const cp = store.checkpointWal("PASSIVE");
+      if (cp && cp.log > 0) {
+        logDiag("sidecar", "wal_checkpoint", cp, { dataDir: effectiveDataDir, env: effectiveEnv });
+      }
+    } catch {}
+  }, 15 * 60 * 1000);
+  walCheckpointTimer.unref?.();
 
   function clearPendingDismiss(reason = "") {
     if (dismissTimer) {
@@ -86,7 +95,12 @@ export function createDashboardController({ dataDir = null, env = process.env, i
   function getStatus(reqData = {}) {
     const cfg = getEffectiveConfig(effectiveEnv);
     const resolvedLocale = resolveEffectiveLocale(cfg.locale, effectiveEnv);
-    const recentMain = listRecentMainConversations({ limit: 5, env: effectiveEnv, dataDir: effectiveDataDir });
+    const reqConv = typeof reqData.conversationId === "string" ? reqData.conversationId.trim() : "";
+    const includeRecent = reqData.includeRecent !== false && reqData.includeRecent !== "false" && reqData.includeRecent !== "0";
+    const needRecent = includeRecent || !reqConv;
+    const recentMain = needRecent
+      ? listRecentMainConversations({ limit: 5, env: effectiveEnv, dataDir: effectiveDataDir })
+      : [];
     const { found } = selector.resolveTargetConversation(reqData, recentMain);
 
     const islandState = {
@@ -98,7 +112,9 @@ export function createDashboardController({ dataDir = null, env = process.env, i
       platform: launcher.platform
     };
 
-    const recentSessions = recentMain.slice(0, 4).map((item) => summarizeConversationBrief(item, { env: effectiveEnv }));
+    const recentSessions = includeRecent
+      ? recentMain.slice(0, 4).map((item) => summarizeConversationBrief(item, { env: effectiveEnv }))
+      : [];
 
     if (!found) {
       const savings = store.getSavingsSummary(null);
@@ -124,7 +140,7 @@ export function createDashboardController({ dataDir = null, env = process.env, i
       env: effectiveEnv,
       allowRemoteFetch: true
     });
-    const { _costTimeline, _childTimelines, ...publicAnalysis } = analysis;
+    const { _costTimeline, _childTimelines, _childIds, ...publicAnalysis } = analysis;
     if (!publicAnalysis.workspaceName) {
       const fallbackWs = store.resolveSessionWorkspace(found.conversationId);
       if (fallbackWs) {
@@ -132,7 +148,9 @@ export function createDashboardController({ dataDir = null, env = process.env, i
         publicAnalysis.workspaceName = path.basename(fallbackWs);
       }
     }
-    const childIds = listChildConversationIds(found.conversationId, { env: effectiveEnv });
+    const childIds = Array.isArray(_childIds)
+      ? _childIds
+      : listChildConversationIds(found.conversationId, { env: effectiveEnv });
     const savings = store.getSavingsSummary(found.conversationId, {
       extraSessionIds: childIds,
       sessionStartMs: publicAnalysis.sessionStartMs
@@ -319,6 +337,7 @@ export function createDashboardController({ dataDir = null, env = process.env, i
   }
 
   async function close() {
+    clearInterval(walCheckpointTimer);
     clearPendingDismiss("close");
     launcher.stop({ markDismissed: false });
     if (bridgeServer) {
@@ -327,6 +346,9 @@ export function createDashboardController({ dataDir = null, env = process.env, i
       srv.closeAllConnections?.();
       await new Promise((r) => srv.close(() => r()));
     }
+    try {
+      store.checkpointWal("PASSIVE");
+    } catch {}
     store.close();
   }
 

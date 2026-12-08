@@ -123,15 +123,15 @@ function readPbtxtTitle(root, convId) {
   }
 }
 
-const SUBAGENT_HEAD_CACHE_MAX = 128;
+const SUBAGENT_HEAD_CACHE_MAX = 64;
 const RECENT_MAIN_CACHE_MAX = 8;
-const CONV_META_CACHE_MAX = 64;
-const CHILD_IDS_CACHE_MAX = 32;
+const CONV_META_CACHE_MAX = 48;
+const CHILD_IDS_CACHE_MAX = 24;
 
-const subagentHeadCache = createLruCache(64);
-const recentMainCache = createLruCache(8);
-const convMetaCache = createLruCache(48);
-const childIdsCache = createLruCache(24);
+const subagentHeadCache = createLruCache(SUBAGENT_HEAD_CACHE_MAX);
+const recentMainCache = createLruCache(RECENT_MAIN_CACHE_MAX);
+const convMetaCache = createLruCache(CONV_META_CACHE_MAX);
+const childIdsCache = createLruCache(CHILD_IDS_CACHE_MAX);
 const schemaColsCache = createLruCache(8);
 
 export function getSummariesDbStamp(root) {
@@ -238,7 +238,7 @@ function getSummariesCols(db, root, dbStamp) {
   return cols;
 }
 
-export function readConversationMeta(convId, { env = process.env, transcriptPath = "" } = {}) {
+export function readConversationMeta(convId, { env = process.env, dataDir = null, transcriptPath = "" } = {}) {
   const id = String(convId || "").trim();
   const empty = {
     conversationId: id,
@@ -248,7 +248,8 @@ export function readConversationMeta(convId, { env = process.env, transcriptPath
     status: "",
     isSubagent: false,
     parentConversationId: "",
-    nestingDepth: 0
+    nestingDepth: 0,
+    lastUserInputAtMs: 0
   };
   if (!isSafeConversationId(id)) return empty;
 
@@ -271,7 +272,8 @@ export function readConversationMeta(convId, { env = process.env, transcriptPath
         cols.has("workspace_uris") ? "workspace_uris" : "'' AS workspace_uris",
         cols.has("status") ? "status" : "'' AS status",
         cols.has("parent_conversation_id") ? "parent_conversation_id" : "'' AS parent_conversation_id",
-        cols.has("nesting_depth") ? "nesting_depth" : "0 AS nesting_depth"
+        cols.has("nesting_depth") ? "nesting_depth" : "0 AS nesting_depth",
+        cols.has("last_user_input_time") ? "last_user_input_time" : "'' AS last_user_input_time"
       ].join(", ");
       const row = db.prepare(`SELECT ${sel} FROM conversation_summaries WHERE conversation_id = ? LIMIT 1`).get(id);
       if (row) {
@@ -281,6 +283,7 @@ export function readConversationMeta(convId, { env = process.env, transcriptPath
         out.status = String(row.status || "");
         out.parentConversationId = String(row.parent_conversation_id || "").trim();
         out.nestingDepth = Number(row.nesting_depth || 0);
+        out.lastUserInputAtMs = parseSqlDateMs(String(row.last_user_input_time || ""));
         if (out.parentConversationId || out.nestingDepth > 0) {
           out.isSubagent = true;
         }
@@ -309,7 +312,7 @@ export function readConversationMeta(convId, { env = process.env, transcriptPath
   }
 
   if (!out.isSubagent && tStamp) {
-    const head = detectSubagentFromTranscriptHead(transcriptPath, { env });
+    const head = detectSubagentFromTranscriptHead(transcriptPath, { env, dataDir });
     if (head.isSubagent) {
       out.isSubagent = true;
       if (head.parentConversationId && !out.parentConversationId) {
@@ -375,7 +378,7 @@ function parseSqlDateMs(raw) {
  * Lists recent main (non-subagent) conversations that have a local transcript.jsonl,
  * ordered by latest genuine user input time (falling back to last modified time).
  */
-export function listRecentMainConversations({ limit = 6, env = process.env } = {}) {
+export function listRecentMainConversations({ limit = 6, env = process.env, dataDir = null } = {}) {
   const root = resolveAntigravityRoot(env);
   const brainDir = path.join(root, "brain");
   const maxItems = Math.max(1, Math.min(20, Number(limit) || 6));
@@ -418,7 +421,7 @@ export function listRecentMainConversations({ limit = 6, env = process.env } = {
         if (!isSafeConversationId(id) || seen.has(id)) continue;
         const tPath = path.join(brainDir, id, ".system_generated", "logs", "transcript.jsonl");
         if (!fs.existsSync(tPath) || !isPathInsideDir(brainDir, tPath)) continue;
-        const head = detectSubagentFromTranscriptHead(tPath, { env });
+        const head = detectSubagentFromTranscriptHead(tPath, { env, dataDir });
         if (head.isSubagent) continue;
         seen.add(id);
         const wsPath = decodeWorkspaceUri(String(row.workspace_uris || ""));
@@ -462,7 +465,7 @@ export function listRecentMainConversations({ limit = 6, env = process.env } = {
       try {
         if (!isPathInsideDir(brainDir, tPath)) continue;
         const st = fs.statSync(tPath);
-        const head = detectSubagentFromTranscriptHead(tPath, { env });
+        const head = detectSubagentFromTranscriptHead(tPath, { env, dataDir });
         if (head.isSubagent) continue;
         scanned.push({
           conversationId: ent.name,

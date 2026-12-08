@@ -70,7 +70,7 @@ export const BUILTIN_PRICING = Object.freeze({
 });
 
 const VARIANT_SUFFIX_RE =
-  /(?:-(?:xhigh|high|medium|low|minimal|tiered|thinking|extended-thinking|preview|customtools|latest|cyber-permissive|cyber|chat|20\d{6}|v\d+:\d+))+$/i;
+  /(?:-(?:xhigh|high|medium|low|minimal|tiered|thinking|extended-thinking|preview|customtools|latest|cyber-permissive|cyber|chat|1m|fast|beta|20\d{6}|v\d+:\d+))+$/i;
 
 function parseOptionalNumber(raw) {
   if (raw === null || raw === undefined || raw === "" || typeof raw === "boolean") return NaN;
@@ -522,7 +522,7 @@ export function resolveModelPricing(
 }
 
 export function computeTurnCostUsd(
-  { totalInput = 0, cachedTokens = 0, uncachedTokens = 0, outputTokens = 0 } = {},
+  { totalInput = 0, cachedTokens = 0, uncachedTokens = 0, outputTokens = 0, cacheCreate5m = 0, cacheCreate1h = 0 } = {},
   pricing
 ) {
   if (!pricing) return { spentUsd: 0, cacheSavedUsd: 0 };
@@ -539,8 +539,13 @@ export function computeTurnCostUsd(
   const u = Math.max(0, Number(uncachedTokens || 0));
   const c = Math.max(0, Number(cachedTokens || 0));
   const o = Math.max(0, Number(outputTokens || 0));
+  // uncachedTokens already includes cacheCreate5m/cacheCreate1h at 1.0x; add Anthropic's
+  // +0.25x (5m -> 1.25x total) and +1.0x (1h -> 2.0x total) cache creation surcharges when present.
+  const cw5 = Math.max(0, Number(cacheCreate5m || 0));
+  const cw1 = Math.max(0, Number(cacheCreate1h || 0));
+  const cacheWriteSurcharge = (cw5 * inPrice * 0.25 + cw1 * inPrice * 1.0) / 1e6;
 
-  const spentUsd = (u * inPrice + c * crPrice + o * outPrice) / 1e6;
+  const spentUsd = (u * inPrice + c * crPrice + o * outPrice) / 1e6 + cacheWriteSurcharge;
   const cacheSavedUsd = (c * Math.max(0, inPrice - crPrice)) / 1e6;
   return { spentUsd, cacheSavedUsd };
 }

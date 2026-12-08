@@ -3,19 +3,42 @@ import { clipUtf8, normalizeUserPath } from "./security.mjs";
 
 export const CLI_MAX_BYTES = 8800;
 const WIN_DUMP_RE = new RegExp(
-  `^${process.platform === "win32" ? "(?:type|Get-Content|gc)" : "(?:Get-Content|gc)"}\\s+(?:(?:-Raw|-ReadCount\\s+\\d+|-Encoding\\s+\\S+|-ErrorAction\\s+\\S+|-LiteralPath|-Path)\\s+)*(?:"([^"]+)"|'([^']+)'|([^"'\\s-][^"'\\s]*))\\s*$`,
+  `^${process.platform === "win32" ? "(?:type|Get-Content|gc)" : "Get-Content"}\\s+(?:(?:-Raw|-ReadCount\\s+\\d+|-Encoding\\s+\\S+|-ErrorAction\\s+\\S+|-LiteralPath|-Path)\\s+)*(?:"([^"]+)"|'([^']+)'|([^"'\\s-][^"'\\s]*))\\s*$`,
   "i"
 );
 
+// Order test/build & logs before git-status/diff/log so compound commands like
+// `git status && npm test` pick the failure-preserving compactor.
 const FILTERABLE_PATTERNS = [
-  { name: "git-diff", re: /(?:^|\s|&&|\|\||;)git\s+(?:-C\s+\S+\s+)?diff\b/i },
-  { name: "git-log", re: /(?:^|\s|&&|\|\||;)git\s+(?:-C\s+\S+\s+)?log\b/i },
-  { name: "git-status", re: /(?:^|\s|&&|\|\||;)git\s+(?:-C\s+\S+\s+)?status\b/i },
-  { name: "node-test", re: /(?:^|\s|&&|\|\||;)(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|lint|build|check|typecheck)\b|(?:^|\s)node\s+--test\b|(?:^|\s)(?:vitest|jest|mocha|pytest|mvn|gradle|gradlew|cargo|go)\s+(?:test|check|build|install|verify|clippy)\b/i },
-  { name: "docker-logs", re: /(?:^|\s|&&|\|\||;)(?:docker|kubectl)\s+(?:logs|compose\s+logs|describe)\b/i }
+  { name: "node-test", re: /(?:^|&&|\|\||;)\s*(?:(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|lint|build|check|typecheck)\b|node\s+--test\b|(?:vitest|jest|mocha|pytest|mvn|gradle|gradlew|cargo|go)\s+(?:run\b|test|check|build|install|verify|clippy)\b)/i },
+  { name: "docker-logs", re: /(?:^|&&|\|\||;)\s*(?:docker|kubectl)\s+(?:logs|compose\s+logs|describe)\b/i },
+  { name: "git-diff", re: /(?:^|&&|\|\||;)\s*git\s+(?:-C\s+\S+\s+)?diff\b/i },
+  { name: "git-log", re: /(?:^|&&|\|\||;)\s*git\s+(?:-C\s+\S+\s+)?log\b/i },
+  { name: "git-status", re: /(?:^|&&|\|\||;)\s*git\s+(?:-C\s+\S+\s+)?status\b/i }
 ];
 
 const UNSAFE_SHELL_REWRITE_RE = /(?:<<|>>|>\s*[^&]|<\s*\S|\bssh\b|\bdocker\s+exec\b|\bvim?\b|\bnano\b|\bless\b|\bmore\b)/i;
+const STREAMING_FLAG_RE = /(?:^|\s)(?:-f|--follow|-w|--watch)\b/i;
+
+function stripQuotedText(cmd) {
+  return String(cmd || "").replace(/"(?:\\.|[^"\\])*"|'[^']*'/g, " ");
+}
+
+function isAlreadyCompactGit(unquoted) {
+  // Single command only; compound commands may have verbose stages
+  if (/(?:&&|\|\||;)/.test(unquoted)) return false;
+  if (/^\s*git\s+(?:-C\s+\S+\s+)?status\b[^\n]*(?:\s(?:-s|--short|--porcelain)\b)/i.test(unquoted)) {
+    return true;
+  }
+  const logMatch = /^\s*git\s+(?:-C\s+\S+\s+)?log\b([^\n]*)$/i.exec(unquoted);
+  if (logMatch && /--oneline\b/i.test(logMatch[1])) {
+    const cnt = /(?:\s-n\s*|\s--max-count=|\s-)(\d+)\b/.exec(logMatch[1]);
+    if (cnt && Number(cnt[1]) > 0 && Number(cnt[1]) <= 30) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export function shouldFilterCommand(cmd) {
   if (typeof cmd !== "string") return { match: false, rule: "" };
@@ -25,15 +48,24 @@ export function shouldFilterCommand(cmd) {
     return { match: false, rule: "" };
   }
   if (UNSAFE_SHELL_REWRITE_RE.test(trimmed)) return { match: false, rule: "" };
-  if (/\|\s*(?:head|tail|grep|rg|awk|sed|wc|Select-Object|Select-String)\b/i.test(trimmed)) {
+  const unquoted = stripQuotedText(trimmed);
+  if (STREAMING_FLAG_RE.test(unquoted)) return { match: false, rule: "" };
+  // Vitest without `run` defaults to watch mode; never buffer a watch session
+  if (/(?:^|&&|\|\||;)\s*vitest\b/i.test(unquoted) && !/\brun\b/i.test(unquoted)) {
+    return { match: false, rule: "" };
+  }
+  if (/\|\s*(?:head|tail|grep|rg|awk|sed|wc|Select-Object|Select-String)\b/i.test(unquoted)) {
     return { match: false, rule: "" };
   }
   // Allow targeted single-file `git diff -- <file>` and already-compact stat/name summaries
-  if (/(?:^|\s)git\s+(?:-C\s+\S+\s+)?diff\b[^\n]*(?:\s--\s+\S+|\s--(?:stat|shortstat|numstat|name-only|name-status)\b)/i.test(trimmed)) {
+  if (/(?:^|\s)git\s+(?:-C\s+\S+\s+)?diff\b[^\n]*(?:\s--\s+\S+|\s--(?:stat|shortstat|numstat|name-only|name-status)\b)/i.test(unquoted)) {
+    return { match: false, rule: "" };
+  }
+  if (isAlreadyCompactGit(unquoted)) {
     return { match: false, rule: "" };
   }
   for (const p of FILTERABLE_PATTERNS) {
-    if (p.re.test(trimmed)) return { match: true, rule: p.name };
+    if (p.re.test(unquoted)) return { match: true, rule: p.name };
   }
   return { match: false, rule: "" };
 }
@@ -92,13 +124,13 @@ function compactGitDiff(text, maxBytes) {
   return clipCliUtf8(out.join("\n"), maxBytes);
 }
 
-function compactTestOrBuildLog(text, maxBytes) {
+function compactTestOrBuildLog(text, maxBytes, { exitCode = 0 } = {}) {
   const lines = text.split(/\r?\n/);
   const failIdx = [];
   const summaryLines = [];
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i];
-    if (/(?:\bFAIL\b|\bERROR\b|AssertionError|not ok\b|Exception|Traceback|BUILD FAILURE|FAILED|✖|×)/i.test(l)) {
+    if (/(?:\bFAIL\b|\bERROR\b|[A-Za-z]*Error\b|not ok\b|Exception|Traceback|BUILD FAILURE|FAILED|\bpanic:|\bfatal:|TS\d{4}:|error\[E\d+\]|✖|×)/i.test(l)) {
       failIdx.push(i);
     }
     if (/(?:^\s*(?:ℹ|#)\s*(?:tests|pass|fail|cancelled|skipped)|Tests?\s+run:|passed|failed|Build\s+(?:SUCCESS|FAILED)|Done in\s+)/i.test(l)) {
@@ -122,7 +154,8 @@ function compactTestOrBuildLog(text, maxBytes) {
   if (summaryLines.length > 0) {
     out.push("--- Summary ---");
     out.push(...summaryLines.slice(-24));
-  } else {
+  }
+  if (summaryLines.length === 0 || (failIdx.length === 0 && exitCode !== 0)) {
     out.push("--- Tail ---");
     const headerBytes = Buffer.byteLength(out.join("\n"), "utf8");
     const tailBudget = Math.max(512, maxBytes - headerBytes - 64);
@@ -142,19 +175,19 @@ function compactTestOrBuildLog(text, maxBytes) {
   return clipCliUtf8(out.join("\n"), maxBytes);
 }
 
-export function compactCliOutput(rawOutput, { rule = "", maxBytes = CLI_MAX_BYTES } = {}) {
+export function compactCliOutput(rawOutput, { rule = "", maxBytes = CLI_MAX_BYTES, exitCode = 0 } = {}) {
   const cleaned = stripAnsi(rawOutput);
   const rawBytes = Buffer.byteLength(cleaned, "utf8");
   if (rawBytes <= maxBytes) {
     return { text: cleaned, compacted: false, rawBytes, returnedBytes: rawBytes };
   }
   let text;
-  if (rule === "git-diff" || /^diff --git /m.test(cleaned)) {
+  if (rule === "git-diff" || (!rule && /^diff --git /m.test(cleaned))) {
     text = compactGitDiff(cleaned, maxBytes);
   } else if (rule === "git-log" || rule === "git-status") {
     text = compactHeadTail(cleaned, maxBytes, rule);
   } else {
-    text = compactTestOrBuildLog(cleaned, maxBytes);
+    text = compactTestOrBuildLog(cleaned, maxBytes, { exitCode });
   }
   const returnedBytes = Buffer.byteLength(text, "utf8");
   return { text, compacted: returnedBytes < rawBytes, rawBytes, returnedBytes };

@@ -99,8 +99,9 @@ export function handleRunCommand(ctx, cfg, store, { deny, allowWithUpdate }) {
     }
   }
 
-  // 2. Transparent CLI filter rewrite
-  if (cfg.cliFilter !== false) {
+  // 2. Transparent CLI filter rewrite (never wrap background daemons)
+  const isDaemon = ctx.toolInput.IsDaemon === true || ctx.toolInput.isDaemon === true;
+  if (cfg.cliFilter !== false && !isDaemon) {
     const match = shouldFilterCommand(rawCmd);
     if (match.match) {
       const b64 = Buffer.from(rawCmd, "utf8").toString("base64");
@@ -129,7 +130,7 @@ export function handleRunCommand(ctx, cfg, store, { deny, allowWithUpdate }) {
         },
         { config: cfg }
       );
-      return allowWithUpdate({ ...ctx.toolInput, [cmdKey]: rewritten });
+      return allowWithUpdate({ [cmdKey]: rewritten });
     }
   }
 

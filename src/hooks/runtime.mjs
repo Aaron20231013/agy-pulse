@@ -1,7 +1,9 @@
+import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import { logDiag } from "../core/diag-log.mjs";
 import { getFileStamp } from "../core/fs-utils.mjs";
 import { normalizeUserPath } from "../core/security.mjs";
+import { readConversationMeta } from "../core/summary-meta.mjs";
 import { findTranscriptForConversation } from "../core/transcript-io.mjs";
 import { inspectTranscriptReadState } from "../core/transcript-state.mjs";
 
@@ -150,6 +152,31 @@ export function resolveHookContext(payload = {}) {
     tc?.result ??
     null;
 
+  let transcriptPath = String(
+    p.transcriptPath || p.transcript_path || common.transcriptPath || common.transcript_path || ""
+  ).trim();
+  if (/^file:\/\//i.test(transcriptPath)) {
+    try {
+      transcriptPath = fileURLToPath(transcriptPath);
+    } catch {
+      transcriptPath = transcriptPath.replace(/^file:\/\//i, "");
+    }
+  }
+
+  const rawInv = p.invocationNum ?? p.invocation_num ?? common.invocationNum ?? common.invocation_num;
+  const invocationNum =
+    rawInv !== undefined && rawInv !== null && rawInv !== "" && Number.isFinite(Number(rawInv))
+      ? Math.floor(Number(rawInv))
+      : null;
+
+  const lastUserInput = String(
+    p.lastUserInput || p.last_user_input || common.lastUserInput || common.last_user_input || ""
+  ).trim();
+
+  const modelName = String(
+    p.modelName || p.model_name || common.modelName || common.model_name || ""
+  ).trim();
+
   return {
     sessionId,
     conversationId,
@@ -157,6 +184,10 @@ export function resolveHookContext(payload = {}) {
     parentConversationId,
     isSubagent,
     cwd,
+    transcriptPath,
+    invocationNum,
+    lastUserInput,
+    modelName,
     toolName,
     toolInput,
     toolResponse,
@@ -165,14 +196,60 @@ export function resolveHookContext(payload = {}) {
   };
 }
 
+export function resolveHookTranscriptPath(ctx, explicitPath = "") {
+  const candidates = [explicitPath, ctx?.transcriptPath];
+  for (const c of candidates) {
+    if (typeof c === "string" && c.trim() && fs.existsSync(c.trim())) {
+      return c.trim();
+    }
+  }
+  if (!ctx?.conversationId) return "";
+  const found = findTranscriptForConversation(ctx.conversationId, { exactOnly: true });
+  return found?.transcriptPath || "";
+}
+
+export function resolveConversationRole(convId, store, { transcriptPath = "", isSubagentHint = false, parentHint = "" } = {}) {
+  const id = String(convId || "").trim();
+  if (isSubagentHint) {
+    if (id && store) {
+      store.setMeta(`conv_role:${id}`, { role: "subagent", parent: String(parentHint || "").trim() });
+    }
+    return { isSubagent: true, parentConversationId: String(parentHint || "").trim(), source: "payload" };
+  }
+  if (!id) return { isSubagent: false, parentConversationId: "", source: "none" };
+
+  const cached = store ? store.getMeta(`conv_role:${id}`, null) : null;
+  if (cached && typeof cached === "object") {
+    if (cached.role === "subagent") {
+      return { isSubagent: true, parentConversationId: String(cached.parent || ""), source: "cache" };
+    }
+    if (cached.role === "main" && cached.verifiedWithTranscript) {
+      return { isSubagent: false, parentConversationId: "", source: "cache" };
+    }
+  }
+
+  const meta = readConversationMeta(id, { transcriptPath });
+  if (meta.isSubagent) {
+    if (store) {
+      store.setMeta(`conv_role:${id}`, { role: "subagent", parent: meta.parentConversationId || "" });
+    }
+    return { isSubagent: true, parentConversationId: meta.parentConversationId || "", source: "meta" };
+  }
+  if (transcriptPath && store) {
+    store.setMeta(`conv_role:${id}`, { role: "main", verifiedWithTranscript: true });
+  }
+  return { isSubagent: false, parentConversationId: "", source: "meta" };
+}
+
 export function syncTranscriptToStore(ctx, store, { config = null, force = false, transcriptPath = "" } = {}) {
   let latestContextTokens = store.getSessionContextTokens(ctx.sessionId);
   if (!ctx.conversationId) return { latestContextTokens, transcriptPath: "", state: null };
-  let resolvedPath = transcriptPath;
+  const resolvedPath = resolveHookTranscriptPath(ctx, transcriptPath);
   if (!resolvedPath) {
-    const found = findTranscriptForConversation(ctx.conversationId, { exactOnly: true });
-    if (!found) return { latestContextTokens, transcriptPath: "", state: null };
-    resolvedPath = found.transcriptPath;
+    if (ctx.modelName && ctx.modelName.toLowerCase() !== "auto") {
+      store.setSessionModel(ctx.sessionId, ctx.modelName);
+    }
+    return { latestContextTokens, transcriptPath: "", state: null };
   }
 
   const stamp = getFileStamp(resolvedPath);
@@ -191,6 +268,8 @@ export function syncTranscriptToStore(ctx, store, { config = null, force = false
   }
   if (state.lastModel) {
     store.setSessionModel(ctx.sessionId, state.lastModel);
+  } else if (ctx.modelName && ctx.modelName.toLowerCase() !== "auto") {
+    store.setSessionModel(ctx.sessionId, ctx.modelName);
   }
   if (state.compactionStep >= 0) {
     const seenKey = `compaction_step:${ctx.sessionId}`;

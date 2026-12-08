@@ -258,6 +258,9 @@ export async function executeApplyEdits(args = {}, { store = null, sessionId = "
   }
 
   let verifyText = "";
+  let verifyFailed = false;
+  let verifyRawBytes = 0;
+  let verifyReturnedBytes = 0;
   if (!dryRun && args.verify && staged.length > 0) {
     const verifyCmd = typeof args.verify === "string" ? args.verify : args.verify.command;
     const rawVerifyCwd =
@@ -278,12 +281,17 @@ export async function executeApplyEdits(args = {}, { store = null, sessionId = "
         },
         { env }
       );
+      verifyFailed = Boolean(checkRes.failedCount > 0);
+      verifyRawBytes = Number(checkRes.rawBytes || 0);
+      verifyReturnedBytes = Number(checkRes.returnedBytes || 0);
       verifyText = `\n\n--- Verify ---\n${checkRes.text}`;
     }
   }
 
+  const allEditsFailed = staged.length === 0 && errors.length > 0;
   return {
     text: `${summary.join("\n")}${verifyText}`,
-    isError: false
+    isError: allEditsFailed || verifyFailed,
+    ...(verifyRawBytes > verifyReturnedBytes ? { rawBytes: verifyRawBytes, returnedBytes: verifyReturnedBytes } : {})
   };
 }

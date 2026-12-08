@@ -81,7 +81,9 @@ let tailLen = 0;
 const MAX_HEAD = 1024 * 1024;
 const MAX_TAIL = 3 * 1024 * 1024;
 let truncatedCapture = false;
+let totalStreamedBytes = 0;
 const onData = (buf) => {
+  totalStreamedBytes += buf.length;
   if (headLen < MAX_HEAD) {
     const need = MAX_HEAD - headLen;
     if (buf.length <= need) {
@@ -130,11 +132,12 @@ child.on("close", (code, signal) => {
     : [...headChunks, ...activeTail];
   const raw = Buffer.concat(parts).toString("utf8");
   const exitCode = code !== null && code !== undefined ? code : signal ? 1 : 0;
-  const res = compactCliOutput(raw, { rule: args.rule, maxBytes: CLI_MAX_BYTES });
+  const res = compactCliOutput(raw, { rule: args.rule, maxBytes: CLI_MAX_BYTES, exitCode });
+  const effectiveRawBytes = Math.max(res.rawBytes, totalStreamedBytes);
   const finalText = cfg.secretRedaction !== false ? redactSecrets(res.text).text : res.text;
   process.stdout.write(finalText.endsWith("\n") || !finalText ? finalText : `${finalText}\n`);
 
-  if (res.compacted && res.rawBytes > res.returnedBytes) {
+  if (res.compacted && effectiveRawBytes > res.returnedBytes) {
     let store;
     try {
       store = new StateStore({ hookMode: true });
@@ -143,7 +146,7 @@ child.on("close", (code, signal) => {
         worktree: args.cwd || "",
         kind: "cli_filter",
         tool: args.rule || "run_command",
-        rawBytes: res.rawBytes,
+        rawBytes: effectiveRawBytes,
         returnedBytes: res.returnedBytes
       });
       logDiag(
@@ -153,8 +156,9 @@ child.on("close", (code, signal) => {
           rule: args.rule || "run_command",
           sessionId: args.sid || "default",
           code: exitCode,
-          rawBytes: res.rawBytes,
-          returnedBytes: res.returnedBytes
+          rawBytes: effectiveRawBytes,
+          returnedBytes: res.returnedBytes,
+          ...(truncatedCapture ? { truncatedCapture: true } : {})
         },
         { config: cfg }
       );
@@ -174,5 +178,6 @@ child.on("close", (code, signal) => {
     }
   }
 
-  process.exit(exitCode);
+  // Let Node drain stdout pipes naturally before exiting to prevent truncated pipe writes
+  process.exitCode = exitCode;
 });

@@ -146,6 +146,8 @@ export function computeTranscriptCost(
     spentUsd: 0,
     cacheSavedUsd: 0,
     turnCount: 0,
+    compactionCount: 0,
+    firstEntryTsMs: 0,
     latestModel: "",
     latestContextTokens: 0,
     modelsUsed: [],
@@ -173,6 +175,9 @@ export function computeTranscriptCost(
   let spentUsd = 0;
   let cacheSavedUsd = 0;
   let turnCount = 0;
+  let fullCompactionCount = 0;
+  let firstEntryTsMs = 0;
+  let pendingManualCompact = false;
   let rollingModel = "";
   let latestContextTokens = 0;
   let hasFallbackPricing = false;
@@ -185,8 +190,27 @@ export function computeTranscriptCost(
   const timeline = [];
   const localPricingMemo = new Map();
 
+  const resolveCostForEntry = (model) => {
+    let resolved = localPricingMemo.get(model);
+    if (!resolved) {
+      resolved = resolveModelPricing(model, { config, dataDir, env, allowRemoteFetch });
+      localPricingMemo.set(model, resolved);
+    }
+    if (!resolved.known) hasFallbackPricing = true;
+    if (resolved.remoteFetchPending) remoteFetchPending = true;
+    return resolved;
+  };
+
   const processLine = (line) => {
-    if (!line || line[0] !== "{" || (!line.includes("PLANNER_RESPONSE") && !line.includes("CHECKPOINT") && !line.includes("/compact"))) return;
+    if (!line || line[0] !== "{") return;
+    if (!firstEntryTsMs && line.includes("created_at")) {
+      const m = /"created_at"\s*:\s*"([^"]+)"/.exec(line);
+      if (m) {
+        const ts = parseTimestampMs(m[1]);
+        if (ts > 0) firstEntryTsMs = ts;
+      }
+    }
+    if (!line.includes("PLANNER_RESPONSE") && !line.includes("CHECKPOINT") && !line.includes("/compact")) return;
     let e;
     try {
       e = JSON.parse(line);
@@ -195,10 +219,46 @@ export function computeTranscriptCost(
     }
     if (isCompactionEntry(e)) {
       const cpTs = parseTimestampMs(e.created_at);
-      if (cpTs > 0) timeline.push({ type: "CP", tsMs: cpTs });
+      if (e?.type === "USER_INPUT") {
+        // Manual /compact command: record once and deduplicate the immediately following CHECKPOINT
+        fullCompactionCount += 1;
+        pendingManualCompact = true;
+        if (cpTs > 0) timeline.push({ type: "CP", tsMs: cpTs });
+        return;
+      }
+      if (pendingManualCompact) {
+        pendingManualCompact = false;
+      } else {
+        fullCompactionCount += 1;
+        if (cpTs > 0) timeline.push({ type: "CP", tsMs: cpTs });
+      }
+      // Antigravity CHECKPOINT entries carry real summarization token usage; include in spend
+      const cpCounts = extractTokenCounts(e);
+      if (cpCounts.totalInput > 0 || cpCounts.output > 0) {
+        const cpModel = String(e.model || rollingModel || "").trim();
+        if (cpModel) {
+          rollingModel = cpModel;
+          modelsUsed.add(cpModel);
+        }
+        const resolved = resolveCostForEntry(cpModel);
+        const { spentUsd: cpSpent, cacheSavedUsd: cpSaved } = computeTurnCostUsd(
+          {
+            totalInput: cpCounts.totalInput,
+            cachedTokens: cpCounts.cached,
+            uncachedTokens: cpCounts.uncached,
+            outputTokens: cpCounts.output,
+            cacheCreate5m: cpCounts.cacheCreate5m,
+            cacheCreate1h: cpCounts.cacheCreate1h
+          },
+          resolved.pricing
+        );
+        spentUsd += cpSpent;
+        cacheSavedUsd += cpSaved;
+      }
       return;
     }
     if (e?.type !== "PLANNER_RESPONSE" || !isMainPlannerEntry(e)) return;
+    pendingManualCompact = false;
     const counts = extractTokenCounts(e);
     if (counts.totalInput <= 0 && counts.output <= 0) return;
 
@@ -223,20 +283,16 @@ export function computeTranscriptCost(
       rollingModel = model;
       modelsUsed.add(model);
     }
-    let resolved = localPricingMemo.get(model);
-    if (!resolved) {
-      resolved = resolveModelPricing(model, { config, dataDir, env, allowRemoteFetch });
-      localPricingMemo.set(model, resolved);
-    }
-    if (!resolved.known) hasFallbackPricing = true;
-    if (resolved.remoteFetchPending) remoteFetchPending = true;
+    const resolved = resolveCostForEntry(model);
 
     const { spentUsd: tSpent, cacheSavedUsd: tSaved } = computeTurnCostUsd(
       {
         totalInput: counts.totalInput,
         cachedTokens: counts.cached,
         uncachedTokens: counts.uncached,
-        outputTokens: counts.output
+        outputTokens: counts.output,
+        cacheCreate5m: counts.cacheCreate5m,
+        cacheCreate1h: counts.cacheCreate1h
       },
       resolved.pricing
     );
@@ -258,6 +314,8 @@ export function computeTranscriptCost(
     spentUsd: roundUsd(spentUsd),
     cacheSavedUsd: roundUsd(cacheSavedUsd),
     turnCount,
+    compactionCount: fullCompactionCount,
+    firstEntryTsMs,
     latestModel: rollingModel,
     latestContextTokens,
     modelsUsed: [...modelsUsed],
@@ -385,6 +443,7 @@ export function analyzeTranscriptCache(
   let latestUserInputAtMs = 0;
   let fallbackModel = "";
 
+  let sawManualCompact = false;
   for (let i = 0; i < entries.length; i++) {
     const e = entries[i];
     const ts = parseTimestampMs(e?.created_at);
@@ -396,8 +455,17 @@ export function analyzeTranscriptCache(
       latestUserInputAtMs = ts;
     }
     if (isCompactionEntry(e)) {
-      compactionCount += 1;
+      if (e?.type === "USER_INPUT") {
+        compactionCount += 1;
+        sawManualCompact = true;
+      } else if (sawManualCompact) {
+        sawManualCompact = false;
+      } else {
+        compactionCount += 1;
+      }
       lastCheckpointIdx = i;
+    } else if (e?.type === "PLANNER_RESPONSE") {
+      sawManualCompact = false;
     }
   }
 
@@ -686,8 +754,8 @@ export function analyzeTranscriptCache(
     model: latestModel || mainCost.latestModel || "unknown",
     modelProfile: profile,
     turnCount: activeTurns.length,
-    compactionCount,
-    sessionStartMs,
+    compactionCount: Math.max(compactionCount, Number(mainCost.compactionCount || 0)),
+    sessionStartMs: mainCost.firstEntryTsMs || sessionStartMs,
     latestUserInputAtMs: Math.max(latestUserInputAtMs, Number(meta?.lastUserInputAtMs || 0)),
     lastTurnAtMs: lastTurnTs,
     currentContextTokens,
@@ -723,7 +791,8 @@ export function analyzeTranscriptCache(
       modelsUsedCount: modelsUsed.size
     },
     _costTimeline: mainCost.timeline,
-    _childTimelines: childTimelines
+    _childTimelines: childTimelines,
+    _childIds: childIds
   };
 
   if (analysisKey && !remoteFetchPending) {
