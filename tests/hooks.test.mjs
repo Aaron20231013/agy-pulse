@@ -313,6 +313,56 @@ test("hooks: multi-session anti-hijack, subagent recovery, idle wake-up guard, a
     withStore(sb.dataDir, (st) => {
       assert.ok(st.getSnapshot("conv-real-main", namedFailed), "filename 'failed.test.mjs' and verify '0 failed' must not clear snapshot");
     });
+
+    // Empty transcript at SessionStart must NOT poison conv_role cache as main; once SYSTEM_SDK + subagent
+    // message flush, PreInvocation must detect subagent and suppress duplicate skip logs on invocationNum > 0.
+    const raceLogDir = path.join(sb.agyDir, "brain", "conv-sub-race", ".system_generated", "logs");
+    fs.mkdirSync(raceLogDir, { recursive: true });
+    const raceTranscript = path.join(raceLogDir, "transcript.jsonl");
+    fs.writeFileSync(raceTranscript, "", "utf8");
+    runHookScript("src/hooks/session-start.mjs", { conversationId: "conv-sub-race", cwd: sb.workDir, modelName: "gemini-4-hydrogen" }, sb.env);
+    withStore(sb.dataDir, (st) => {
+      assert.equal(st.getMeta("conv_role:conv-sub-race", null), null, "0-byte transcript must not cache main role");
+      assert.equal(st.resolveSessionWorkspace("conv-sub-race"), "", "unverified SessionStart must not persist workspace");
+      assert.equal(st.getSessionModel("conv-sub-race"), "", "unverified SessionStart must not persist model");
+    });
+    writeFakeTranscript(sb.agyDir, "conv-sub-race", [
+      { step_index: 0, source: "SYSTEM_SDK", type: "SYSTEM_MESSAGE", created_at: new Date(now + 4000).toISOString(), content: "The following system message was injected by a SessionStart hook:\n[agy-pulse workspace] demo" },
+      { step_index: 1, source: "SYSTEM", type: "SYSTEM_MESSAGE", created_at: new Date(now + 4001).toISOString(), content: "[Message] sender=conv-real-main priority=MESSAGE_PRIORITY_HIGH content=check browser" }
+    ]);
+    assert.deepEqual(
+      runHookScript("src/hooks/pre-invocation.mjs", { conversationId: "conv-sub-race", invocationNum: 0, cwd: sb.workDir }, sb.env),
+      {}
+    );
+    assert.deepEqual(
+      runHookScript("src/hooks/pre-invocation.mjs", { conversationId: "conv-sub-race", invocationNum: 1, cwd: sb.workDir }, sb.env),
+      {}
+    );
+    assert.deepEqual(
+      runHookScript("src/hooks/pre-invocation.mjs", { conversationId: "conv-sub-race", invocationNum: 2, cwd: sb.workDir }, sb.env),
+      {}
+    );
+    withStore(sb.dataDir, (st) => {
+      assert.deepEqual(st.getMeta("conv_role:conv-sub-race"), { role: "subagent", parent: "conv-real-main" });
+    });
+    const raceSkipLogs = readDiagLogs(sb.dataDir).filter((l) => l.event === "pre_invocation_subagent_skip" && l.convId === "conv-sub-race");
+    assert.equal(raceSkipLogs.length, 1, "cached subagent invocationNum > 0 must not spam pre_invocation_subagent_skip");
+
+    // Legacy poisoned v1.3.1 conv_role cache ({ role: 'main', verifiedWithTranscript: true }) must self-heal
+    writeFakeTranscript(sb.agyDir, "conv-sub-legacy", [
+      { step_index: 0, source: "SYSTEM_SDK", type: "SYSTEM_MESSAGE", created_at: new Date(now + 5000).toISOString(), content: "[agy-pulse workspace] demo" },
+      { step_index: 1, source: "SYSTEM", type: "SYSTEM_MESSAGE", created_at: new Date(now + 5001).toISOString(), content: "[Message] sender=conv-real-main content=verify" }
+    ]);
+    withStore(sb.dataDir, (st) => {
+      st.setMeta("conv_role:conv-sub-legacy", { role: "main", verifiedWithTranscript: true });
+    });
+    assert.deepEqual(
+      runHookScript("src/hooks/pre-invocation.mjs", { conversationId: "conv-sub-legacy", invocationNum: 0, cwd: sb.workDir }, sb.env),
+      {}
+    );
+    withStore(sb.dataDir, (st) => {
+      assert.deepEqual(st.getMeta("conv_role:conv-sub-legacy"), { role: "subagent", parent: "conv-real-main" });
+    });
   } finally {
     sb.cleanup();
   }

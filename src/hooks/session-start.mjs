@@ -58,30 +58,29 @@ async function main() {
     store = new StateStore({ hookMode: true });
     maybePruneDaily(store);
 
-    let isSubagent = false;
+    let role = { isSubagent: false, parentConversationId: "", source: "none", verified: false };
     let transcriptPath = "";
     if (ctx.conversationId) {
       transcriptPath = resolveHookTranscriptPath(ctx);
-      const role = resolveConversationRole(ctx.conversationId, store, {
+      role = resolveConversationRole(ctx.conversationId, store, {
         transcriptPath,
         isSubagentHint: ctx.isSubagent,
         parentHint: ctx.parentConversationId
       });
-      isSubagent = role.isSubagent;
     }
 
-    if (isSubagent) {
+    if (role.isSubagent) {
       writeHookOutput({});
       return;
     }
 
-    // Never overwrite last_active_conv/last_active_user_at_ms during SessionStart:
-    // Antigravity may fire SessionStart for subagents before transcript/parent metadata
-    // is flushed. pre-invocation.mjs updates active-session state once verified.
-    if (ctx.conversationId && ctx.cwd && transcriptPath) {
+    // Never overwrite last_active_conv/last_active_user_at_ms or unverified workspace/model
+    // entries during SessionStart: Antigravity may fire SessionStart for subagents before
+    // transcript/parent metadata is flushed. pre-invocation.mjs records them once verified.
+    if (ctx.conversationId && ctx.cwd && role.verified) {
       store.rememberSessionWorkspace(ctx.conversationId, ctx.cwd);
     }
-    if (ctx.conversationId && ctx.modelName && ctx.modelName.toLowerCase() !== "auto") {
+    if (ctx.conversationId && role.verified && ctx.modelName && ctx.modelName.toLowerCase() !== "auto") {
       store.setSessionModel(ctx.conversationId, ctx.modelName);
     }
 
@@ -102,7 +101,8 @@ async function main() {
       {
         sessionId: ctx.conversationId || ctx.sessionId,
         injected: true,
-        snapshotBytes: Buffer.byteLength(snapshot, "utf8")
+        snapshotBytes: Buffer.byteLength(snapshot, "utf8"),
+        roleSource: role.source
       },
       { config: cfg }
     );

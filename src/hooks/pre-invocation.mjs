@@ -1,7 +1,6 @@
 import { getEffectiveConfig } from "../core/config.mjs";
 import { logDiag, logDiagError } from "../core/diag-log.mjs";
 import { StateStore } from "../core/state-db.mjs";
-import { readConversationMeta } from "../core/summary-meta.mjs";
 import { findTranscriptForConversation, resolveModelProfile } from "../core/transcript-io.mjs";
 import {
   readHookStdin,
@@ -88,16 +87,18 @@ async function main() {
           parentHint: ctx.parentConversationId
         });
         revertSubagentPollution(store, ctx.conversationId, ctx.parentConversationId, cfg);
-        logDiag(
-          "hook",
-          "pre_invocation_subagent_skip",
-          {
-            convId: ctx.conversationId,
-            source: "payload",
-            invocationNum: ctx.invocationNum
-          },
-          { config: cfg }
-        );
+        if (isTurnStart) {
+          logDiag(
+            "hook",
+            "pre_invocation_subagent_skip",
+            {
+              convId: ctx.conversationId,
+              source: "payload",
+              invocationNum: ctx.invocationNum
+            },
+            { config: cfg }
+          );
+        }
       }
       writeHookOutput({});
       return;
@@ -107,17 +108,19 @@ async function main() {
     const role = resolveConversationRole(ctx.conversationId, store, { transcriptPath });
     if (role.isSubagent) {
       revertSubagentPollution(store, ctx.conversationId, role.parentConversationId, cfg);
-      logDiag(
-        "hook",
-        "pre_invocation_subagent_skip",
-        {
-          convId: ctx.conversationId,
-          source: role.source,
-          parentConversationId: role.parentConversationId || "",
-          invocationNum: ctx.invocationNum
-        },
-        { config: cfg }
-      );
+      if (isTurnStart || role.source !== "cache") {
+        logDiag(
+          "hook",
+          "pre_invocation_subagent_skip",
+          {
+            convId: ctx.conversationId,
+            source: role.source,
+            parentConversationId: role.parentConversationId || "",
+            invocationNum: ctx.invocationNum
+          },
+          { config: cfg }
+        );
+      }
       writeHookOutput({});
       return;
     }
@@ -155,7 +158,7 @@ async function main() {
           const prevFound = findTranscriptForConversation(prevActive, { exactOnly: true });
           if (prevFound) {
             const prevRole = resolveConversationRole(prevActive, store, { transcriptPath: prevFound.transcriptPath });
-            if (!prevRole.isSubagent) {
+            if (!prevRole.isSubagent && prevRole.verified) {
               store.setMeta("prev_main_active_conv", prevActive);
               store.setMeta("prev_main_user_at_ms", prevUserAtMs);
             }
@@ -183,7 +186,7 @@ async function main() {
       return;
     }
 
-    if (ctx.cwd) store.rememberSessionWorkspace(ctx.conversationId, ctx.cwd);
+    if (ctx.cwd && role.verified) store.rememberSessionWorkspace(ctx.conversationId, ctx.cwd);
 
     // Follow-up tool-loop calls (invocationNum > 0): incremental stamp sync only, skip turn-level checks
     if (!isTurnStart) {
@@ -212,10 +215,12 @@ async function main() {
     const prevActive = String(store.getMeta("last_active_conv", "") || "");
     const prevUserAtMs = Number(store.getMeta("last_active_user_at_ms", 0) || 0);
     let prevIsSubagent = false;
+    let prevIsVerifiedMain = false;
     if (prevActive && prevActive !== ctx.conversationId) {
       const prevFound = findTranscriptForConversation(prevActive, { exactOnly: true });
-      const prevMeta = readConversationMeta(prevActive, { transcriptPath: prevFound?.transcriptPath || "" });
-      prevIsSubagent = Boolean(prevMeta.isSubagent);
+      const prevRole = resolveConversationRole(prevActive, store, { transcriptPath: prevFound?.transcriptPath || "" });
+      prevIsSubagent = Boolean(prevRole.isSubagent);
+      prevIsVerifiedMain = Boolean(!prevRole.isSubagent && prevRole.verified);
     }
 
     if (!prevActive || prevActive === ctx.conversationId) {
@@ -239,8 +244,10 @@ async function main() {
         { config: cfg }
       );
     } else if (state.latestUserInputAtMs > prevUserAtMs) {
-      store.setMeta("prev_main_active_conv", prevActive);
-      store.setMeta("prev_main_user_at_ms", prevUserAtMs);
+      if (prevIsVerifiedMain) {
+        store.setMeta("prev_main_active_conv", prevActive);
+        store.setMeta("prev_main_user_at_ms", prevUserAtMs);
+      }
       store.setMeta("last_active_conv", ctx.conversationId);
       store.setMeta("last_active_user_at_ms", state.latestUserInputAtMs);
       logDiag(
