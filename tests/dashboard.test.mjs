@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import vm from "node:vm";
 
 import { APP_VERSION, APP_VERSION_LABEL } from "../src/core/version.mjs";
 import { IslandLauncher } from "../sidecars/dashboard/island-launcher.mjs";
@@ -316,6 +317,9 @@ test("dashboard UI bundle & native macOS/Windows islands static integrity checks
   assert.match(paneHtml, /st\.dotTone/);
   assert.match(paneHtml, /isPanelLayoutVisible/);
   assert.match(paneHtml, /ResizeObserver/);
+  assert.match(paneHtml, /IntersectionObserver/);
+  assert.match(paneHtml, /startHiddenProbe/);
+  assert.match(paneHtml, /AbortController/);
   assert.match(paneHtml, /panelSignalAtMs = wasPanelLayoutVisible \? Date\.now\(\) : 0/);
   assert.match(paneHtml, /inheritedSpentUsd/);
   // Lightweight inline bridge replaces /preload.js to prevent get-conversation-metadata event accumulation
@@ -368,4 +372,233 @@ test("dashboard UI bundle & native macOS/Windows islands static integrity checks
     assert.equal(psOut.status, 0);
     assert.equal(psOut.stdout.trim(), "120.0k|1.25M");
   }
+});
+
+test("dashboard side-pane polling recovers from hide-during-fetch race, stays silent while hidden, and times out hung fetches", async () => {
+  const appSrc = fs.readFileSync(path.join(REPO_ROOT, "sidecars/dashboard/ui/app.js"), "utf8");
+  const i18nSrc = fs.readFileSync(path.join(REPO_ROOT, "sidecars/dashboard/ui/i18n.js"), "utf8");
+  const fmtSrc = fs.readFileSync(path.join(REPO_ROOT, "sidecars/dashboard/ui/format.js"), "utf8");
+
+  function makeEl(id = "") {
+    const attrs = new Map();
+    const classes = new Set();
+    return {
+      id,
+      dataset: {},
+      style: {},
+      textContent: "",
+      title: "",
+      tabIndex: 0,
+      children: [],
+      classList: {
+        add: (...names) => names.forEach((n) => classes.add(n)),
+        remove: (...names) => names.forEach((n) => classes.delete(n)),
+        toggle: (n, force) => (force === undefined ? (classes.has(n) ? classes.delete(n) : classes.add(n)) : force ? classes.add(n) : classes.delete(n)),
+        contains: (n) => classes.has(n)
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+      appendChild(child) {
+        this.children.push(child);
+        return child;
+      },
+      addEventListener() {},
+      querySelectorAll: () => [],
+      focus() {}
+    };
+  }
+
+  let layoutVisible = true;
+  let nowMs = 1_700_000_000_000;
+  let nextTimerId = 1;
+  const timeouts = new Map();
+  const intervals = new Map();
+  const fetchCalls = [];
+  const pendingFetches = [];
+
+  const elements = new Map();
+  const getEl = (id) => {
+    if (!elements.has(id)) elements.set(id, makeEl(id));
+    return elements.get(id);
+  };
+
+  const docEl = {
+    lang: "en",
+    style: {},
+    setAttribute() {},
+    getAttribute: () => "dark",
+    getBoundingClientRect: () => (layoutVisible ? { width: 340, height: 800 } : { width: 0, height: 0 })
+  };
+  const winListeners = new Map();
+  const docListeners = new Map();
+
+  class FakeAbortController {
+    constructor() {
+      this.signal = { aborted: false, listeners: [], addEventListener(t, fn) { if (t === "abort") this.listeners.push(fn); } };
+    }
+    abort() {
+      if (this.signal.aborted) return;
+      this.signal.aborted = true;
+      for (const fn of this.signal.listeners) fn();
+    }
+  }
+
+  const sandbox = {
+    console,
+    Date: { now: () => nowMs },
+    navigator: { language: "zh-CN" },
+    AbortController: FakeAbortController,
+    HTMLElement: function HTMLElement() {},
+    getComputedStyle: () => ({ visibility: "visible", display: "block", direction: "ltr" }),
+    setTimeout(fn, ms) {
+      const id = nextTimerId++;
+      timeouts.set(id, { fn, due: nowMs + Number(ms || 0) });
+      return id;
+    },
+    clearTimeout(id) {
+      timeouts.delete(id);
+    },
+    setInterval(fn, ms) {
+      const id = nextTimerId++;
+      intervals.set(id, { fn, step: Number(ms || 0), due: nowMs + Number(ms || 0) });
+      return id;
+    },
+    clearInterval(id) {
+      intervals.delete(id);
+    },
+    document: {
+      visibilityState: "visible",
+      documentElement: docEl,
+      activeElement: null,
+      hasFocus: () => false,
+      getElementById: (id) => getEl(id),
+      querySelectorAll: () => [],
+      createElement: (tag) => makeEl(tag),
+      addEventListener: (t, fn) => {
+        if (!docListeners.has(t)) docListeners.set(t, []);
+        docListeners.get(t).push(fn);
+      }
+    },
+    window: null
+  };
+  sandbox.window = sandbox;
+  sandbox.addEventListener = (t, fn) => {
+    if (!winListeners.has(t)) winListeners.set(t, []);
+    winListeners.get(t).push(fn);
+  };
+  sandbox.sidecar = {
+    conversationId: "conv-pane-race",
+    ui: { setTabTitle() {} },
+    fetch(url, options = {}) {
+      const body = options.body ? JSON.parse(options.body) : {};
+      const entry = { url, body, signal: options.signal || null, resolve: null, reject: null };
+      fetchCalls.push(entry);
+      return new Promise((resolve, reject) => {
+        entry.resolve = resolve;
+        entry.reject = reject;
+        if (options.signal) {
+          options.signal.addEventListener("abort", () => reject(new Error("aborted")));
+        }
+        pendingFetches.push(entry);
+      });
+    }
+  };
+  sandbox.__AGY_PULSE_SPECTRUM = { createSpectrumRenderer: () => ({ render() {} }) };
+
+  const ctx = vm.createContext(sandbox);
+  vm.runInContext(i18nSrc, ctx);
+  vm.runInContext(fmtSrc, ctx);
+  vm.runInContext(appSrc, ctx);
+
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 8; i++) await Promise.resolve();
+  };
+  const advanceTime = async (ms) => {
+    const target = nowMs + ms;
+    while (true) {
+      let nextDue = Infinity;
+      let kind = "";
+      let key = null;
+      for (const [id, t] of timeouts.entries()) {
+        if (t.due <= target && t.due < nextDue) {
+          nextDue = t.due;
+          kind = "timeout";
+          key = id;
+        }
+      }
+      for (const [id, iv] of intervals.entries()) {
+        if (iv.due <= target && iv.due < nextDue) {
+          nextDue = iv.due;
+          kind = "interval";
+          key = id;
+        }
+      }
+      if (!kind) break;
+      nowMs = nextDue;
+      if (kind === "timeout") {
+        const t = timeouts.get(key);
+        timeouts.delete(key);
+        t.fn();
+      } else {
+        const iv = intervals.get(key);
+        iv.due += iv.step;
+        iv.fn();
+      }
+      await flushMicrotasks();
+    }
+    nowMs = target;
+  };
+  const makeStatusResp = (ctxTokens) => ({
+    ok: true,
+    json: async () => ({
+      ok: true,
+      empty: false,
+      conversationId: "conv-pane-race",
+      model: "gemini-4-neon",
+      currentContextTokens: ctxTokens,
+      usagePct: Math.round((ctxTokens / 512000) * 100),
+      turnCount: 5,
+      weightedHitRate: 0.85,
+      cacheTtlSec: 900,
+      ttlRemainingSec: 800,
+      ttlStatus: "warm",
+      cost: { spentUsd: 1.2, savedTotalUsd: 0.4 },
+      savings: { session: { estSavedTokens: 1000 }, lifetime: { estSavedTokens: 2000 } },
+      island: { running: true, supported: true }
+    })
+  });
+
+  // 1. Initial mount poll fires while visible; hide panel BEFORE fetch resolves (reproduces the race)
+  assert.equal(fetchCalls.length, 1);
+  const firstSignalMs = fetchCalls[0].body.signalAtMs;
+  assert.ok(firstSignalMs > 0);
+  layoutVisible = false;
+  pendingFetches.shift().resolve(makeStatusResp(163700));
+  await flushMicrotasks();
+  assert.equal(getEl("pop-ctx").textContent, "163.7k");
+
+  // 2. While hidden for 5s, zero /api/status requests must fire (only local visibility probe runs)
+  await advanceTime(5000);
+  assert.equal(fetchCalls.length, 1, "hidden pane must not poll /api/status");
+
+  // 3. Switch back to visible WITHOUT firing ResizeObserver or visibilitychange: probe must recover polling
+  layoutVisible = true;
+  await advanceTime(1200);
+  assert.equal(fetchCalls.length, 2, "probe must wake poll() after tab becomes visible again");
+  assert.ok(fetchCalls[1].body.signalAtMs > firstSignalMs, "panel signalAtMs must advance on hidden->visible recovery");
+  pendingFetches.shift().resolve(makeStatusResp(217200));
+  await flushMicrotasks();
+  assert.equal(getEl("pop-ctx").textContent, "217.2k");
+
+  // 4. Hung fetch times out via AbortController and releases polling lock so next cycle succeeds
+  await advanceTime(2000);
+  assert.equal(fetchCalls.length, 3);
+  const hungEntry = pendingFetches.shift();
+  await advanceTime(8500);
+  assert.equal(hungEntry.signal.aborted, true, "hung fetch must be aborted on timeout");
+  await advanceTime(2000);
+  assert.equal(fetchCalls.length, 4, "polling must resume after aborted fetch");
+  pendingFetches.shift().resolve(makeStatusResp(240300));
+  await flushMicrotasks();
+  assert.equal(getEl("pop-ctx").textContent, "240.3k");
 });

@@ -44,7 +44,7 @@ export function makeSandbox(prefix = "agy-pulse-test-") {
     workDir,
     env,
     cleanup() {
-      fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 12, retryDelay: 100 });
     }
   };
 }
@@ -135,9 +135,21 @@ export function readDiagLogs(dataDir) {
 export function withStore(dataDir, fn) {
   const store = new StateStore({ dbPath: path.join(dataDir, "pulse.db") });
   store.open();
-  try {
-    return fn(store);
-  } finally {
+  let closed = false;
+  const closeOnce = () => {
+    if (closed) return;
+    closed = true;
     store.close();
+  };
+  try {
+    const res = fn(store);
+    if (res && typeof res.then === "function") {
+      return res.finally(closeOnce);
+    }
+    closeOnce();
+    return res;
+  } catch (err) {
+    closeOnce();
+    throw err;
   }
 }
