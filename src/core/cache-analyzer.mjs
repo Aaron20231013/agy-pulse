@@ -2,6 +2,7 @@ import fs from "node:fs";
 import { createLruCache, getFileStamp } from "./fs-utils.mjs";
 import { computeTurnCostUsd, getPricingCacheStamp, resolveModelPricing } from "./pricing.mjs";
 import {
+  getAnnotationStampForEnv,
   getSummariesDbStampForEnv,
   listChildConversationIds,
   readConversationMeta
@@ -89,6 +90,8 @@ export function createEmptyAnalysis(cfg = {}) {
     workspaceName: "",
     isSubagent: false,
     parentConversationId: "",
+    forkedFromConversationId: "",
+    forkCreatedAtMs: 0,
     model: "waiting",
     modelProfile: { windowTokens: 200000, warnTokens: 120000, criticalTokens: 160000, defaultTtlSec: 900 },
     turnCount: 0,
@@ -123,6 +126,7 @@ export function createEmptyAnalysis(cfg = {}) {
       spentUsd: 0,
       mainSpentUsd: 0,
       subagentSpentUsd: 0,
+      inheritedSpentUsd: 0,
       directSavedUsd: 0,
       reuseSavedUsd: 0,
       savedTotalUsd: 0,
@@ -140,11 +144,15 @@ export function createEmptyAnalysis(cfg = {}) {
  */
 export function computeTranscriptCost(
   transcriptPath,
-  { config = {}, dataDir = null, env = process.env, allowRemoteFetch = false } = {}
+  { config = {}, dataDir = null, env = process.env, allowRemoteFetch = false, forkBoundaryMs = 0 } = {}
 ) {
+  const safeForkBoundaryMs = Number.isFinite(Number(forkBoundaryMs)) && Number(forkBoundaryMs) > 0 ? Math.floor(Number(forkBoundaryMs)) : 0;
   const empty = {
     spentUsd: 0,
     cacheSavedUsd: 0,
+    inheritedSpentUsd: 0,
+    inheritedCacheSavedUsd: 0,
+    inheritedTurnCount: 0,
     turnCount: 0,
     compactionCount: 0,
     firstEntryTsMs: 0,
@@ -166,7 +174,7 @@ export function computeTranscriptCost(
 
   const stamp = getPricingCacheStamp(dataDir, env);
   const customKey = getCustomPricingKey(config);
-  const cacheKey = `${transcriptPath}|${st.mtimeMs}|${st.size}|${stamp}|${customKey}|${allowRemoteFetch ? 1 : 0}`;
+  const cacheKey = `${transcriptPath}|${st.mtimeMs}|${st.size}|${stamp}|${customKey}|${allowRemoteFetch ? 1 : 0}|${safeForkBoundaryMs}`;
   const cached = costCache.get(cacheKey);
   if (cached && !cached.remoteFetchPending) {
     return cached;
@@ -174,6 +182,9 @@ export function computeTranscriptCost(
 
   let spentUsd = 0;
   let cacheSavedUsd = 0;
+  let inheritedSpentUsd = 0;
+  let inheritedCacheSavedUsd = 0;
+  let inheritedTurnCount = 0;
   let turnCount = 0;
   let fullCompactionCount = 0;
   let firstEntryTsMs = 0;
@@ -185,6 +196,7 @@ export function computeTranscriptCost(
   let lastStepKey = null;
   let lastStepSpent = 0;
   let lastStepSaved = 0;
+  let lastStepWasInherited = false;
   let lastStepPushedTimeline = false;
   const modelsUsed = new Set();
   const timeline = [];
@@ -219,16 +231,19 @@ export function computeTranscriptCost(
     }
     if (isCompactionEntry(e)) {
       const cpTs = parseTimestampMs(e.created_at);
+      const cpInherited = Boolean(safeForkBoundaryMs > 0 && cpTs > 0 && cpTs < safeForkBoundaryMs);
       if (e?.type === "USER_INPUT") {
         // Manual /compact command: record once and deduplicate the immediately following CHECKPOINT
-        fullCompactionCount += 1;
+        if (!cpInherited) {
+          fullCompactionCount += 1;
+          if (cpTs > 0) timeline.push({ type: "CP", tsMs: cpTs });
+        }
         pendingManualCompact = true;
-        if (cpTs > 0) timeline.push({ type: "CP", tsMs: cpTs });
         return;
       }
       if (pendingManualCompact) {
         pendingManualCompact = false;
-      } else {
+      } else if (!cpInherited) {
         fullCompactionCount += 1;
         if (cpTs > 0) timeline.push({ type: "CP", tsMs: cpTs });
       }
@@ -238,7 +253,7 @@ export function computeTranscriptCost(
         const cpModel = String(e.model || rollingModel || "").trim();
         if (cpModel) {
           rollingModel = cpModel;
-          modelsUsed.add(cpModel);
+          if (!cpInherited) modelsUsed.add(cpModel);
         }
         const resolved = resolveCostForEntry(cpModel);
         const { spentUsd: cpSpent, cacheSavedUsd: cpSaved } = computeTurnCostUsd(
@@ -252,8 +267,13 @@ export function computeTranscriptCost(
           },
           resolved.pricing
         );
-        spentUsd += cpSpent;
-        cacheSavedUsd += cpSaved;
+        if (cpInherited) {
+          inheritedSpentUsd += cpSpent;
+          inheritedCacheSavedUsd += cpSaved;
+        } else {
+          spentUsd += cpSpent;
+          cacheSavedUsd += cpSaved;
+        }
       }
       return;
     }
@@ -264,24 +284,31 @@ export function computeTranscriptCost(
 
     const stepNum = parseExplicitStepIndex(e.step_index);
     if (stepNum !== null && stepNum === lastStepKey) {
-      spentUsd -= lastStepSpent;
-      cacheSavedUsd -= lastStepSaved;
-      turnCount = Math.max(0, turnCount - 1);
-      if (lastStepPushedTimeline && timeline.length > 0 && timeline[timeline.length - 1].type === "TURN") {
-        timeline.pop();
+      if (lastStepWasInherited) {
+        inheritedSpentUsd -= lastStepSpent;
+        inheritedCacheSavedUsd -= lastStepSaved;
+        inheritedTurnCount = Math.max(0, inheritedTurnCount - 1);
+      } else {
+        spentUsd -= lastStepSpent;
+        cacheSavedUsd -= lastStepSaved;
+        turnCount = Math.max(0, turnCount - 1);
+        if (lastStepPushedTimeline && timeline.length > 0 && timeline[timeline.length - 1].type === "TURN") {
+          timeline.pop();
+        }
       }
     }
 
     const turnTs = parseTimestampMs(e.created_at);
-    lastStepPushedTimeline = turnTs > 0;
-    if (turnTs > 0) timeline.push({ type: "TURN", tsMs: turnTs });
+    const isInherited = Boolean(safeForkBoundaryMs > 0 && turnTs > 0 && turnTs < safeForkBoundaryMs);
+    lastStepPushedTimeline = !isInherited && turnTs > 0;
+    if (!isInherited && turnTs > 0) timeline.push({ type: "TURN", tsMs: turnTs });
 
     if (counts.totalInput > 0) latestContextTokens = counts.totalInput;
 
     const model = String(e.model || rollingModel || "").trim();
     if (model) {
       rollingModel = model;
-      modelsUsed.add(model);
+      if (!isInherited) modelsUsed.add(model);
     }
     const resolved = resolveCostForEntry(model);
 
@@ -296,12 +323,19 @@ export function computeTranscriptCost(
       },
       resolved.pricing
     );
-    spentUsd += tSpent;
-    cacheSavedUsd += tSaved;
-    turnCount += 1;
+    if (isInherited) {
+      inheritedSpentUsd += tSpent;
+      inheritedCacheSavedUsd += tSaved;
+      inheritedTurnCount += 1;
+    } else {
+      spentUsd += tSpent;
+      cacheSavedUsd += tSaved;
+      turnCount += 1;
+    }
     lastStepKey = stepNum;
     lastStepSpent = tSpent;
     lastStepSaved = tSaved;
+    lastStepWasInherited = isInherited;
   };
 
   try {
@@ -313,6 +347,9 @@ export function computeTranscriptCost(
   const res = {
     spentUsd: roundUsd(spentUsd),
     cacheSavedUsd: roundUsd(cacheSavedUsd),
+    inheritedSpentUsd: roundUsd(inheritedSpentUsd),
+    inheritedCacheSavedUsd: roundUsd(inheritedCacheSavedUsd),
+    inheritedTurnCount,
     turnCount,
     compactionCount: fullCompactionCount,
     firstEntryTsMs,
@@ -326,6 +363,58 @@ export function computeTranscriptCost(
 
   costCache.set(cacheKey, res);
   return res;
+}
+
+const META_ONLY_TOOLS = new Set(["update_focus", "update_steps"]);
+
+function isMetaOnlyTool(toolName = "") {
+  const shortName = String(toolName || "")
+    .replace(/^mcp_[^_]+_/, "")
+    .trim()
+    .toLowerCase();
+  return META_ONLY_TOOLS.has(shortName);
+}
+
+function filterEffectiveTools(tools) {
+  if (!Array.isArray(tools) || tools.length === 0) return [];
+  const nonMeta = tools.filter((tc) => !isMetaOnlyTool(tc?.name));
+  return nonMeta.length > 0 ? nonMeta : tools;
+}
+
+function estimateToolArgWeight(tc) {
+  const args = tc?.args;
+  if (!args || typeof args !== "object") return 0;
+  let total = 0;
+  for (const v of Object.values(args)) {
+    if (typeof v === "string") total += v.length;
+    else if (v != null) {
+      try {
+        total += JSON.stringify(v).length;
+      } catch {}
+    }
+  }
+  return total;
+}
+
+const CATEGORY_BLOAT_PRIORITY = { file: 3, terminal: 2, search: 1, other: 0 };
+
+function pickPrimaryBloatTool(tools) {
+  const candidates = filterEffectiveTools(tools);
+  if (candidates.length === 0) return null;
+  let best = candidates[0];
+  let bestCatScore = CATEGORY_BLOAT_PRIORITY[classifyToolCategory(best?.name)] ?? 0;
+  let bestArgWeight = estimateToolArgWeight(best);
+  for (let i = 1; i < candidates.length; i++) {
+    const tc = candidates[i];
+    const catScore = CATEGORY_BLOAT_PRIORITY[classifyToolCategory(tc?.name)] ?? 0;
+    const argWeight = estimateToolArgWeight(tc);
+    if (catScore > bestCatScore || (catScore === bestCatScore && argWeight > bestArgWeight)) {
+      best = tc;
+      bestCatScore = catScore;
+      bestArgWeight = argWeight;
+    }
+  }
+  return best;
 }
 
 function classifyToolCategory(toolName = "") {
@@ -359,7 +448,12 @@ function formatToolCallLabel(tc) {
   let argText = String(rawArg || "").replace(/^"|"$/g, "").trim();
   if (argText.includes("/") || argText.includes("\\")) {
     const parts = argText.split(/[\\/]/).filter(Boolean);
-    argText = parts.slice(-2).join("/");
+    const parent = parts.length >= 2 ? parts[parts.length - 2] : "";
+    if (parts.length >= 2 && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(parent)) {
+      argText = parts[parts.length - 1];
+    } else {
+      argText = parts.slice(-2).join("/");
+    }
   }
   if (argText.length > 28) argText = `${argText.slice(0, 27)}…`;
   return argText ? `${shortName}(${argText})` : shortName;
@@ -402,6 +496,7 @@ export function analyzeTranscriptCache(
   const pricingStamp = getPricingCacheStamp(dataDir, env);
   const customPricingKey = getCustomPricingKey(config);
   const summariesStamp = conversationId ? getSummariesDbStampForEnv(env) : "";
+  const annStamp = conversationId ? getAnnotationStampForEnv(conversationId, env) : "";
   const childIds = includeSubagents && conversationId ? listChildConversationIds(conversationId, { env }) : [];
   let childStampKey = "";
   if (childIds.length > 0) {
@@ -415,7 +510,7 @@ export function analyzeTranscriptCache(
   }
 
   const analysisKey = fileStamp
-    ? `${transcriptPath}|${fileStamp}|${conversationId}|${includeSubagents ? 1 : 0}|${allowRemoteFetch ? 1 : 0}|${configuredTtl ?? ""}|${pricingStamp}|${customPricingKey}|${summariesStamp}|${childStampKey}`
+    ? `${transcriptPath}|${fileStamp}|${conversationId}|${includeSubagents ? 1 : 0}|${allowRemoteFetch ? 1 : 0}|${configuredTtl ?? ""}|${pricingStamp}|${customPricingKey}|${summariesStamp}|${annStamp}|${childStampKey}`
     : "";
   if (analysisKey) {
     const cached = analysisCache.get(analysisKey);
@@ -435,7 +530,9 @@ export function analyzeTranscriptCache(
   }
 
   const { entries, mtimeMs } = readTranscriptTail(transcriptPath, DEFAULT_TAIL_BYTES);
-  const meta = conversationId ? readConversationMeta(conversationId, { env, transcriptPath }) : null;
+  const meta = conversationId ? readConversationMeta(conversationId, { env, dataDir, transcriptPath }) : null;
+  const forkedFromConversationId = meta?.forkedFromConversationId || "";
+  const forkCreatedAtMs = forkedFromConversationId && Number(meta?.createdAtMs || 0) > 0 ? Number(meta.createdAtMs) : 0;
 
   let compactionCount = 0;
   let lastCheckpointIdx = -1;
@@ -499,9 +596,10 @@ export function analyzeTranscriptCache(
 
       if (type === "GENERIC" || type === "TOOL_RESPONSE" || type === "TOOL_RESULT") {
         const len = String(e.content || "").length;
-        if (pendingActiveTools.length > 0) {
-          const share = len / pendingActiveTools.length;
-          for (const tc of pendingActiveTools) {
+        const effectiveTools = filterEffectiveTools(pendingActiveTools);
+        if (effectiveTools.length > 0) {
+          const share = len / effectiveTools.length;
+          for (const tc of effectiveTools) {
             categoryChars[classifyToolCategory(tc.name)] += share;
           }
         } else {
@@ -547,19 +645,28 @@ export function analyzeTranscriptCache(
         (allTurns.length === 0 && counts.cached === 0) ||
         (afterCompaction && (counts.cached === 0 || hitRate < 0.7));
 
+      const isInheritedTurn = Boolean(forkCreatedAtMs > 0 && ts > 0 && ts < forkCreatedAtMs);
+
       if (inActiveWindow && prevActiveTurn) {
         const growth = counts.totalInput - prevActiveTurn.totalInput;
         if (growth > 500 && pendingActiveTools.length > 0) {
-          const primary = formatToolCallLabel(pendingActiveTools[0]);
-          const suffix = pendingActiveTools.length > 1 ? ` +${pendingActiveTools.length - 1}` : "";
+          const primaryTool = pickPrimaryBloatTool(pendingActiveTools) || pendingActiveTools[0];
+          const primary = formatToolCallLabel(primaryTool);
+          const effectiveCount = filterEffectiveTools(pendingActiveTools).length;
+          const suffix = effectiveCount > 1 ? ` +${effectiveCount - 1}` : "";
+          const forkPrefix = isInheritedTurn ? "[fork] " : "";
           deltaSamples.push({
-            label: `${primary}${suffix}`,
-            category: classifyToolCategory(pendingActiveTools[0]?.name),
+            label: `${forkPrefix}${primary}${suffix}`,
+            category: classifyToolCategory(primaryTool?.name),
             deltaTokens: growth,
-            stepIndex: stepIdx
+            stepIndex: stepIdx,
+            inherited: isInheritedTurn
           });
         }
       }
+
+      const effectiveCallTools = Array.isArray(e.tool_calls) ? filterEffectiveTools(e.tool_calls) : [];
+      const summaryTool = pickPrimaryBloatTool(e.tool_calls);
 
       const turn = {
         stepIndex: stepIdx,
@@ -577,8 +684,9 @@ export function analyzeTranscriptCache(
         isColdStart,
         afterCompaction,
         inActiveWindow,
-        toolSummary: Array.isArray(e.tool_calls) && e.tool_calls.length > 0
-          ? formatToolCallLabel(e.tool_calls[0]) + (e.tool_calls.length > 1 ? ` +${e.tool_calls.length - 1}` : "")
+        isInherited: isInheritedTurn,
+        toolSummary: summaryTool
+          ? formatToolCallLabel(summaryTool) + (effectiveCallTools.length > 1 ? ` +${effectiveCallTools.length - 1}` : "")
           : ""
       };
       allTurns.push(turn);
@@ -626,7 +734,9 @@ export function analyzeTranscriptCache(
     classifyBusts(effectiveTtlSec);
   }
 
-  const visibleSpectrumTurns = allTurns.slice(-20);
+  const postForkAllTurns = forkCreatedAtMs > 0 ? allTurns.filter((t) => !t.isInherited) : allTurns;
+  const spectrumSourceTurns = postForkAllTurns.length > 0 ? postForkAllTurns : allTurns;
+  const visibleSpectrumTurns = spectrumSourceTurns.slice(-20);
   const bustsByCause = { ttl_expired: 0, prefix_change: 0, model_switch: 0, context_reset: 0 };
   let bustCount = 0;
   for (const t of visibleSpectrumTurns) {
@@ -644,13 +754,20 @@ export function analyzeTranscriptCache(
   if (currentContextTokens >= profile.criticalTokens) watermark = "critical";
   else if (currentContextTokens >= profile.warnTokens) watermark = "warn";
 
-  // Weighted hit rate & prefix reuse rate excluding turn 0 (cold start) when multiple turns exist
-  const hasCacheSample = activeTurns.length > 1 || (activeTurns.length === 1 && activeTurns[0].cachedTokens > 0);
+  // Weighted hit rate & prefix reuse rate:
+  // - Non-forked sessions exclude turn 0 (initial cold start) when multiple turns exist.
+  // - Forked sessions with post-fork turns scope metrics to post-fork turns (already warm on inherited prefix).
+  const postForkActiveTurns = forkCreatedAtMs > 0 ? activeTurns.filter((t) => !t.isInherited) : activeTurns;
+  const metricTurns = postForkActiveTurns.length > 0 ? postForkActiveTurns : activeTurns;
+  const isPostForkSlice = forkCreatedAtMs > 0 && postForkActiveTurns.length > 0 && postForkActiveTurns.length < activeTurns.length;
+  const hasCacheSample = isPostForkSlice
+    ? true
+    : metricTurns.length > 1 || (metricTurns.length === 1 && metricTurns[0].cachedTokens > 0);
   let sumCached = 0;
   let sumTotal = 0;
   let sumReuseWeighted = 0;
   let sumReuseDenom = 0;
-  const rateTurns = activeTurns.length > 1 ? activeTurns.slice(1) : activeTurns;
+  const rateTurns = isPostForkSlice ? metricTurns : metricTurns.length > 1 ? metricTurns.slice(1) : metricTurns;
   for (let i = 0; i < rateTurns.length; i++) {
     const t = rateTurns[i];
     sumCached += t.cachedTokens;
@@ -665,13 +782,14 @@ export function analyzeTranscriptCache(
 
   const lastTurnTs = lastTurn?.tsMs || mtimeMs || 0;
   const { idleSec, ttlRemainingSec, ttlStatus } = computeTtlClock(lastTurn, lastTurnTs, effectiveTtlSec);
+  const effectiveTurnCount = metricTurns.length;
   const hitTone = computeDisplayHitTone({
     hasCacheSample,
     weightedHitRate,
     weightedPrefixReuseRate,
-    turnCount: activeTurns.length
+    turnCount: effectiveTurnCount
   });
-  const dotTone = computeDotTone({ watermark, turnCount: activeTurns.length, ttlStatus });
+  const dotTone = computeDotTone({ watermark, turnCount: effectiveTurnCount, ttlStatus });
 
   const totalChars = Object.values(categoryChars).reduce((a, b) => a + b, 0);
   const contextComposition = {
@@ -707,7 +825,13 @@ export function analyzeTranscriptCache(
     toolSummary: t.toolSummary
   }));
 
-  const mainCost = computeTranscriptCost(transcriptPath, { config, dataDir, env, allowRemoteFetch });
+  const mainCost = computeTranscriptCost(transcriptPath, {
+    config,
+    dataDir,
+    env,
+    allowRemoteFetch,
+    forkBoundaryMs: forkCreatedAtMs
+  });
   let subagentSpentUsd = 0;
   let subagentCacheSavedUsd = 0;
   let hasFallbackPricing = mainCost.hasFallbackPricing;
@@ -751,11 +875,13 @@ export function analyzeTranscriptCache(
     workspaceName: meta?.workspaceName || "",
     isSubagent: Boolean(meta?.isSubagent),
     parentConversationId: meta?.parentConversationId || "",
+    forkedFromConversationId,
+    forkCreatedAtMs,
     model: latestModel || mainCost.latestModel || "unknown",
     modelProfile: profile,
-    turnCount: activeTurns.length,
-    compactionCount: Math.max(compactionCount, Number(mainCost.compactionCount || 0)),
-    sessionStartMs: mainCost.firstEntryTsMs || sessionStartMs,
+    turnCount: effectiveTurnCount,
+    compactionCount: forkCreatedAtMs > 0 ? Number(mainCost.compactionCount || 0) : Math.max(compactionCount, Number(mainCost.compactionCount || 0)),
+    sessionStartMs: forkCreatedAtMs || mainCost.firstEntryTsMs || sessionStartMs,
     latestUserInputAtMs: Math.max(latestUserInputAtMs, Number(meta?.lastUserInputAtMs || 0)),
     lastTurnAtMs: lastTurnTs,
     currentContextTokens,
@@ -785,6 +911,7 @@ export function analyzeTranscriptCache(
       spentUsd: totalSpentUsd,
       mainSpentUsd: mainCost.spentUsd,
       subagentSpentUsd: roundUsd(subagentSpentUsd),
+      inheritedSpentUsd: roundUsd(mainCost.inheritedSpentUsd || 0),
       cacheDiscountUsd: totalCacheSavedUsd,
       hasFallbackPricing,
       remoteFetchPending,

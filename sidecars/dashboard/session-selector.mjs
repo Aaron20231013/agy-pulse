@@ -24,13 +24,15 @@ export function createSessionSelector({ store, env = process.env, dataDir = "" }
   function getManualSelectionState() {
     return {
       convId: String(store.getMeta("island_manual_conv", "") || "").trim(),
-      atMs: Number(store.getMeta("island_manual_at_ms", 0) || 0)
+      atMs: Number(store.getMeta("island_manual_at_ms", 0) || 0),
+      baseViewConv: String(store.getMeta("island_manual_base_view_conv", "") || "").trim()
     };
   }
 
-  function setManualSelectionState(convId, atMs) {
+  function setManualSelectionState(convId, atMs, baseViewConv = "") {
     store.setMeta("island_manual_conv", String(convId || "").trim());
     store.setMeta("island_manual_at_ms", Number.isFinite(atMs) ? Math.floor(atMs) : 0);
+    store.setMeta("island_manual_base_view_conv", String(baseViewConv || "").trim());
   }
 
   function isMainTranscriptHit(hit) {
@@ -93,9 +95,13 @@ export function createSessionSelector({ store, env = process.env, dataDir = "" }
     }
 
     let newestSummaryUser = null;
+    let newestView = null;
     for (const item of recentMain) {
       if (item.lastUserInputAtMs > 0 && (!newestSummaryUser || item.lastUserInputAtMs > newestSummaryUser.lastUserInputAtMs)) {
         newestSummaryUser = item;
+      }
+      if (item.lastUserViewAtMs > 0 && (!newestView || item.lastUserViewAtMs > newestView.lastUserViewAtMs)) {
+        newestView = item;
       }
     }
     if (newestSummaryUser) {
@@ -104,6 +110,23 @@ export function createSessionSelector({ store, env = process.env, dataDir = "" }
         tsMs: newestSummaryUser.lastUserInputAtMs,
         kind: "summary_user"
       });
+    }
+    if (newestView) {
+      // Antigravity periodically ticks last_user_view_time for the active tab while the user stays
+      // on it. Ignore same-tab view heartbeats against an active manual chip override, while still
+      // following genuine tab switches to any different conversation immediately.
+      const isSameTabManualHeartbeat =
+        Boolean(manual.convId && manual.atMs > 0 && manual.baseViewConv) &&
+        newestView.conversationId === manual.baseViewConv &&
+        newestView.conversationId !== manual.convId &&
+        newestView.lastUserViewAtMs > manual.atMs;
+      if (!isSameTabManualHeartbeat) {
+        candidates.push({
+          convId: newestView.conversationId,
+          tsMs: newestView.lastUserViewAtMs,
+          kind: "view"
+        });
+      }
     }
 
     candidates.sort((a, b) => b.tsMs - a.tsMs);
@@ -126,6 +149,11 @@ export function createSessionSelector({ store, env = process.env, dataDir = "" }
         if (curEntry && chosen.cand.tsMs - curEntry.cand.tsMs <= SIGNAL_HYSTERESIS_MS) {
           chosen = curEntry;
         }
+      }
+      // Once a genuinely newer non-manual signal supersedes a manual selection, clear the
+      // stale manual pin so subsequent switches back to the original tab are never blocked.
+      if (manual.convId && manual.atMs > 0 && chosen.cand.kind !== "manual" && chosen.cand.tsMs > manual.atMs) {
+        setManualSelectionState("", 0, "");
       }
       if (chosen.hit.conversationId && chosen.hit.conversationId !== lastIslandConvId) {
         const curEntry = lastIslandConvId
@@ -164,7 +192,7 @@ export function createSessionSelector({ store, env = process.env, dataDir = "" }
   function selectConversation(targetId = "") {
     const cleanId = typeof targetId === "string" ? targetId.trim() : "";
     if (!cleanId) {
-      setManualSelectionState("", 0);
+      setManualSelectionState("", 0, "");
       return "";
     }
     const recentMain = listRecentMainConversations({ limit: 5, env, dataDir });
@@ -173,10 +201,15 @@ export function createSessionSelector({ store, env = process.env, dataDir = "" }
     if (pinned.signalAtMs >= maxTs) maxTs = pinned.signalAtMs + 1;
     const hookUserMs = Number(store.getMeta("last_active_user_at_ms", 0) || 0);
     if (hookUserMs >= maxTs) maxTs = hookUserMs + 1;
+    let newestView = null;
     for (const item of recentMain) {
       if (item.lastUserInputAtMs >= maxTs) maxTs = item.lastUserInputAtMs + 1;
+      if (item.lastUserViewAtMs >= maxTs) maxTs = item.lastUserViewAtMs + 1;
+      if (item.lastUserViewAtMs > 0 && (!newestView || item.lastUserViewAtMs > newestView.lastUserViewAtMs)) {
+        newestView = item;
+      }
     }
-    setManualSelectionState(cleanId, maxTs);
+    setManualSelectionState(cleanId, maxTs, newestView?.conversationId || "");
     return cleanId;
   }
 

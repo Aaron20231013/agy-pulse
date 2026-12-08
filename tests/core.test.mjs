@@ -10,7 +10,12 @@ import { createLruCache, isPathInsideDir, resolveRealPathWithAncestors, writeFil
 import { buildOutline, getOrBuildCachedOutline } from "../src/core/outline.mjs";
 import { clipUtf8, detectSensitiveFile, isSafeConversationId, redactSecrets } from "../src/core/security.mjs";
 import { normalizePathKey } from "../src/core/state-db.mjs";
-import { detectSubagentFromTranscriptHead, readConversationMeta } from "../src/core/summary-meta.mjs";
+import {
+  detectSubagentFromTranscriptHead,
+  listRecentMainConversations,
+  parseRawSummaryForkMeta,
+  readConversationMeta
+} from "../src/core/summary-meta.mjs";
 import { buildCompactUnifiedDiff } from "../src/core/text-diff.mjs";
 import { APP_VERSION_LABEL } from "../src/core/version.mjs";
 import { makeSandbox, readDiagLogs, seedSummariesDb, withStore, writeFakeTranscript } from "./helpers.mjs";
@@ -472,6 +477,76 @@ test("summary-meta parses pbtxt octal UTF-8, Emoji pairs, JSON workspace_uris, a
     const humanMeta = readConversationMeta("conv-human-main", { env: sb.env, dataDir: sb.dataDir, transcriptPath: humanPath });
     assert.equal(humanMeta.isSubagent, false);
     assert.equal(humanMeta.verifiedMain, true);
+
+    // pbtxt last_user_view_time parsing + raw_summary protobuf fork metadata (field 7 + field 24)
+    const encodeVarint = (n) => {
+      const out = [];
+      let v = BigInt(n);
+      while (v >= 0x80n) {
+        out.push(Number((v & 0x7fn) | 0x80n));
+        v >>= 7n;
+      }
+      out.push(Number(v));
+      return Buffer.from(out);
+    };
+    const encodeLenField = (fieldNum, payload) =>
+      Buffer.concat([encodeVarint((fieldNum << 3) | 2), encodeVarint(payload.length), payload]);
+    const forkSec = 1796719792;
+    const forkNanos = 597000000;
+    const tsPayload = Buffer.concat([
+      encodeVarint((1 << 3) | 0),
+      encodeVarint(forkSec),
+      encodeVarint((2 << 3) | 0),
+      encodeVarint(forkNanos)
+    ]);
+    const parentUuid = "db090174-e510-4374-96a7-5abb620a9b92";
+    const rawForkProto = Buffer.concat([
+      encodeLenField(7, tsPayload),
+      encodeLenField(24, Buffer.from(parentUuid, "utf8"))
+    ]);
+    const parsedFork = parseRawSummaryForkMeta(rawForkProto);
+    assert.equal(parsedFork.createdAtMs, forkSec * 1000 + 597);
+    assert.equal(parsedFork.forkedFromConversationId, parentUuid);
+    assert.deepEqual(parseRawSummaryForkMeta(Buffer.from([0x3a, 0xff, 0x01])), { createdAtMs: 0, forkedFromConversationId: "" });
+
+    const viewSec = 1796722561;
+    fs.writeFileSync(
+      path.join(annDir, "conv-fork-child.pbtxt"),
+      `title:"乐乐剧本V1.3" last_user_view_time:{seconds:${viewSec} nanos:288000000} pinned:true\n`,
+      "utf8"
+    );
+    const childTx = writeFakeTranscript(sb.agyDir, "conv-fork-child", [
+      { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(forkSec * 1000 - 60000).toISOString(), content: "hi" }
+    ]);
+    const newerInputTx = writeFakeTranscript(sb.agyDir, "conv-newer-input", [
+      { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date((viewSec - 120) * 1000).toISOString(), content: "msg" }
+    ]);
+    seedSummariesDb(sb.agyDir, [
+      {
+        id: "conv-fork-child",
+        title: "乐乐剧本V1.3",
+        workspaceUris: JSON.stringify(["file:///tmp/drama-studio"]),
+        lastUserInputTime: new Date((viewSec - 500) * 1000).toISOString(),
+        lastModifiedTime: new Date((viewSec - 500) * 1000).toISOString(),
+        rawSummary: rawForkProto
+      },
+      {
+        id: "conv-newer-input",
+        title: "Newer Msg",
+        workspaceUris: JSON.stringify(["file:///tmp/other"]),
+        lastUserInputTime: new Date((viewSec - 120) * 1000).toISOString(),
+        lastModifiedTime: new Date((viewSec - 120) * 1000).toISOString()
+      }
+    ]);
+    const forkMeta = readConversationMeta("conv-fork-child", { env: sb.env, dataDir: sb.dataDir, transcriptPath: childTx });
+    assert.equal(forkMeta.forkedFromConversationId, parentUuid);
+    assert.equal(forkMeta.createdAtMs, forkSec * 1000 + 597);
+    assert.equal(forkMeta.lastUserViewAtMs, viewSec * 1000 + 288);
+
+    const recent = listRecentMainConversations({ limit: 5, env: sb.env, dataDir: sb.dataDir });
+    assert.equal(recent[0].conversationId, "conv-fork-child");
+    assert.equal(recent[0].lastUserViewAtMs, viewSec * 1000 + 288);
+    assert.ok(newerInputTx);
   } finally {
     sb.cleanup();
   }

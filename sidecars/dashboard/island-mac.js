@@ -837,6 +837,11 @@ function layoutSessionChips(st, pal) {
     }
     return;
   }
+  var wsCounts = {};
+  for (var w = 0; w < count; w++) {
+    var wn = visibleSessions[w] && visibleSessions[w].workspaceName ? String(visibleSessions[w].workspaceName) : "";
+    if (wn) wsCounts[wn] = (wsCounts[wn] || 0) + 1;
+  }
   var gap = 4;
   var totalW = WIDTH - 24;
   var chipW = Math.floor((totalW - gap * (count - 1)) / count);
@@ -850,7 +855,8 @@ function layoutSessionChips(st, pal) {
     }
     var s = visibleSessions[j];
     var isCur = s.conversationId === st.conversationId;
-    var label = s.workspaceName || s.title || String(s.conversationId || "").slice(0, 6);
+    var dupWs = Boolean(s.workspaceName && wsCounts[s.workspaceName] > 1 && s.title);
+    var label = dupWs ? s.title : (s.workspaceName || s.title || String(s.conversationId || "").slice(0, 6));
     var pctStr = Math.round(s.usagePct || 0) + "%";
     var x = 12 + j * (chipW + gap);
     var y = 70;
@@ -957,7 +963,7 @@ function applyStatus(st) {
         : "jade";
 
   var sessKey = visibleSessions.map(function (s) {
-    return (s.conversationId || "") + ":" + Math.round(s.usagePct || 0) + ":" + (s.workspaceName || s.title || "");
+    return (s.conversationId || "") + ":" + Math.round(s.usagePct || 0) + ":" + (s.workspaceName || "") + ":" + (s.title || "");
   }).join("|");
   var baseRenderKey = [
     activeTheme, LOCALE, st.conversationId || "", st.watermark || "", st.ttlStatus || "",

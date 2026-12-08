@@ -576,6 +576,11 @@ function Apply-Status($st) {
     $chipBgIdle = if ($isLight) { $brushLightChipBg } else { $brushDarkChipBg }
     $chipBorderIdle = if ($isLight) { $brushLightDivider } else { $brushDarkDivider }
     $chipSubInk = if ($isLight) { $brushLightSub } else { $brushDarkSub }
+    $wsCounts = @{}
+    foreach ($rs in $sessList) {
+      $wn = [string]$rs.workspaceName
+      if ($wn) { $wsCounts[$wn] = [int]$wsCounts[$wn] + 1 }
+    }
     for ($ci = 0; $ci -lt 3; $ci++) {
       $chip = $sessChips[$ci]
       if ($ci -ge $sessList.Count) {
@@ -586,7 +591,8 @@ function Apply-Status($st) {
       $rs = $sessList[$ci]
       $cid = [string]$rs.conversationId
       $isCur = ($cid -eq [string]$st.conversationId)
-      $shortName = if ($rs.workspaceName) { [string]$rs.workspaceName } elseif ($rs.title) { [string]$rs.title } elseif ($cid.Length -ge 6) { $cid.Substring(0, 6) } else { $cid }
+      $dupWs = ($rs.workspaceName -and ([int]$wsCounts[[string]$rs.workspaceName] -gt 1) -and $rs.title)
+      $shortName = if ($dupWs) { [string]$rs.title } elseif ($rs.workspaceName) { [string]$rs.workspaceName } elseif ($rs.title) { [string]$rs.title } elseif ($cid.Length -ge 6) { $cid.Substring(0, 6) } else { $cid }
       $fullName = if ($rs.workspaceName -and $rs.title) { "$($rs.workspaceName) / $($rs.title)" } elseif ($rs.title) { [string]$rs.title } elseif ($rs.workspaceName) { [string]$rs.workspaceName } else { $cid }
       $cPctStr = "$([math]::Round([double]$rs.usagePct))%"
       $chip.Border.Tag = $cid

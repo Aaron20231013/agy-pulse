@@ -108,31 +108,167 @@ function decodePbtxtString(raw) {
   return Buffer.from(bytes).toString("utf8");
 }
 
-function readPbtxtTitle(root, convId) {
-  if (!isSafeConversationId(convId)) return "";
-  try {
-    const annDir = path.join(root, "annotations");
-    const pbPath = path.join(annDir, `${convId}.pbtxt`);
-    if (!fs.existsSync(pbPath) || !isPathInsideDir(annDir, pbPath)) return "";
-    const text = fs.readFileSync(pbPath, "utf8").slice(0, 4096);
-    const m = /title\s*:\s*"((?:\\.|[^"\\])*)"/.exec(text);
-    if (!m) return "";
-    return decodePbtxtString(m[1]).trim();
-  } catch {
-    return "";
-  }
-}
-
 const SUBAGENT_HEAD_CACHE_MAX = 64;
 const RECENT_MAIN_CACHE_MAX = 8;
 const CONV_META_CACHE_MAX = 48;
 const CHILD_IDS_CACHE_MAX = 24;
+const PBTXT_ANN_CACHE_MAX = 96;
 
 const subagentHeadCache = createLruCache(SUBAGENT_HEAD_CACHE_MAX);
 const recentMainCache = createLruCache(RECENT_MAIN_CACHE_MAX);
 const convMetaCache = createLruCache(CONV_META_CACHE_MAX);
 const childIdsCache = createLruCache(CHILD_IDS_CACHE_MAX);
+const pbtxtAnnCache = createLruCache(PBTXT_ANN_CACHE_MAX);
 const schemaColsCache = createLruCache(8);
+
+function readProtoVarint(buf, offset) {
+  let shift = 0n;
+  let val = 0n;
+  let i = offset;
+  while (i < buf.length && shift <= 63n) {
+    const b = buf[i++];
+    val |= BigInt(b & 0x7f) << shift;
+    if ((b & 0x80) === 0) return { val, next: i };
+    shift += 7n;
+  }
+  return null;
+}
+
+function parseProtoTimestampMs(buf) {
+  if (!buf || buf.length === 0) return 0;
+  let i = 0;
+  let seconds = 0n;
+  let nanos = 0n;
+  while (i < buf.length) {
+    const tag = readProtoVarint(buf, i);
+    if (!tag || tag.val === 0n) break;
+    i = tag.next;
+    const fieldNum = Number(tag.val >> 3n);
+    const wireType = Number(tag.val & 7n);
+    if (wireType === 0) {
+      const v = readProtoVarint(buf, i);
+      if (!v) break;
+      i = v.next;
+      if (fieldNum === 1) seconds = v.val;
+      else if (fieldNum === 2) nanos = v.val;
+    } else if (wireType === 2) {
+      const l = readProtoVarint(buf, i);
+      if (!l) break;
+      const len = Number(l.val);
+      if (!Number.isSafeInteger(len) || len < 0 || l.next + len > buf.length) break;
+      i = l.next + len;
+    } else if (wireType === 1) {
+      if (i + 8 > buf.length) break;
+      i += 8;
+    } else if (wireType === 5) {
+      if (i + 4 > buf.length) break;
+      i += 4;
+    } else {
+      break;
+    }
+  }
+  if (seconds <= 0n || seconds > 4102444800n) return 0;
+  const nanoMs = nanos >= 0n && nanos < 1000000000n ? Number(nanos / 1000000n) : 0;
+  return Number(seconds) * 1000 + nanoMs;
+}
+
+/**
+ * Lightweight bounds-checked protobuf wire reader for Antigravity conversation_summaries.raw_summary.
+ * Extracts creation timestamp (field 7) and forked-from conversation ID (field 24).
+ */
+export function parseRawSummaryForkMeta(raw) {
+  const empty = { createdAtMs: 0, forkedFromConversationId: "" };
+  if (!raw) return empty;
+  let buf;
+  if (Buffer.isBuffer(raw)) buf = raw;
+  else if (raw instanceof Uint8Array) buf = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+  else return empty;
+  if (buf.length === 0) return empty;
+
+  let createdAtMs = 0;
+  let forkedFromConversationId = "";
+  let i = 0;
+  while (i < buf.length) {
+    const tag = readProtoVarint(buf, i);
+    if (!tag || tag.val === 0n) break;
+    i = tag.next;
+    const fieldNum = Number(tag.val >> 3n);
+    const wireType = Number(tag.val & 7n);
+    if (wireType === 0) {
+      const v = readProtoVarint(buf, i);
+      if (!v) break;
+      i = v.next;
+    } else if (wireType === 2) {
+      const l = readProtoVarint(buf, i);
+      if (!l) break;
+      const len = Number(l.val);
+      if (!Number.isSafeInteger(len) || len < 0 || l.next + len > buf.length) break;
+      const slice = buf.subarray(l.next, l.next + len);
+      i = l.next + len;
+      if (fieldNum === 7 && !createdAtMs) {
+        createdAtMs = parseProtoTimestampMs(slice);
+      } else if (fieldNum === 24 && !forkedFromConversationId && len > 0 && len <= 128) {
+        const candidate = slice.toString("utf8").trim();
+        if (isSafeConversationId(candidate)) {
+          forkedFromConversationId = candidate;
+        }
+      }
+    } else if (wireType === 1) {
+      if (i + 8 > buf.length) break;
+      i += 8;
+    } else if (wireType === 5) {
+      if (i + 4 > buf.length) break;
+      i += 4;
+    } else {
+      break;
+    }
+  }
+  return { createdAtMs, forkedFromConversationId };
+}
+
+function readPbtxtAnnotation(root, convId) {
+  const empty = { title: "", lastUserViewAtMs: 0 };
+  if (!isSafeConversationId(convId)) return empty;
+  try {
+    const annDir = path.join(root, "annotations");
+    const pbPath = path.join(annDir, `${convId}.pbtxt`);
+    const stamp = getFileStamp(pbPath);
+    if (!stamp || !isPathInsideDir(annDir, pbPath)) return empty;
+    const cacheKey = `${pbPath}|${stamp}`;
+    const cached = pbtxtAnnCache.get(cacheKey);
+    if (cached) return { ...cached };
+    const text = fs.readFileSync(pbPath, "utf8").slice(0, 4096);
+    const titleMatch = /title\s*:\s*"((?:\\.|[^"\\])*)"/.exec(text);
+    const title = titleMatch ? decodePbtxtString(titleMatch[1]).trim() : "";
+    let lastUserViewAtMs = 0;
+    const viewMatch = /last_user_view_time\s*:\s*\{([^}]*)\}/.exec(text);
+    if (viewMatch) {
+      const secMatch = /seconds\s*:\s*(\d+)/.exec(viewMatch[1]);
+      const nanoMatch = /nanos\s*:\s*(\d+)/.exec(viewMatch[1]);
+      const sec = secMatch ? Number(secMatch[1]) : 0;
+      const nanos = nanoMatch ? Number(nanoMatch[1]) : 0;
+      if (Number.isFinite(sec) && sec > 0) {
+        lastUserViewAtMs = sec * 1000 + (Number.isFinite(nanos) && nanos > 0 ? Math.floor(nanos / 1e6) : 0);
+      }
+    }
+    const res = { title, lastUserViewAtMs };
+    pbtxtAnnCache.set(cacheKey, res);
+    return { ...res };
+  } catch {
+    return empty;
+  }
+}
+
+function readPbtxtTitle(root, convId) {
+  return readPbtxtAnnotation(root, convId).title;
+}
+
+export function getAnnotationStampForEnv(convId, env = process.env) {
+  const id = String(convId || "").trim();
+  if (!isSafeConversationId(id)) return "";
+  const root = resolveAntigravityRoot(env);
+  return getFileStamp(path.join(root, "annotations", `${id}.pbtxt`));
+}
 
 export function getSummariesDbStamp(root) {
   if (!root) return "";
@@ -278,8 +414,11 @@ export function readConversationMeta(convId, { env = process.env, dataDir = null
     status: "",
     isSubagent: false,
     parentConversationId: "",
+    forkedFromConversationId: "",
+    createdAtMs: 0,
     nestingDepth: 0,
     lastUserInputAtMs: 0,
+    lastUserViewAtMs: 0,
     foundInSummaries: false,
     verifiedMain: false
   };
@@ -306,7 +445,8 @@ export function readConversationMeta(convId, { env = process.env, dataDir = null
         cols.has("agent_name") ? "agent_name" : "'' AS agent_name",
         cols.has("parent_conversation_id") ? "parent_conversation_id" : "'' AS parent_conversation_id",
         cols.has("nesting_depth") ? "nesting_depth" : "0 AS nesting_depth",
-        cols.has("last_user_input_time") ? "last_user_input_time" : "'' AS last_user_input_time"
+        cols.has("last_user_input_time") ? "last_user_input_time" : "'' AS last_user_input_time",
+        cols.has("raw_summary") ? "raw_summary" : "NULL AS raw_summary"
       ].join(", ");
       const row = db.prepare(`SELECT ${sel} FROM conversation_summaries WHERE conversation_id = ? LIMIT 1`).get(id);
       if (row) {
@@ -319,6 +459,13 @@ export function readConversationMeta(convId, { env = process.env, dataDir = null
         out.parentConversationId = String(row.parent_conversation_id || "").trim();
         out.nestingDepth = Number(row.nesting_depth || 0);
         out.lastUserInputAtMs = parseSqlDateMs(String(row.last_user_input_time || ""));
+        if (row.raw_summary) {
+          const forkMeta = parseRawSummaryForkMeta(row.raw_summary);
+          out.createdAtMs = forkMeta.createdAtMs;
+          if (forkMeta.forkedFromConversationId && forkMeta.forkedFromConversationId !== id) {
+            out.forkedFromConversationId = forkMeta.forkedFromConversationId;
+          }
+        }
         if (out.parentConversationId || out.nestingDepth > 0 || agentName) {
           out.isSubagent = true;
         }
@@ -342,8 +489,14 @@ export function readConversationMeta(convId, { env = process.env, dataDir = null
     }
   }
 
-  if (!out.title && pbStamp) {
-    out.title = readPbtxtTitle(root, id);
+  if (pbStamp) {
+    const ann = readPbtxtAnnotation(root, id);
+    if (!out.title && ann.title) {
+      out.title = ann.title;
+    }
+    if (ann.lastUserViewAtMs > 0) {
+      out.lastUserViewAtMs = ann.lastUserViewAtMs;
+    }
   }
 
   let headHasHumanInput = false;
@@ -423,12 +576,34 @@ export function listRecentMainConversations({ limit = 6, env = process.env, data
   const root = resolveAntigravityRoot(env);
   const brainDir = path.join(root, "brain");
   const maxItems = Math.max(1, Math.min(20, Number(limit) || 6));
+  const poolLimit = Math.min(24, Math.max(maxItems * 3, 12));
   const dbStamp = getSummariesDbStamp(root);
   const brainStamp = getFileStamp(brainDir);
+
+  const enrichAndRank = (pool) => {
+    const enriched = pool.map((item) => {
+      const ann = readPbtxtAnnotation(root, item.conversationId);
+      const title = item.title || ann.title || "";
+      const lastUserViewAtMs = Math.max(Number(item.lastUserViewAtMs || 0), ann.lastUserViewAtMs || 0);
+      return {
+        ...item,
+        title,
+        lastUserViewAtMs
+      };
+    });
+    enriched.sort((a, b) => {
+      const aActivity = Math.max(a.lastUserInputAtMs || 0, a.lastUserViewAtMs || 0);
+      const bActivity = Math.max(b.lastUserInputAtMs || 0, b.lastUserViewAtMs || 0);
+      if (bActivity !== aActivity) return bActivity - aActivity;
+      return (b.lastModifiedAtMs || 0) - (a.lastModifiedAtMs || 0);
+    });
+    return enriched.slice(0, maxItems);
+  };
+
   if (dbStamp) {
-    const cacheKey = `${root}|${maxItems}|${dbStamp}|${brainStamp}`;
+    const cacheKey = `${root}|${poolLimit}|${dbStamp}|${brainStamp}`;
     const cached = recentMainCache.get(cacheKey);
-    if (cached) return cached.slice();
+    if (cached) return enrichAndRank(cached);
   }
 
   const items = [];
@@ -457,7 +632,7 @@ export function listRecentMainConversations({ limit = 6, env = process.env, data
       const orderSql = orderParts.length > 0 ? `ORDER BY ${orderParts.join(", ")}` : "";
       const rows = db
         .prepare(`SELECT ${sel} FROM conversation_summaries WHERE ${whereParts.join(" AND ")} ${orderSql} LIMIT ?`)
-        .all(maxItems * 4);
+        .all(poolLimit * 2);
       for (const row of rows) {
         const id = String(row.conversation_id || "").trim();
         if (!isSafeConversationId(id) || seen.has(id)) continue;
@@ -467,8 +642,7 @@ export function listRecentMainConversations({ limit = 6, env = process.env, data
         if (head.isSubagent) continue;
         seen.add(id);
         const wsPath = decodeWorkspaceUri(String(row.workspace_uris || ""));
-        let title = String(row.title || "").trim();
-        if (!title) title = readPbtxtTitle(root, id);
+        const title = String(row.title || "").trim();
         items.push({
           conversationId: id,
           title,
@@ -476,10 +650,11 @@ export function listRecentMainConversations({ limit = 6, env = process.env, data
           workspaceName: wsPath ? path.basename(wsPath) : "",
           status: String(row.status || ""),
           lastUserInputAtMs: parseSqlDateMs(String(row.last_user_input_time || "")),
+          lastUserViewAtMs: 0,
           lastModifiedAtMs: parseSqlDateMs(String(row.last_modified_time || "")),
           transcriptPath: tPath
         });
-        if (items.length >= maxItems) break;
+        if (items.length >= poolLimit) break;
       }
     } catch {
     } finally {
@@ -491,9 +666,9 @@ export function listRecentMainConversations({ limit = 6, env = process.env, data
 
   if (items.length > 0) {
     if (dbStamp) {
-      recentMainCache.set(`${root}|${maxItems}|${dbStamp}|${brainStamp}`, items);
+      recentMainCache.set(`${root}|${poolLimit}|${dbStamp}|${brainStamp}`, items);
     }
-    return items.slice();
+    return enrichAndRank(items);
   }
 
   // Fallback when conversation_summaries.db is absent (e.g., isolated sandboxes)
@@ -509,19 +684,26 @@ export function listRecentMainConversations({ limit = 6, env = process.env, data
         const st = fs.statSync(tPath);
         const head = detectSubagentFromTranscriptHead(tPath, { env, dataDir });
         if (head.isSubagent) continue;
+        const ann = readPbtxtAnnotation(root, ent.name);
         scanned.push({
           conversationId: ent.name,
-          title: readPbtxtTitle(root, ent.name),
+          title: ann.title,
           workspacePath: "",
           workspaceName: "",
           status: "",
           lastUserInputAtMs: 0,
+          lastUserViewAtMs: ann.lastUserViewAtMs,
           lastModifiedAtMs: st.mtimeMs,
           transcriptPath: tPath
         });
       } catch {}
     }
   } catch {}
-  scanned.sort((a, b) => b.lastModifiedAtMs - a.lastModifiedAtMs);
+  scanned.sort((a, b) => {
+    const aActivity = Math.max(a.lastUserInputAtMs || 0, a.lastUserViewAtMs || 0);
+    const bActivity = Math.max(b.lastUserInputAtMs || 0, b.lastUserViewAtMs || 0);
+    if (bActivity !== aActivity) return bActivity - aActivity;
+    return b.lastModifiedAtMs - a.lastModifiedAtMs;
+  });
   return scanned.slice(0, maxItems);
 }
