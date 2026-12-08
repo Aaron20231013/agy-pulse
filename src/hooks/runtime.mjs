@@ -137,11 +137,12 @@ export function resolveHookContext(payload = {}) {
   if (!cwd) cwd = process.cwd();
 
   const toolName = String(p.tool_name || p.toolName || tc?.name || p.tool_call?.name || "").trim();
+  const tcArguments = tc?.["arguments"];
   const toolInput =
     (p.tool_input && typeof p.tool_input === "object" && p.tool_input) ||
     (p.toolInput && typeof p.toolInput === "object" && p.toolInput) ||
     (tc?.args && typeof tc.args === "object" && tc.args) ||
-    (tc?.arguments && typeof tc.arguments === "object" && tc.arguments) ||
+    (tcArguments && typeof tcArguments === "object" && tcArguments) ||
     {};
   const toolResponse =
     p.tool_response ??

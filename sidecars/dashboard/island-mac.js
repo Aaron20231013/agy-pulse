@@ -219,7 +219,7 @@ function isIslandMacProcess(pid) {
     var pipe = $.NSPipe.pipe;
     var errPipe = $.NSPipe.pipe;
     task.launchPath = $("/bin/ps");
-    task.arguments = $(["-p", String(pid), "-o", "args="]);
+    task.setArguments($(["-p", String(pid), "-o", "args="]));
     task.standardOutput = pipe;
     task.standardError = errPipe;
     task.launch;
@@ -246,7 +246,7 @@ if (prevLock && prevLock.pid && prevLock.pid !== myPid && isPidAlive(prevLock.pi
     } else {
       var killTask = $.NSTask.alloc.init;
       killTask.launchPath = $("/bin/kill");
-      killTask.arguments = $(["-TERM", String(prevLock.pid)]);
+      killTask.setArguments($(["-TERM", String(prevLock.pid)]));
       killTask.launch;
       killTask.waitUntilExit;
     }

@@ -192,7 +192,7 @@ async function handleRequest(msg, emit = writeMessage) {
 
   if (method === "tools/call") {
     const name = params?.name;
-    const toolArgs = params?.arguments || {};
+    const toolArgs = params?.["arguments"] || {};
     const t0 = Date.now();
     const cfg = getEffectiveConfig();
     const attr = resolveActiveSessionAttribution(toolArgs);
