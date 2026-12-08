@@ -1,15 +1,17 @@
 #!/usr/bin/env node
+import fs from "node:fs";
 import path from "node:path";
 import { findTranscriptForConversation } from "../core/cache-analyzer.mjs";
 import { logDiag, logDiagError } from "../core/diag-log.mjs";
 import { StateStore } from "../core/state-db.mjs";
 import { readConversationMeta } from "../core/summary-meta.mjs";
+import { APP_VERSION, APP_VERSION_LABEL } from "../core/version.mjs";
 import { executeApplyEdits } from "./apply-edits.mjs";
 import { executeBatchSearch } from "./batch-search.mjs";
 import { executeReadSlices } from "./read-slices.mjs";
 import { executeRunChecks } from "./run-checks.mjs";
 
-const SERVER_INFO = { name: "agy-pulse", version: "0.1.0" };
+const SERVER_INFO = { name: "agy-pulse", version: APP_VERSION };
 
 const TOOLS = [
   {
@@ -176,13 +178,27 @@ function getSessionMeta(sid) {
 function extractPathHintFromToolArgs(toolArgs = {}) {
   if (!toolArgs || typeof toolArgs !== "object") return "";
   const direct = [toolArgs.cwd, toolArgs.verifyCwd];
+  if (toolArgs.verify && typeof toolArgs.verify === "object" && toolArgs.verify.cwd) {
+    direct.push(toolArgs.verify.cwd);
+  }
   if (Array.isArray(toolArgs.commands)) {
     for (const c of toolArgs.commands) {
       if (c?.cwd) direct.push(c.cwd);
     }
   }
   for (const d of direct) {
-    if (typeof d === "string" && d.trim()) return d.trim();
+    if (typeof d === "string" && d.trim() && path.isAbsolute(d.trim())) return d.trim();
+  }
+  if (Array.isArray(toolArgs.queries)) {
+    for (const q of toolArgs.queries) {
+      if (typeof q?.path === "string" && q.path.trim() && path.isAbsolute(q.path.trim())) {
+        const qp = q.path.trim();
+        try {
+          if (fs.statSync(qp).isDirectory()) return qp;
+        } catch {}
+        return path.dirname(qp);
+      }
+    }
   }
   const fileCandidates = [];
   if (Array.isArray(toolArgs.edits)) {
@@ -203,14 +219,9 @@ function extractPathHintFromToolArgs(toolArgs = {}) {
   if (Array.isArray(toolArgs.lineRanges)) {
     for (const lr of toolArgs.lineRanges) {
       if (typeof lr === "string") {
-        const stripped = lr.replace(/:[^\\/]+$/, "").trim();
+        const stripped = lr.replace(/:(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)$/, "").trim();
         if (path.isAbsolute(stripped)) fileCandidates.push(stripped);
       }
-    }
-  }
-  if (Array.isArray(toolArgs.queries)) {
-    for (const q of toolArgs.queries) {
-      if (typeof q?.path === "string" && path.isAbsolute(q.path.trim())) fileCandidates.push(q.path.trim());
     }
   }
   if (fileCandidates.length > 0) {
@@ -219,7 +230,7 @@ function extractPathHintFromToolArgs(toolArgs = {}) {
   return "";
 }
 
-function getActiveSessionId(toolArgs = {}) {
+function resolveActiveSessionAttribution(toolArgs = {}) {
   try {
     const s = getStore();
     const rawLast = String(s.getMeta("last_active_conv", "") || "").trim();
@@ -235,11 +246,11 @@ function getActiveSessionId(toolArgs = {}) {
         preferredSessionId: preferred,
         isExcluded: (sid) => Boolean(getSessionMeta(sid)?.isSubagent)
       });
-      if (matched) return matched;
+      if (matched) return { sessionId: matched, source: "cwd_match", hintCwd };
     }
-    return preferred;
+    return { sessionId: preferred, source: preferred ? "preferred" : "none", hintCwd };
   } catch {
-    return "";
+    return { sessionId: "", source: "error", hintCwd: "" };
   }
 }
 
@@ -247,7 +258,7 @@ function recordToolSavings(toolName, res, cwd, activeConv = "") {
   if (!res) return;
   try {
     const s = getStore();
-    const sid = activeConv || s.getMeta("last_active_conv", "") || "mcp";
+    const sid = activeConv || "mcp";
     if (toolName === "read_slices" && Array.isArray(res.fileItems) && res.fileItems.length > 0) {
       for (const item of res.fileItems) {
         s.recordFileReadSaving({
@@ -276,7 +287,7 @@ function recordToolSavings(toolName, res, cwd, activeConv = "") {
   }
 }
 
-async function handleRequest(msg) {
+async function handleRequest(msg, emit = writeMessage) {
   const { id, method, params } = msg || {};
   if (!method) return;
 
@@ -286,7 +297,7 @@ async function handleRequest(msg) {
 
   if (method === "initialize") {
     const proto = params?.protocolVersion || "2024-11-05";
-    writeMessage({
+    emit({
       jsonrpc: "2.0",
       id,
       result: {
@@ -299,12 +310,12 @@ async function handleRequest(msg) {
   }
 
   if (method === "ping") {
-    writeMessage({ jsonrpc: "2.0", id, result: {} });
+    emit({ jsonrpc: "2.0", id, result: {} });
     return;
   }
 
   if (method === "tools/list") {
-    writeMessage({ jsonrpc: "2.0", id, result: { tools: TOOLS } });
+    emit({ jsonrpc: "2.0", id, result: { tools: TOOLS } });
     return;
   }
 
@@ -312,7 +323,8 @@ async function handleRequest(msg) {
     const name = params?.name;
     const toolArgs = params?.arguments || {};
     const t0 = Date.now();
-    const activeConv = getActiveSessionId(toolArgs);
+    const attr = resolveActiveSessionAttribution(toolArgs);
+    const activeConv = attr.sessionId;
     try {
       let res;
       if (name === "batch_search") {
@@ -322,12 +334,12 @@ async function handleRequest(msg) {
         res = await executeReadSlices(toolArgs, { store: getStore() });
         recordToolSavings("read_slices", res, toolArgs.cwd, activeConv);
       } else if (name === "apply_edits") {
-        res = await executeApplyEdits(toolArgs, { store: getStore() });
+        res = await executeApplyEdits(toolArgs, { store: getStore(), sessionId: activeConv });
       } else if (name === "run_checks") {
         res = await executeRunChecks(toolArgs);
         recordToolSavings("run_checks", res, toolArgs.cwd, activeConv);
       } else {
-        writeMessage({
+        emit({
           jsonrpc: "2.0",
           id,
           error: { code: -32601, message: `Unknown tool: ${name}` }
@@ -338,13 +350,15 @@ async function handleRequest(msg) {
       logDiag("mcp", "tool_call", {
         tool: name,
         sessionId: activeConv || "",
+        attribution: attr.source,
+        hintDir: attr.hintCwd ? path.basename(attr.hintCwd) : "",
         durationMs: Date.now() - t0,
         isError: Boolean(res?.isError),
         rawBytes: Number(res?.rawBytes || 0),
         returnedBytes: Number(res?.returnedBytes || Buffer.byteLength(String(res?.text || ""), "utf8"))
       });
 
-      writeMessage({
+      emit({
         jsonrpc: "2.0",
         id,
         result: {
@@ -353,8 +367,8 @@ async function handleRequest(msg) {
         }
       });
     } catch (err) {
-      logDiagError("mcp", "tool_error", err, { tool: name });
-      writeMessage({
+      logDiagError("mcp", "tool_error", err, { tool: name, sessionId: activeConv || "" });
+      emit({
         jsonrpc: "2.0",
         id,
         result: {
@@ -367,7 +381,7 @@ async function handleRequest(msg) {
   }
 
   if (id !== undefined) {
-    writeMessage({
+    emit({
       jsonrpc: "2.0",
       id,
       error: { code: -32601, message: `Method not found: ${method}` }
@@ -396,7 +410,26 @@ function dispatchMessage(rawText) {
     return;
   }
   inFlight += 1;
-  handleRequest(parsed)
+  const run = async () => {
+    if (Array.isArray(parsed)) {
+      if (parsed.length === 0) {
+        writeMessage({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } });
+        return;
+      }
+      const batchResponses = [];
+      for (const item of parsed) {
+        if (item && typeof item === "object") {
+          await handleRequest(item, (resp) => batchResponses.push(resp));
+        } else {
+          batchResponses.push({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } });
+        }
+      }
+      if (batchResponses.length > 0) writeMessage(batchResponses);
+      return;
+    }
+    await handleRequest(parsed, writeMessage);
+  };
+  run()
     .catch((err) => logDiagError("mcp", "handle_err", err))
     .finally(() => {
       inFlight -= 1;
@@ -416,10 +449,15 @@ function drainBuffer() {
 
     if (rxBuf[0] !== 0x7b && rxBuf[0] !== 0x5b) {
       // Header-framed LSP/MCP message (Content-Length / Content-Type in any order)
-      let headerEnd = rxBuf.indexOf("\r\n\r\n");
+      const crlfEnd = rxBuf.indexOf("\r\n\r\n");
+      const lfEnd = rxBuf.indexOf("\n\n");
+      let headerEnd = -1;
       let sepLen = 4;
-      if (headerEnd === -1) {
-        headerEnd = rxBuf.indexOf("\n\n");
+      if (crlfEnd !== -1 && (lfEnd === -1 || crlfEnd <= lfEnd)) {
+        headerEnd = crlfEnd;
+        sepLen = 4;
+      } else if (lfEnd !== -1) {
+        headerEnd = lfEnd;
         sepLen = 2;
       }
       if (headerEnd === -1) {
@@ -456,7 +494,7 @@ function drainBuffer() {
   }
 }
 
-logDiag("mcp", "start", { version: SERVER_INFO.version });
+logDiag("mcp", "start", { version: APP_VERSION, versionLabel: APP_VERSION_LABEL });
 
 process.stdin.on("data", (chunk) => {
   if (rxBuf.length + chunk.length > MAX_RX_BYTES) {

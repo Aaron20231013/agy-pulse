@@ -20,11 +20,13 @@ import { buildOutline } from "../src/core/outline.mjs";
 import { computeTurnCostUsd, refreshRemotePricingCache, resolveModelPricing } from "../src/core/pricing.mjs";
 import { clipUtf8, detectSensitiveFile, isSafeConversationId, redactSecrets } from "../src/core/security.mjs";
 import { getDatabaseSync, normalizePathKey, StateStore } from "../src/core/state-db.mjs";
-import { readConversationMeta } from "../src/core/summary-meta.mjs";
+import { detectSubagentFromTranscriptHead, readConversationMeta } from "../src/core/summary-meta.mjs";
 import { buildCompactUnifiedDiff } from "../src/core/text-diff.mjs";
+import { APP_VERSION, APP_VERSION_LABEL, formatVersionLabel } from "../src/core/version.mjs";
 import { executeApplyEdits } from "../src/mcp/apply-edits.mjs";
 import { executeBatchSearch } from "../src/mcp/batch-search.mjs";
 import { executeRunChecks } from "../src/mcp/run-checks.mjs";
+import { IslandLauncher } from "../sidecars/dashboard/island-launcher.mjs";
 import { createDashboardController } from "../sidecars/dashboard/server.mjs";
 import { installPlugin, runDoctor, uninstallPlugin } from "../src/cli/install.mjs";
 
@@ -1315,13 +1317,20 @@ test("audit regressions: security, pricing null/SSRF, idle-guard subagent safety
     const emptyModelSummary = stUnlock.getSavingsSummary("conv-empty-model");
     assert.equal(Object.prototype.hasOwnProperty.call(emptyModelSummary.lifetime.byModel, ""), false);
     assert.ok(emptyModelSummary.lifetime.byModel.unknown);
-    // WAL autocheckpoint tightened to 200 pages and unchanged session meta skips redundant writes
+    // WAL autocheckpoint tightened to 200 pages and unchanged session meta skips redundant writes within 24h,
+    // while refreshing stale (>24h) timestamps so 7-day pruneStale does not drop active long sessions
     assert.equal(stUnlock.db.prepare("PRAGMA wal_autocheckpoint").get().wal_autocheckpoint, 200);
     stUnlock.setSessionModel("conv-dedup-meta", "gemini-4-neon");
-    const m1 = stUnlock.getTimedMeta("model:conv-dedup-meta");
+    const backdatedRecent = Date.now() - 60_000;
+    stUnlock.db.prepare("UPDATE meta SET updated_at_ms = ? WHERE key = ?").run(backdatedRecent, "model:conv-dedup-meta");
     stUnlock.setSessionModel("conv-dedup-meta", "gemini-4-neon");
     const m2 = stUnlock.getTimedMeta("model:conv-dedup-meta");
-    assert.equal(m1.updatedAtMs, m2.updatedAtMs);
+    assert.equal(m2.updatedAtMs, backdatedRecent);
+    const backdatedStale = Date.now() - 25 * 3600 * 1000;
+    stUnlock.db.prepare("UPDATE meta SET updated_at_ms = ? WHERE key = ?").run(backdatedStale, "model:conv-dedup-meta");
+    stUnlock.setSessionModel("conv-dedup-meta", "gemini-4-neon");
+    const m3 = stUnlock.getTimedMeta("model:conv-dedup-meta");
+    assert.ok(m3.updatedAtMs > backdatedStale + 1000);
     stUnlock.close();
 
     // 6. batch_search blocks --no-index and hides .env under sensitiveFileGuard=deny
@@ -1574,6 +1583,338 @@ test("regressions: full-prefix large-delta non-bust, subagent island isolation, 
     );
     assert.equal(blindLarge.hookSpecificOutput?.permissionDecision, "deny");
     assert.match(blindLarge.hookSpecificOutput.permissionDecisionReason, /<= 400 lines/);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("v1.2 regressions: version sync, mac lock & selfDismiss race, pricing cooldown, batch_search fallback, subagent recovery, and nested cwd attribution", async () => {
+  const sb = makeSandbox("agy-pulse-v12-");
+  try {
+    // 1. Single-source version sync across package.json, plugin.json, version.mjs, UI, MCP, sidecar, and diag log
+    const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"));
+    const plugin = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "plugin.json"), "utf8"));
+    assert.equal(pkg.version, "1.2.0");
+    assert.equal(plugin.version, pkg.version);
+    assert.equal(APP_VERSION, "1.2.0");
+    assert.equal(APP_VERSION_LABEL, "v1.2");
+    assert.equal(formatVersionLabel("1.2.3"), "v1.2.3");
+    assert.equal(formatVersionLabel("1.2.0-rc.1"), "v1.2.0-rc.1");
+
+    const indexHtml = fs.readFileSync(path.join(REPO_ROOT, "sidecars/dashboard/ui/index.html"), "utf8");
+    const appJs = fs.readFileSync(path.join(REPO_ROOT, "sidecars/dashboard/ui/app.js"), "utf8");
+    assert.match(indexHtml, /id="pop-version"[^>]*>v1\.2</);
+    assert.match(appJs, /getElementById\("pop-version"\)/);
+    assert.match(appJs, /x\.bustCause/);
+
+    const winPs1 = fs.readFileSync(path.join(REPO_ROOT, "sidecars/dashboard/island-win.ps1"), "utf8");
+    assert.match(winPs1, /Get-Content \$cfgPath -Raw -Encoding UTF8/);
+    assert.match(winPs1, /Get-Content \$posPath -Raw -Encoding UTF8/);
+
+    // 2. macOS lock cleanup refuses expectedPid=0, corrupted JSON, or PID mismatch
+    if (process.platform === "darwin") {
+      const lockPath = path.join(sb.dataDir, "island-mac.lock");
+      const launcher = new IslandLauncher({ dataDir: sb.dataDir, env: sb.env });
+      fs.writeFileSync(lockPath, JSON.stringify({ pid: 424242 }), "utf8");
+      launcher._cleanMacLock(0);
+      assert.equal(fs.existsSync(lockPath), true, "expectedPid=0 must never remove active lock");
+      launcher._cleanMacLock(111111);
+      assert.equal(fs.existsSync(lockPath), true, "mismatched PID must not remove lock");
+      fs.writeFileSync(lockPath, "{broken-json", "utf8");
+      launcher._cleanMacLock(424242);
+      assert.equal(fs.existsSync(lockPath), true, "corrupted JSON lock must not be blindly unlinked");
+      fs.writeFileSync(lockPath, JSON.stringify({ pid: 424242 }), "utf8");
+      launcher._cleanMacLock(424242);
+      assert.equal(fs.existsSync(lockPath), false, "matching PID must remove lock");
+    }
+
+    // 3. selfDismiss 300ms timer must be cancelled on rapid relaunch so the new island is not killed
+    let fakePid = 1001;
+    let stopCalls = 0;
+    const mockLauncher = {
+      supported: true,
+      platform: process.platform,
+      dismissed: false,
+      child: { pid: fakePid },
+      isRunning() { return Boolean(this.child); },
+      launch() {
+        fakePid += 1;
+        this.dismissed = false;
+        this.child = { pid: fakePid };
+        return { ok: true, pid: fakePid };
+      },
+      stop({ markDismissed = false } = {}) {
+        stopCalls += 1;
+        if (markDismissed) this.dismissed = true;
+        this.child = null;
+        return { ok: true };
+      }
+    };
+    const ctrl = createDashboardController({ dataDir: sb.dataDir, env: sb.env, islandLauncher: mockLauncher });
+    try {
+      const emptyStatus = ctrl.getStatus({});
+      assert.equal(emptyStatus.version, APP_VERSION);
+      assert.equal(emptyStatus.versionLabel, APP_VERSION_LABEL);
+      assert.equal(emptyStatus.hasCacheSample, false);
+
+      await ctrl.startBridgeServer(0);
+      ctrl.handleIslandAction({ action: "dismiss", selfDismiss: true });
+      await new Promise((r) => setTimeout(r, 40));
+      ctrl.handleIslandAction({ action: "launch" });
+      await new Promise((r) => setTimeout(r, 340));
+      assert.equal(stopCalls, 0, "stale selfDismiss timer must not kill relaunched island");
+      assert.equal(mockLauncher.child?.pid, 1002);
+
+      // Explicit subagent reqConv must not overwrite island_panel_conv
+      const baseMs = Date.now() - 120_000;
+      writeFakeTranscript(sb.agyDir, "conv-main-pin", [
+        { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(baseMs).toISOString(), content: "main" },
+        { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(baseMs + 1000).toISOString(), model: "gemini-4-neon", input_tokens: 10000, cache_read_tokens: 0, output_tokens: 100 }
+      ]);
+      // Long (>18KB) first-line SYSTEM_MESSAGE subagent transcript to verify >4KB/16KB fallback detection
+      const hugeSubPrompt = "x".repeat(20_000);
+      const subPath = writeFakeTranscript(sb.agyDir, "conv-sub-huge", [
+        { step_index: 1, source: "SYSTEM", type: "SYSTEM_MESSAGE", created_at: new Date(baseMs + 2000).toISOString(), content: `[Message] sender=conv-main-pin recipient=conv-sub-huge ${hugeSubPrompt}` },
+        { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(baseMs + 3000).toISOString(), model: "gemini-4-neon", input_tokens: 8000, cache_read_tokens: 0, output_tokens: 50 }
+      ]);
+      const headDet = detectSubagentFromTranscriptHead(subPath);
+      assert.equal(headDet.isSubagent, true);
+      assert.equal(headDet.parentConversationId, "conv-main-pin");
+
+      const pinMain = ctrl.getStatus({ conversationId: "conv-main-pin", focused: true, visible: true, signalAtMs: baseMs + 5000 });
+      assert.equal(pinMain.versionLabel, "v1.2");
+      ctrl.getStatus({ conversationId: "conv-sub-huge", focused: true, visible: true, signalAtMs: baseMs + 9000 });
+      assert.equal(ctrl.store.getMeta("island_panel_conv"), "conv-main-pin");
+    } finally {
+      await ctrl.close();
+    }
+
+    // 4. Pricing SSRF ::/96 block + offline/invalid URL enters cooldown (no cache bust storm) + null input_cost skipped
+    const badRes = await refreshRemotePricingCache({ dataDir: sb.dataDir, env: sb.env, pricingUrl: "https://[::127.0.0.1]/prices.json" });
+    assert.equal(badRes.ok, false);
+    assert.equal(badRes.error, "invalid_pricing_url");
+    const cooled = resolveModelPricing("unknown-brand-new-model-v9", {
+      dataDir: sb.dataDir,
+      env: sb.env,
+      allowRemoteFetch: true,
+      config: { pricingUrl: "https://[::127.0.0.1]/prices.json" }
+    });
+    assert.equal(cooled.remoteFetchPending, false, "rejected pricingUrl must enter fail cooldown");
+
+    const nullPriceSrv = http.createServer((req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          "gemini-99-null-in": { input_cost_per_token: null, output_cost_per_token: 0.00001 },
+          "gemini-99-valid": { input_cost_per_token: 0.000002, output_cost_per_token: 0.000008 }
+        })
+      );
+    });
+    await new Promise((r) => nullPriceSrv.listen(0, "127.0.0.1", r));
+    const nullPricePort = nullPriceSrv.address().port;
+    const priceDir2 = path.join(sb.root, "price-null");
+    try {
+      const rNull = await refreshRemotePricingCache({
+        dataDir: priceDir2,
+        env: sb.env,
+        pricingUrl: `http://127.0.0.1:${nullPricePort}/prices.json`
+      });
+      assert.equal(rNull.ok, true);
+      assert.equal(rNull.count, 1);
+      const skipped = resolveModelPricing("gemini-99-null-in", { dataDir: priceDir2, env: sb.env, allowRemoteFetch: false });
+      assert.equal(skipped.source, "fallback");
+      const valid = resolveModelPricing("gemini-99-valid", { dataDir: priceDir2, env: sb.env, allowRemoteFetch: false });
+      assert.equal(valid.source, "remote_cache");
+      assert.equal(valid.pricing.in, 2);
+    } finally {
+      await new Promise((r) => nullPriceSrv.close(r));
+    }
+
+    // 5. Post-compaction first turn prefixReuseRate must use its own hitRate, not pre-compaction totalInput
+    const tCompactBase = Date.now() - 60_000;
+    const compactPath = writeFakeTranscript(sb.agyDir, "conv-compact-reuse", [
+      { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(tCompactBase).toISOString(), model: "gemini-4-neon", input_tokens: 180000, cache_read_tokens: 0, output_tokens: 500 },
+      { step_index: 2, source: "SYSTEM", type: "CHECKPOINT", created_at: new Date(tCompactBase + 5000).toISOString(), content: "compacted" },
+      { step_index: 3, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(tCompactBase + 10000).toISOString(), model: "gemini-4-neon", input_tokens: 5000, cache_read_tokens: 20000, output_tokens: 200 }
+    ]);
+    const compactAnalysis = analyzeTranscriptCache(compactPath, { conversationId: "conv-compact-reuse", dataDir: sb.dataDir, env: sb.env });
+    const postCompactTurn = compactAnalysis.recentTurns.find((t) => t.stepIndex === 3);
+    assert.equal(postCompactTurn.afterCompaction, true);
+    assert.equal(postCompactTurn.hitRate, 0.8);
+    assert.equal(postCompactTurn.prefixReuseRate, 0.8);
+
+    // 6. batch_search Node fallback globs (**/* and {*.js,*.ts}), safe regex, git hardening, and sensitive context filter
+    const searchDir = path.join(sb.root, "search-proj");
+    fs.mkdirSync(path.join(searchDir, "sub"), { recursive: true });
+    fs.writeFileSync(path.join(searchDir, "root.js"), "export function alpha() { return 1; }\n", "utf8");
+    fs.writeFileSync(path.join(searchDir, "sub", "nested.ts"), "export function beta() { return 2; }\n", "utf8");
+    fs.writeFileSync(path.join(searchDir, "secrets.yaml"), "header: true\napi_key: supersecret999\nfooter: true\n", "utf8");
+
+    const prevSens = process.env.AGY_PULSE_SENSITIVE_FILE_GUARD;
+    process.env.AGY_PULSE_SENSITIVE_FILE_GUARD = "deny";
+    try {
+      const fb = await executeBatchSearch(
+        {
+          cwd: searchDir,
+          queries: [
+            { type: "glob", pattern: "**/*.js" },
+            { type: "glob", pattern: "{*.js,*.ts}" },
+            { type: "regex", pattern: "(?:export\\s+)?function\\s+\\w+" },
+            { type: "git", pattern: "branch --set-upstream-to=origin/main" },
+            { type: "git", pattern: "branch -df main" }
+          ]
+        },
+        { rgBin: "" }
+      );
+      assert.match(fb.text, /root\.js/);
+      assert.match(fb.text, /sub\/nested\.ts/);
+      assert.match(fb.text, /export function alpha/);
+      assert.doesNotMatch(fb.text, /Blocked unsafe\/complex regex/);
+      assert.equal((fb.text.match(/Blocked mutating git flag/g) || []).length, 2);
+
+      const rgCtx = await executeBatchSearch({
+        cwd: searchDir,
+        queries: [{ type: "text", pattern: "header", contextLines: 1 }]
+      });
+      assert.doesNotMatch(rgCtx.text, /supersecret999/);
+      assert.doesNotMatch(rgCtx.text, /secrets\.yaml/);
+    } finally {
+      if (prevSens === undefined) delete process.env.AGY_PULSE_SENSITIVE_FILE_GUARD;
+      else process.env.AGY_PULSE_SENSITIVE_FILE_GUARD = prevSens;
+    }
+
+    // 7. Nested workspace attribution picks more specific child workspace over preferred parent workspace
+    const monoRoot = path.join(sb.root, "mono");
+    const monoPkg = path.join(monoRoot, "pkg-a");
+    fs.mkdirSync(monoPkg, { recursive: true });
+    fs.writeFileSync(path.join(monoPkg, "index.js"), "export const pkgA = true;\n", "utf8");
+    const stNested = new StateStore({ dbPath: path.join(sb.dataDir, "pulse.db") });
+    try {
+      stNested.rememberSessionWorkspace("conv-mono-parent", monoRoot);
+      stNested.rememberSessionWorkspace("conv-mono-child", monoPkg);
+      stNested.setMeta("last_active_conv", "conv-mono-parent");
+      assert.equal(
+        stNested.findSessionForCwd(monoPkg, { preferredSessionId: "conv-mono-parent" }),
+        "conv-mono-child"
+      );
+      // Root directory '/' must be ignored by rememberSessionWorkspace
+      stNested.rememberSessionWorkspace("conv-root-bad", path.parse(monoRoot).root);
+      assert.equal(stNested.resolveSessionWorkspace("conv-root-bad"), "");
+    } finally {
+      stNested.close();
+    }
+
+    // 8. MCP JSON-RPC batch support + serverInfo v1.2.0 + directory queries[0].path attribution + ver in runtime.jsonl
+    const mcpBatch = spawnSync(process.execPath, [path.join(REPO_ROOT, "src/mcp/server.mjs")], {
+      input:
+        `${JSON.stringify([
+          { jsonrpc: "2.0", id: 10, method: "initialize", params: { protocolVersion: "2024-11-05" } },
+          { jsonrpc: "2.0", id: 11, method: "ping" }
+        ])}\n` +
+        `${JSON.stringify({
+          jsonrpc: "2.0",
+          id: 12,
+          method: "tools/call",
+          params: { name: "batch_search", arguments: { queries: [{ type: "text", path: monoPkg, pattern: "pkgA" }] } }
+        })}\n`,
+      encoding: "utf8",
+      env: sb.env,
+      timeout: 8000,
+      windowsHide: true
+    });
+    assert.equal(mcpBatch.status, 0);
+    const outLines = mcpBatch.stdout.trim().split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
+    assert.ok(Array.isArray(outLines[0]), "JSON-RPC batch request must return JSON array response");
+    assert.equal(outLines[0][0].result.serverInfo.version, "1.2.0");
+    assert.equal(outLines[0][1].id, 11);
+
+    const logLines = fs
+      .readFileSync(path.join(sb.dataDir, "logs", "runtime.jsonl"), "utf8")
+      .trim()
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((l) => JSON.parse(l));
+    const dirAttrLog = logLines.find((r) => r.comp === "mcp" && r.event === "tool_call" && r.tool === "batch_search");
+    assert.ok(dirAttrLog, "expected mcp tool_call log");
+    assert.equal(dirAttrLog.ver, "v1.2");
+    assert.equal(dirAttrLog.sessionId, "conv-mono-child");
+    assert.equal(dirAttrLog.attribution, "cwd_match");
+
+    // 9. Subagent pre-invocation pollution self-recovery
+    const nowRec = Date.now();
+    writeFakeTranscript(sb.agyDir, "conv-real-main", [
+      { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(nowRec - 5000).toISOString(), content: "main work" }
+    ]);
+    runHookScript("src/hooks/pre-invocation.mjs", { conversation_id: "conv-real-main", cwd: monoRoot }, sb.env);
+    // Brand-new subagent arrives before its transcript exists (pollutes last_active_conv)
+    runHookScript("src/hooks/pre-invocation.mjs", { conversation_id: "conv-late-sub", cwd: monoRoot }, sb.env);
+    // Subagent transcript is now flushed
+    writeFakeTranscript(sb.agyDir, "conv-late-sub", [
+      { step_index: 1, source: "SYSTEM", type: "SYSTEM_MESSAGE", created_at: new Date(nowRec - 2000).toISOString(), content: "[Message] sender=conv-real-main recipient=conv-late-sub run task" }
+    ]);
+    // Main session next tool-loop PreInvocation (no new user message) must immediately recover from polluted subagent
+    runHookScript("src/hooks/pre-invocation.mjs", { conversation_id: "conv-real-main", cwd: monoRoot }, sb.env);
+    const stRec = new StateStore({ dbPath: path.join(sb.dataDir, "pulse.db") });
+    try {
+      assert.equal(stRec.getMeta("last_active_conv"), "conv-real-main");
+      assert.equal(stRec.resolveSessionWorkspace("conv-late-sub"), "");
+    } finally {
+      stRec.close();
+    }
+
+    // 10. pbtxt Emoji surrogate pair preserved + apply_edits majority-LF preservation & store invalidation + post-tool verify text safety + cli-rules 45-line tail
+    const annoDir = path.join(sb.agyDir, "annotations");
+    fs.mkdirSync(annoDir, { recursive: true });
+    fs.writeFileSync(path.join(annoDir, "conv-emoji.pbtxt"), 'title: "🚀 发布检查"\n', "utf8");
+    const emojiMeta = readConversationMeta("conv-emoji", { env: sb.env });
+    assert.equal(emojiMeta.title, "🚀 发布检查");
+
+    const lfFile = path.join(sb.workDir, "mixed.js");
+    fs.writeFileSync(lfFile, "const a = 1;\nconst b = 2;\r\nconst c = 3;\nconst d = 4;\n", "utf8");
+    const stEdit = new StateStore({ dbPath: path.join(sb.dataDir, "pulse.db") });
+    try {
+      stEdit.upsertFileRead({ sessionId: "conv-real-main", absPath: lfFile, mtimeMs: 1, size: 50, isFull: true, startLine: 1, endLine: 4, turnSeq: 1 });
+      const edRes = await executeApplyEdits(
+        { cwd: sb.workDir, edits: [{ path: lfFile, hunks: [{ target: "const a = 1;", replacement: "const a = 2;" }] }] },
+        { store: stEdit, sessionId: "conv-real-main" }
+      );
+      assert.equal(edRes.isError, false);
+      const afterEdit = fs.readFileSync(lfFile, "utf8");
+      assert.equal(afterEdit.startsWith("const a = 2;\n"), true, "majority-LF file must not convert LF lines to CRLF");
+      assert.equal(stEdit.getFileRead("conv-real-main", lfFile), null, "apply_edits must invalidate cached file_read");
+    } finally {
+      stEdit.close();
+    }
+
+    // post-tool-use with apply_edits verify containing "0 failed" (string or MCP object) must invalidate, not unlock/drop snapshot
+    const stPost = new StateStore({ dbPath: path.join(sb.dataDir, "pulse.db") });
+    try {
+      stPost.upsertSnapshot({ sessionId: "conv-real-main", absPath: lfFile, mtimeMs: 1, fileSize: 50, sha256: "abc", content: "const a = 1;\n", fullReadSeq: 1 });
+    } finally {
+      stPost.close();
+    }
+    runHookScript(
+      "src/hooks/post-tool-use.mjs",
+      {
+        conversation_id: "conv-real-main",
+        cwd: sb.workDir,
+        tool_name: "apply_edits",
+        tool_input: { edits: [{ path: lfFile }] },
+        tool_response: { content: [{ type: "text", text: "edit mixed.js (1 change)\n\n--- Verify ---\n10 passed, 0 failed" }] }
+      },
+      sb.env
+    );
+    const stPostCheck = new StateStore({ dbPath: path.join(sb.dataDir, "pulse.db") });
+    try {
+      assert.ok(stPostCheck.getSnapshot("conv-real-main", lfFile), "verify '0 failed' must not clear snapshot");
+    } finally {
+      stPostCheck.close();
+    }
+
+    const lines45 = Array.from({ length: 45 }, (_, i) => `line-${i + 1}-${"x".repeat(70)}`).join("\n");
+    const compacted45 = compactCliOutput(lines45, { rule: "git-log", maxBytes: 3200 });
+    assert.equal(compacted45.compacted, true);
+    assert.match(compacted45.text, /line-45-/);
   } finally {
     sb.cleanup();
   }

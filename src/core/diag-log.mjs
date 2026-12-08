@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { getDataDir, getEffectiveConfig } from "./config.mjs";
 import { redactSecrets } from "./security.mjs";
+import { APP_VERSION_LABEL } from "./version.mjs";
 
 const SENSITIVE_KEY_RE = /(?:token|secret|password|passwd|csrf|auth|cookie|api[-_]?key|credential)/i;
 const MAX_STRING_CHARS = 240;
@@ -81,6 +82,7 @@ export function logDiag(comp, event, fields = {}, options = {}) {
 
     const record = {
       ts: new Date().toISOString(),
+      ver: APP_VERSION_LABEL,
       level: options.level || "info",
       comp: String(comp || "pulse"),
       event: String(event || "event"),
@@ -88,7 +90,7 @@ export function logDiag(comp, event, fields = {}, options = {}) {
     };
     if (fields && typeof fields === "object") {
       for (const [k, v] of Object.entries(fields)) {
-        if (k === "ts" || k === "level" || k === "comp" || k === "event" || k === "pid") continue;
+        if (k === "ts" || k === "ver" || k === "level" || k === "comp" || k === "event" || k === "pid") continue;
         if (SENSITIVE_KEY_RE.test(k)) continue;
         const sv = sanitizeValue(v, 0);
         if (sv !== undefined) record[k] = sv;

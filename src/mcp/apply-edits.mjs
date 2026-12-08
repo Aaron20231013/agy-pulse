@@ -1,11 +1,24 @@
 import fs from "node:fs";
 import path from "node:path";
 import { getEffectiveConfig } from "../core/config.mjs";
+import { logDiag, logDiagError } from "../core/diag-log.mjs";
 import { detectSensitiveFile, normalizeUserPath } from "../core/security.mjs";
 import { executeRunChecks } from "./run-checks.mjs";
 
+function isMajorityCrlf(text) {
+  let crlf = 0;
+  let lfOnly = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === "\n") {
+      if (i > 0 && text[i - 1] === "\r") crlf += 1;
+      else lfOnly += 1;
+    }
+  }
+  return crlf > 0 && crlf >= lfOnly;
+}
+
 function applyHunksToContent(original, hunks = []) {
-  const isCrlf = original.includes("\r\n");
+  const isCrlf = isMajorityCrlf(original);
   let content = isCrlf ? original.replace(/\r\n/g, "\n") : original;
   let totalReplacements = 0;
 
@@ -42,7 +55,7 @@ function applyHunksToContent(original, hunks = []) {
   return { ok: true, content: isCrlf ? content.replace(/\n/g, "\r\n") : content, totalReplacements };
 }
 
-export async function executeApplyEdits(args = {}, { store = null } = {}) {
+export async function executeApplyEdits(args = {}, { store = null, sessionId = "" } = {}) {
   const cwd = path.resolve(args.cwd || process.cwd());
   const edits = Array.isArray(args.edits) ? args.edits : [];
   if (edits.length === 0) {
@@ -142,6 +155,8 @@ export async function executeApplyEdits(args = {}, { store = null } = {}) {
         fs.mkdirSync(path.dirname(item.abs), { recursive: true });
         const suffix = Math.random().toString(36).slice(2, 8);
         const tmp = `${item.abs}.agy-tmp-${process.pid}-${Date.now()}-${suffix}`;
+        const backupRecord = { abs: item.abs, existedBefore, origBuf, fileMode: item.fileMode };
+        let recorded = false;
         try {
           fs.writeFileSync(tmp, item.content, "utf8");
           if (item.fileMode !== null && process.platform !== "win32") {
@@ -150,13 +165,19 @@ export async function executeApplyEdits(args = {}, { store = null } = {}) {
             } catch {}
           }
           fs.renameSync(tmp, item.abs);
+          writtenBackups.push(backupRecord);
+          recorded = true;
         } catch {
           try {
             if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
           } catch {}
+          // Record before direct write so partial/truncated writes are rolled back cleanly
+          if (!recorded) {
+            writtenBackups.push(backupRecord);
+            recorded = true;
+          }
           fs.writeFileSync(item.abs, item.content, "utf8");
         }
-        writtenBackups.push({ abs: item.abs, existedBefore, origBuf, fileMode: item.fileMode });
       }
       summary.push(`${dryRun ? "[dryRun] " : ""}${item.mode} ${item.rel} (${item.count} change${item.count === 1 ? "" : "s"})`);
     }
@@ -173,10 +194,29 @@ export async function executeApplyEdits(args = {}, { store = null } = {}) {
         }
       } catch {}
     }
+    logDiagError("mcp", "apply_edits_rollback", writeErr, {
+      rolledBackCount: writtenBackups.length,
+      sessionId: sessionId || ""
+    });
     return {
       text: `Aborted atomic apply_edits during write (rolled back ${writtenBackups.length} file(s)): ${writeErr?.message || String(writeErr)}`,
       isError: true
     };
+  }
+
+  if (!dryRun && store && writtenBackups.length > 0) {
+    const targetSid = sessionId || String(store.getMeta("last_active_conv", "") || "");
+    if (targetSid) {
+      for (const bk of writtenBackups) {
+        try {
+          store.invalidateFileRead(targetSid, bk.abs);
+        } catch {}
+      }
+      logDiag("mcp", "apply_edits_cache_invalidated", {
+        sessionId: targetSid,
+        fileCount: writtenBackups.length
+      });
+    }
   }
 
   if (errors.length > 0) {

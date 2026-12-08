@@ -259,13 +259,14 @@ function extractTokenCounts(entry) {
     u?.cache_read_tokens ?? u?.cache_read_input_tokens ?? u?.cached_tokens ?? u?.cachedContentTokenCount ?? 0
   );
   const safeCached = Number.isFinite(cached) && cached >= 0 ? cached : 0;
-  const cacheCreate =
-    Math.max(0, Number(u?.cache_creation_input_tokens || 0) || 0) +
+  const rawCacheCreateTotal = Math.max(0, Number(u?.cache_creation_input_tokens || 0) || 0);
+  const rawCacheCreateBreakdown =
     Math.max(0, Number(u?.cache_creation_5m_input_tokens || 0) || 0) +
     Math.max(0, Number(u?.cache_creation_1h_input_tokens || 0) || 0);
+  const cacheCreate = rawCacheCreateTotal > 0 ? rawCacheCreateTotal : rawCacheCreateBreakdown;
 
   let safeUncached = 0;
-  if (u?.input_tokens !== undefined) {
+  if (u?.input_tokens !== undefined && u?.input_tokens !== null) {
     // Antigravity / Anthropic transcript format: input_tokens is uncached input
     const raw = Number(u.input_tokens);
     safeUncached = (Number.isFinite(raw) && raw >= 0 ? raw : 0) + cacheCreate;
@@ -335,6 +336,7 @@ export function computeTranscriptCost(
   let lastStepKey = null;
   let lastStepSpent = 0;
   let lastStepSaved = 0;
+  let lastStepPushedTimeline = false;
   const modelsUsed = new Set();
   const timeline = [];
 
@@ -355,15 +357,23 @@ export function computeTranscriptCost(
     const counts = extractTokenCounts(e);
     if (counts.totalInput <= 0 && counts.output <= 0) return;
 
-    const stepNum = Number.isFinite(Number(e.step_index)) ? Number(e.step_index) : null;
+    const hasValidStep =
+      e.step_index !== undefined &&
+      e.step_index !== null &&
+      e.step_index !== "" &&
+      Number.isFinite(Number(e.step_index));
+    const stepNum = hasValidStep ? Number(e.step_index) : null;
     if (stepNum !== null && stepNum === lastStepKey) {
       spentUsd -= lastStepSpent;
       cacheSavedUsd -= lastStepSaved;
       turnCount = Math.max(0, turnCount - 1);
-      if (timeline.length > 0 && timeline[timeline.length - 1].type === "TURN") timeline.pop();
+      if (lastStepPushedTimeline && timeline.length > 0 && timeline[timeline.length - 1].type === "TURN") {
+        timeline.pop();
+      }
     }
 
     const turnTs = parseTimestampMs(e.created_at);
+    lastStepPushedTimeline = turnTs > 0;
     if (turnTs > 0) timeline.push({ type: "TURN", tsMs: turnTs });
 
     const model = String(e.model || rollingModel || "").trim();
@@ -809,9 +819,15 @@ export function analyzeTranscriptCache(
       const counts = extractTokenCounts(e);
       if (counts.totalInput <= 0) continue;
 
-      const stepIdx = Number(e.step_index ?? allTurns.length + 1);
-      if (prevTurn && e.step_index !== undefined && prevTurn.stepIndex === stepIdx) {
-        allTurns.pop();
+      const hasExplicitStep =
+        e.step_index !== undefined &&
+        e.step_index !== null &&
+        e.step_index !== "" &&
+        Number.isFinite(Number(e.step_index));
+      const stepIdx = hasExplicitStep ? Number(e.step_index) : allTurns.length + 1;
+      if (prevTurn && hasExplicitStep && prevTurn.stepIndex === stepIdx) {
+        const popped = allTurns.pop();
+        if (popped?.afterCompaction) sawCheckpointSincePrevTurn = true;
         if (inActiveWindow && activeTurns.length > 0 && activeTurns[activeTurns.length - 1].stepIndex === stepIdx) {
           activeTurns.pop();
           prevActiveTurn = activeTurns[activeTurns.length - 1] || null;
@@ -889,10 +905,11 @@ export function analyzeTranscriptCache(
       const prev = i > 0 ? allTurns[i - 1] : null;
       t.isBust = false;
       t.bustCause = null;
-      const prefixReuseRate =
-        prev && prev.totalInput > 0 ? Math.min(1, t.cachedTokens / prev.totalInput) : t.hitRate;
-      t.prefixReuseRate = Number(prefixReuseRate.toFixed(4));
+      t.prefixReuseRate = Number((t.hitRate || 0).toFixed(4));
       if (!prev || t.isColdStart || t.afterCompaction) continue;
+      const prefixReuseRate =
+        prev.totalInput > 0 ? Math.min(1, t.cachedTokens / prev.totalInput) : t.hitRate;
+      t.prefixReuseRate = Number(prefixReuseRate.toFixed(4));
       const lostCached = Math.max(0, prev.totalInput - t.cachedTokens);
       if (prev.totalInput >= 4000 && t.hitRate < 0.7 && prefixReuseRate < 0.7 && lostCached >= 4000) {
         t.isBust = true;

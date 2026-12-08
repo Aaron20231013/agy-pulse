@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { logDiag } from "./diag-log.mjs";
 import { isSafeConversationId, isUncPath } from "./security.mjs";
 import { getDatabaseSync } from "./state-db.mjs";
 
@@ -95,7 +96,17 @@ function decodePbtxtString(raw) {
         continue;
       }
     }
-    const chBytes = Buffer.from(raw[i], "utf8");
+    // Preserve UTF-16 surrogate pairs (e.g. Emoji) instead of encoding lone surrogates as U+FFFD
+    let ch = raw[i];
+    const code = raw.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < raw.length) {
+      const nextCode = raw.charCodeAt(i + 1);
+      if (nextCode >= 0xdc00 && nextCode <= 0xdfff) {
+        ch = raw.slice(i, i + 2);
+        i += 1;
+      }
+    }
+    const chBytes = Buffer.from(ch, "utf8");
     for (const b of chBytes) bytes.push(b);
   }
   return Buffer.from(bytes).toString("utf8");
@@ -180,19 +191,40 @@ export function detectSubagentFromTranscriptHead(transcriptPath) {
   try {
     const fd = fs.openSync(transcriptPath, "r");
     try {
-      const buf = Buffer.allocUnsafe(4096);
+      const buf = Buffer.allocUnsafe(16384);
       const bytes = fs.readSync(fd, buf, 0, buf.length, 0);
       if (bytes > 0) {
         const firstLine = buf.subarray(0, bytes).toString("utf8").split(/\r?\n/, 1)[0];
         if (firstLine) {
-          const entry = JSON.parse(firstLine);
-          if (entry?.source === "SYSTEM" && entry?.type === "SYSTEM_MESSAGE") {
-            const content = String(entry.content || "");
-            const m = /sender=([^\s\]]{4,128})/i.exec(content);
-            if (m && m[1].toLowerCase() !== "system") {
-              result = { isSubagent: true, parentConversationId: m[1] };
-            } else if (/\[Message\]/.test(content) && /recipient=/.test(content) && !/sender=system\b/i.test(content)) {
-              result = { isSubagent: true, parentConversationId: "" };
+          let parsed = false;
+          try {
+            const entry = JSON.parse(firstLine);
+            parsed = true;
+            if (entry?.source === "SYSTEM" && entry?.type === "SYSTEM_MESSAGE") {
+              const content = String(entry.content || "");
+              const m = /sender=([^\s\]]{4,128})/i.exec(content);
+              if (m && m[1].toLowerCase() !== "system") {
+                result = { isSubagent: true, parentConversationId: m[1] };
+              } else if (/\[Message\]/.test(content) && /recipient=/.test(content) && !/sender=system\b/i.test(content)) {
+                result = { isSubagent: true, parentConversationId: "" };
+              }
+            }
+          } catch {
+            // Fallback when the first SYSTEM_MESSAGE line exceeds the head read buffer (e.g. long subagent prompt)
+            if (!parsed && /"source"\s*:\s*"SYSTEM"/.test(firstLine) && /"type"\s*:\s*"SYSTEM_MESSAGE"/.test(firstLine)) {
+              const m = /sender=([^\s\]"\\]{4,128})/i.exec(firstLine);
+              if (m && m[1].toLowerCase() !== "system") {
+                result = { isSubagent: true, parentConversationId: m[1] };
+              } else if (/\[Message\]/.test(firstLine) && /recipient=/.test(firstLine) && !/sender=system\b/i.test(firstLine)) {
+                result = { isSubagent: true, parentConversationId: "" };
+              }
+              if (result.isSubagent) {
+                logDiag("meta", "subagent_head_fallback_match", {
+                  transcript: path.basename(transcriptPath),
+                  parentConversationId: result.parentConversationId,
+                  headBytes: bytes
+                });
+              }
             }
           }
         }

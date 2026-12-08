@@ -4,6 +4,7 @@ import net from "node:net";
 import path from "node:path";
 import { getDataDir } from "./config.mjs";
 import { logDiag, logDiagError } from "./diag-log.mjs";
+import { APP_VERSION } from "./version.mjs";
 
 export const DEFAULT_PRICING_URL =
   "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
@@ -207,7 +208,9 @@ function isPrivateOrReservedIp(ip) {
   }
   if (v === 6) {
     if (s === "::" || s === "::1") return true;
-    if (/^(?:fc|fd|fe[89ab]|ff|64:ff9b:|2001:0?:|2002:)/i.test(s)) return true;
+    // Block deprecated IPv4-compatible IPv6 (::/96, e.g., ::127.0.0.1 / ::7f00:1)
+    if (/^::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})?|\d+\.\d+\.\d+\.\d+)$/i.test(s)) return true;
+    if (/^(?:fc|fd|fe[89ab]|fec0:|ff|64:ff9b:|100::|2001:0?:|2001:db8:|2002:)/i.test(s)) return true;
     return false;
   }
   return true;
@@ -287,8 +290,8 @@ function parseLiteLlmPricingTable(rawObj) {
 
   for (const [rawKey, v] of Object.entries(rawObj)) {
     if (!v || typeof v !== "object") continue;
-    const inPerTok = Number(v.input_cost_per_token);
-    const outPerTok = Number(v.output_cost_per_token);
+    const inPerTok = parseOptionalNumber(v.input_cost_per_token);
+    const outPerTok = parseOptionalNumber(v.output_cost_per_token);
     if (!Number.isFinite(inPerTok) || inPerTok < 0 || !Number.isFinite(outPerTok) || outPerTok < 0) continue;
     if (inPerTok === 0 && outPerTok === 0) continue;
 
@@ -347,9 +350,6 @@ export async function refreshRemotePricingCache({
 } = {}) {
   const url = String(pricingUrl || DEFAULT_PRICING_URL).trim();
   const safeUrl = sanitizeUrlForLog(url);
-  if (!(await validatePricingUrl(url))) {
-    return { ok: false, error: "invalid_pricing_url" };
-  }
   const cachePath = getCachePath(dataDir, env);
   const state = fetchStateByPath.get(cachePath) || { inFlight: null, lastFailMs: 0 };
   fetchStateByPath.set(cachePath, state);
@@ -359,10 +359,20 @@ export async function refreshRemotePricingCache({
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), REMOTE_TIMEOUT_MS);
     try {
+      if (!(await validatePricingUrl(url))) {
+        state.lastFailMs = Date.now();
+        logDiag(
+          "pricing",
+          "remote_url_rejected",
+          { url: safeUrl },
+          { level: "warn", dataDir: dataDir || getDataDir(env) }
+        );
+        return { ok: false, error: "invalid_pricing_url" };
+      }
       const res = await fetch(url, {
         method: "GET",
         redirect: "error",
-        headers: { Accept: "application/json", "User-Agent": "agy-pulse/0.1" },
+        headers: { Accept: "application/json", "User-Agent": `agy-pulse/${APP_VERSION}` },
         signal: controller.signal
       });
       if (!res.ok) {

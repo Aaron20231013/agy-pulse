@@ -250,6 +250,11 @@ export class StateStore {
     return value;
   }
 
+  deleteMeta(key) {
+    this.open();
+    this._withRetry(() => this.db.prepare("DELETE FROM meta WHERE key = ?").run(String(key)));
+  }
+
   bumpSessionTurnSeq(sessionId) {
     this.open();
     const key = `turn_seq:${sessionId || "default"}`;
@@ -272,8 +277,10 @@ export class StateStore {
   setSessionContextTokens(sessionId, tokens) {
     const n = safeInt(tokens, 0);
     if (n <= 0) return;
-    if (this.getSessionContextTokens(sessionId) === n) return;
-    this.setMeta(`ctx_tokens:${sessionId || "default"}`, n);
+    const key = `ctx_tokens:${sessionId || "default"}`;
+    const cur = this.getTimedMeta(key);
+    if (cur && safeInt(cur.value, 0) === n && Date.now() - cur.updatedAtMs < 86400000) return;
+    this.setMeta(key, n);
   }
 
   getSessionContextTokens(sessionId) {
@@ -283,8 +290,10 @@ export class StateStore {
   setSessionModel(sessionId, model) {
     const m = String(model || "").trim();
     if (!m) return;
-    if (this.getSessionModel(sessionId) === m) return;
-    this.setMeta(`model:${sessionId || "default"}`, m);
+    const key = `model:${sessionId || "default"}`;
+    const cur = this.getTimedMeta(key);
+    if (cur && String(cur.value || "").trim() === m && Date.now() - cur.updatedAtMs < 86400000) return;
+    this.setMeta(key, m);
   }
 
   getSessionModel(sessionId) {
@@ -295,8 +304,11 @@ export class StateStore {
   rememberSessionWorkspace(sessionId, cwd) {
     if (!sessionId || !cwd) return;
     const resolved = path.resolve(cwd);
-    if (this.resolveSessionWorkspace(sessionId) === resolved) return;
-    this.setMeta(`workspace:${sessionId}`, resolved);
+    if (resolved === path.parse(resolved).root) return;
+    const key = `workspace:${sessionId}`;
+    const cur = this.getTimedMeta(key);
+    if (cur && cur.value === resolved && Date.now() - cur.updatedAtMs < 86400000) return;
+    this.setMeta(key, resolved);
   }
 
   resolveSessionWorkspace(sessionId) {
@@ -320,10 +332,6 @@ export class StateStore {
     };
 
     const pref = String(preferredSessionId || "").trim();
-    if (pref && !(typeof isExcluded === "function" && isExcluded(pref))) {
-      const prefWs = this.resolveSessionWorkspace(pref);
-      if (prefWs && matchScore(prefWs) > 0) return pref;
-    }
 
     this.open();
     const rows = this.db
@@ -331,11 +339,11 @@ export class StateStore {
       .all();
     if (!rows || rows.length === 0) return "";
 
+    const turnStmt = this.db.prepare("SELECT updated_at_ms FROM meta WHERE key = ?");
     let best = null;
     for (const row of rows) {
       const sid = String(row.key || "").slice("workspace:".length).trim();
       if (!sid) continue;
-      if (typeof isExcluded === "function" && isExcluded(sid)) continue;
       let wsPath = "";
       try {
         const parsed = JSON.parse(row.value_json);
@@ -343,12 +351,17 @@ export class StateStore {
       } catch {}
       const score = matchScore(wsPath);
       if (score <= 0) continue;
-      const turnRow = this.db
-        .prepare("SELECT updated_at_ms FROM meta WHERE key = ?")
-        .get(`turn_seq:${sid}`);
+      if (typeof isExcluded === "function" && isExcluded(sid)) continue;
+      const turnRow = turnStmt.get(`turn_seq:${sid}`);
       const activityMs = Number(turnRow?.updated_at_ms || row.updated_at_ms || 0);
-      if (!best || score > best.score || (score === best.score && activityMs > best.activityMs)) {
-        best = { sid, score, activityMs };
+      const isPref = pref && sid === pref ? 1 : 0;
+      if (
+        !best ||
+        score > best.score ||
+        (score === best.score && isPref > best.isPref) ||
+        (score === best.score && isPref === best.isPref && activityMs > best.activityMs)
+      ) {
+        best = { sid, score, isPref, activityMs };
       }
     }
     return best ? best.sid : "";

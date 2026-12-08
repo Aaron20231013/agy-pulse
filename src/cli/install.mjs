@@ -4,8 +4,9 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { getConfigPath, getDataDir } from "../core/config.mjs";
-import { getDiagLogPath } from "../core/diag-log.mjs";
+import { getDiagLogPath, logDiag } from "../core/diag-log.mjs";
 import { getDatabaseSync } from "../core/state-db.mjs";
+import { APP_VERSION, APP_VERSION_LABEL } from "../core/version.mjs";
 import { resolveRgBinary } from "../mcp/batch-search.mjs";
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -158,14 +159,21 @@ export function installPlugin({ env = process.env, silent = false } = {}) {
     fs.writeFileSync(cfgPath, "{}\n", "utf8");
   }
 
+  logDiag(
+    "cli",
+    "plugin_installed",
+    { version: APP_VERSION, versionLabel: APP_VERSION_LABEL, targetDir, inPlaceFallback, backupDir },
+    { dataDir }
+  );
+
   if (!silent) {
-    console.log(`[agy-pulse] Installed plugin to: ${targetDir}${inPlaceFallback ? " (in-place update)" : ""}`);
+    console.log(`[agy-pulse] Installed plugin ${APP_VERSION_LABEL} (${APP_VERSION}) to: ${targetDir}${inPlaceFallback ? " (in-place update)" : ""}`);
     if (backupDir) console.log(`[agy-pulse] Previous install backed up to: ${backupDir}`);
     console.log(`[agy-pulse] Data & config directory: ${dataDir}`);
     console.log("[agy-pulse] Restart Google Antigravity to activate the sidecar pane, hooks, and MCP tools.");
   }
 
-  return { ok: true, targetDir, backupDir, dataDir, inPlaceFallback };
+  return { ok: true, version: APP_VERSION, versionLabel: APP_VERSION_LABEL, targetDir, backupDir, dataDir, inPlaceFallback };
 }
 
 export function uninstallPlugin({ env = process.env, purge = false, silent = false } = {}) {
@@ -194,6 +202,13 @@ export function uninstallPlugin({ env = process.env, purge = false, silent = fal
 
 export function runDoctor({ env = process.env } = {}) {
   const checks = [];
+
+  checks.push({
+    name: "version",
+    ok: true,
+    required: false,
+    detail: `${APP_VERSION_LABEL} (${APP_VERSION})`
+  });
 
   const nodeOk = checkNodeVersion();
   checks.push({
@@ -276,7 +291,7 @@ function main() {
     if (asJson) {
       console.log(JSON.stringify(res, null, 2));
     } else {
-      console.log(`agy-pulse doctor (${process.platform} ${process.arch})`);
+      console.log(`agy-pulse ${APP_VERSION_LABEL} (${APP_VERSION}) doctor (${process.platform} ${process.arch})`);
       for (const c of res.checks) {
         const tag = c.ok ? "OK  " : c.required ? "FAIL" : "INFO";
         console.log(`  [${tag}] ${c.name}: ${c.detail}`);

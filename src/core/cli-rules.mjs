@@ -44,11 +44,14 @@ function clipCliUtf8(str, maxBytes) {
 
 function compactHeadTail(text, maxBytes, label) {
   const lines = text.split(/\r?\n/);
-  const head = lines.slice(0, 40);
-  const tail = lines.length > 55 ? lines.slice(-15) : [];
+  const headCount = lines.length > 55 ? 40 : Math.min(25, lines.length);
+  const tailCount = lines.length > 55 ? 15 : lines.length > 35 ? 10 : 0;
+  const head = lines.slice(0, headCount);
+  const tail = tailCount > 0 ? lines.slice(Math.max(headCount, lines.length - tailCount)) : [];
   const omitted = Math.max(0, lines.length - head.length - tail.length);
   const out = [`[agy-pulse cli-filter: ${label} compacted ${lines.length} lines -> <=${maxBytes}B]`, ...head];
-  if (omitted > 0) out.push(`...(${omitted} lines omitted)...`, ...tail);
+  if (omitted > 0) out.push(`...(${omitted} lines omitted)...`);
+  if (tail.length > 0) out.push(...tail);
   return clipCliUtf8(out.join("\n"), maxBytes);
 }
 

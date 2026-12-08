@@ -5,6 +5,27 @@ import { StateStore } from "../core/state-db.mjs";
 import { readConversationMeta } from "../core/summary-meta.mjs";
 import { readHookStdin, resolveHookContext, writeHookOutput } from "./runtime.mjs";
 
+function revertSubagentPollution(store, subagentId, parentConvId = "") {
+  if (!subagentId) return;
+  store.deleteMeta(`workspace:${subagentId}`);
+  const curActive = String(store.getMeta("last_active_conv", "") || "");
+  if (curActive !== subagentId) return;
+  const fallbackMain = String(parentConvId || store.getMeta("prev_main_active_conv", "") || "").trim();
+  const prevMainUserAtMs = Number(store.getMeta("prev_main_user_at_ms", 0) || 0);
+  if (fallbackMain && fallbackMain !== subagentId) {
+    store.setMeta("last_active_conv", fallbackMain);
+    if (prevMainUserAtMs > 0) store.setMeta("last_active_user_at_ms", prevMainUserAtMs);
+  } else {
+    store.setMeta("last_active_conv", "");
+    store.setMeta("last_active_user_at_ms", 0);
+  }
+  logDiag("hook", "subagent_pollution_reverted", {
+    subagentId,
+    restoredConvId: fallbackMain || "",
+    restoredUserAtMs: prevMainUserAtMs
+  });
+}
+
 async function main() {
   const payload = await readHookStdin();
   const ctx = resolveHookContext(payload);
@@ -16,6 +37,13 @@ async function main() {
     store.bumpSessionTurnSeq(ctx.sessionId);
 
     if (!ctx.conversationId || ctx.isSubagent) {
+      if (ctx.conversationId && ctx.isSubagent) {
+        revertSubagentPollution(store, ctx.conversationId, "");
+        logDiag("hook", "pre_invocation_subagent_skip", {
+          convId: ctx.conversationId,
+          source: "payload"
+        });
+      }
       writeHookOutput({ decision: "allow" });
       return;
     }
@@ -23,6 +51,12 @@ async function main() {
     const found = findTranscriptForConversation(ctx.conversationId, { exactOnly: true });
     const meta = readConversationMeta(ctx.conversationId, { transcriptPath: found?.transcriptPath || "" });
     if (meta.isSubagent) {
+      revertSubagentPollution(store, ctx.conversationId, meta.parentConversationId);
+      logDiag("hook", "pre_invocation_subagent_skip", {
+        convId: ctx.conversationId,
+        source: "meta",
+        parentConversationId: meta.parentConversationId || ""
+      });
       writeHookOutput({ decision: "allow" });
       return;
     }
@@ -35,6 +69,14 @@ async function main() {
       const nowMs = Date.now();
       const nextTs = Math.max(nowMs, prevUserAtMs + 1);
       if (prevActive !== ctx.conversationId) {
+        if (prevActive) {
+          const prevFound = findTranscriptForConversation(prevActive, { exactOnly: true });
+          const prevMeta = readConversationMeta(prevActive, { transcriptPath: prevFound?.transcriptPath || "" });
+          if (!prevMeta.isSubagent) {
+            store.setMeta("prev_main_active_conv", prevActive);
+            store.setMeta("prev_main_user_at_ms", prevUserAtMs);
+          }
+        }
         store.setMeta("last_active_conv", ctx.conversationId);
         store.setMeta("last_active_user_at_ms", nextTs);
         logDiag("hook", "active_conv_switched", {
@@ -54,13 +96,31 @@ async function main() {
 
     // Multi-session anti-hijack rule: only switch last_active_conv when this conversation
     // has a strictly newer genuine user input (never hijack on background tool loops).
+    // Exception: if prevActive later turned out to be a subagent, recover immediately.
     const prevActive = String(store.getMeta("last_active_conv", "") || "");
     const prevUserAtMs = Number(store.getMeta("last_active_user_at_ms", 0) || 0);
+    let prevIsSubagent = false;
+    if (prevActive && prevActive !== ctx.conversationId) {
+      const prevFound = findTranscriptForConversation(prevActive, { exactOnly: true });
+      const prevMeta = readConversationMeta(prevActive, { transcriptPath: prevFound?.transcriptPath || "" });
+      prevIsSubagent = Boolean(prevMeta.isSubagent);
+    }
+
     if (!prevActive || prevActive === ctx.conversationId) {
       if (!prevActive) store.setMeta("last_active_conv", ctx.conversationId);
       if (state.latestUserInputAtMs > prevUserAtMs) {
         store.setMeta("last_active_user_at_ms", state.latestUserInputAtMs);
       }
+    } else if (prevIsSubagent) {
+      store.deleteMeta(`workspace:${prevActive}`);
+      const restoredTs = Math.max(state.latestUserInputAtMs, Number(store.getMeta("prev_main_user_at_ms", 0) || 0));
+      store.setMeta("last_active_conv", ctx.conversationId);
+      store.setMeta("last_active_user_at_ms", restoredTs);
+      logDiag("hook", "active_conv_recovered_from_subagent", {
+        fromSubagent: prevActive,
+        to: ctx.conversationId,
+        userAtMs: restoredTs
+      });
     } else if (state.latestUserInputAtMs > prevUserAtMs) {
       store.setMeta("last_active_conv", ctx.conversationId);
       store.setMeta("last_active_user_at_ms", state.latestUserInputAtMs);

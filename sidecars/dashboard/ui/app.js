@@ -403,7 +403,7 @@
       list
         .map(
           (x) =>
-            `${x.stepIndex}:${Math.round((x.hitRate || 0) * 100)}:${Math.round(((x.prefixReuseRate ?? x.hitRate) || 0) * 100)}:${x.isBust ? 1 : 0}:${x.isColdStart ? 1 : 0}:${x.afterCompaction ? 1 : 0}`
+            `${x.stepIndex}:${Math.round((x.hitRate || 0) * 100)}:${Math.round(((x.prefixReuseRate ?? x.hitRate) || 0) * 100)}:${x.isBust ? 1 : 0}:${x.bustCause || ""}:${x.isColdStart ? 1 : 0}:${x.afterCompaction ? 1 : 0}:${x.cachedTokens || 0}:${x.uncachedTokens || 0}:${x.gapSec || 0}:${x.model || ""}:${x.toolSummary || ""}`
         )
         .join(",");
     if (specKey === lastSpectrumKey) return;
@@ -559,6 +559,12 @@
               ? "warn"
               : "";
     setTone(dot, dotTone);
+
+    const verEl = document.getElementById("pop-version");
+    if (verEl && st.versionLabel) {
+      verEl.textContent = st.versionLabel;
+      verEl.title = st.version ? `agy-pulse ${st.versionLabel} (${st.version})` : `agy-pulse ${st.versionLabel}`;
+    }
 
     const modelText = st.model && st.model !== "waiting" && st.model !== "unknown" ? st.model : dict.waitingModel;
     document.getElementById("pop-model").textContent = modelText;
