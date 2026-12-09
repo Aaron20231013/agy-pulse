@@ -545,12 +545,10 @@ test("MCP attribution: transcript_match resolves cross-repo & subagent callers, 
 
     const logs = readDiagLogs(sb.dataDir).filter((r) => r.comp === "mcp" && r.event === "tool_call");
     assert.equal(logs.length, 3);
-    assert.equal(logs[0].sessionId, "conv-bg-main");
-    assert.equal(logs[0].attribution, "transcript_match");
-    assert.equal(logs[1].sessionId, "conv-sub-research");
-    assert.equal(logs[1].attribution, "transcript_match");
-    assert.equal(logs[2].sessionId, "conv-fresh-tx");
-    assert.equal(logs[2].attribution, "cwd_match");
+    const bySession = new Map(logs.map((r) => [r.sessionId, r]));
+    assert.equal(bySession.get("conv-bg-main")?.attribution, "transcript_match");
+    assert.equal(bySession.get("conv-sub-research")?.attribution, "transcript_match");
+    assert.equal(bySession.get("conv-fresh-tx")?.attribution, "cwd_match");
 
     withStore(sb.dataDir, (st) => {
       const bgEv = st.getSessionSavingEvents("conv-bg-main");
