@@ -77,6 +77,7 @@
       causes: {
         ttl_expired: "Idle exceeded TTL — cold cache refill",
         prefix_change: "Prefix changed or upstream cache miss",
+        upstream_miss: "Upstream replica drift / cold node miss",
         model_switch: "Model switched mid-session",
         context_reset: "Context reset or truncated"
       },
@@ -171,6 +172,7 @@
       causes: {
         ttl_expired: "空闲超过 TTL，缓存冷重填",
         prefix_change: "前缀变动或云端未命中",
+        upstream_miss: "云端副本漂移或冷节点未命中",
         model_switch: "中途切换模型导致缓存失效",
         context_reset: "上下文重置或截断"
       },

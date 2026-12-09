@@ -161,6 +161,43 @@ test("security & diag-log: secret redaction before clipping, sensitive files, an
     assert.equal(rows[0].ver, APP_VERSION_LABEL);
     assert.doesNotMatch(rows[0].detail, /SECRETKEYBODYLINE/);
     assert.match(rows[0].detail, /\[REDACTED\]/);
+
+    // diag-log must keep numeric token count telemetry while still dropping credential keys & non-numeric tokens
+    logDiag(
+      "test",
+      "token_key_filter",
+      {
+        contextTokens: 165432,
+        tokens: 120000,
+        nested: { cachedTokens: 98000, accessToken: "secret-nested", tokens: "raw-jwt" },
+        accessToken: "secret-top",
+        oauthTokens: 123,
+        token: 999
+      },
+      { dataDir: sb.dataDir, env: sb.env }
+    );
+    logDiag(
+      "test",
+      "token_non_numeric_drop",
+      {
+        contextTokens: "not-a-number-secret",
+        tokens: ["cred-a", "cred-b"]
+      },
+      { dataDir: sb.dataDir, env: sb.env }
+    );
+    const allRows = readDiagLogs(sb.dataDir);
+    const keepRow = allRows.find((r) => r.event === "token_key_filter");
+    assert.equal(keepRow.contextTokens, 165432);
+    assert.equal(keepRow.tokens, 120000);
+    assert.equal(keepRow.nested.cachedTokens, 98000);
+    assert.equal("accessToken" in keepRow, false);
+    assert.equal("accessToken" in keepRow.nested, false);
+    assert.equal("tokens" in keepRow.nested, false);
+    assert.equal("oauthTokens" in keepRow, false);
+    assert.equal("token" in keepRow, false);
+    const dropRow = allRows.find((r) => r.event === "token_non_numeric_drop");
+    assert.equal("contextTokens" in dropRow, false);
+    assert.equal("tokens" in dropRow, false);
   } finally {
     sb.cleanup();
   }

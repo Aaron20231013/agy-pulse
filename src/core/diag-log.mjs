@@ -5,9 +5,14 @@ import { redactSecrets } from "./security.mjs";
 import { APP_VERSION_LABEL } from "./version.mjs";
 
 const SENSITIVE_KEY_RE = /(?:token|secret|password|passwd|csrf|auth|cookie|api[-_]?key|credential)/i;
+const SAFE_NUMERIC_TOKEN_KEY_RE = /^(?:(?:context|input|output|cached|uncached|saved|estSaved|prompt|completion|total|peakContext)Tokens|tokens)$/i;
 const MAX_STRING_CHARS = 240;
 const MAX_REDACT_INPUT_CHARS = 8192;
 const DEFAULT_MAX_LOG_BYTES = 2 * 1024 * 1024;
+
+function isSafeNumericDiagField(key, val) {
+  return typeof val === "number" && Number.isFinite(val) && SAFE_NUMERIC_TOKEN_KEY_RE.test(key);
+}
 
 export function getDiagLogDir(dataDir = null, env = process.env) {
   const root = typeof dataDir === "string" && dataDir.trim() ? path.resolve(dataDir.trim()) : getDataDir(env);
@@ -48,7 +53,7 @@ function sanitizeValue(val, depth = 0) {
     let n = 0;
     for (const [k, v] of Object.entries(val)) {
       if (n >= 16) break;
-      if (SENSITIVE_KEY_RE.test(k)) continue;
+      if (SENSITIVE_KEY_RE.test(k) && !isSafeNumericDiagField(k, v)) continue;
       const sv = sanitizeValue(v, depth + 1);
       if (sv !== undefined) {
         out[k] = sv;
@@ -105,7 +110,7 @@ export function logDiag(comp, event, fields = {}, options = {}) {
     if (fields && typeof fields === "object") {
       for (const [k, v] of Object.entries(fields)) {
         if (k === "ts" || k === "ver" || k === "level" || k === "comp" || k === "event" || k === "pid") continue;
-        if (SENSITIVE_KEY_RE.test(k)) continue;
+        if (SENSITIVE_KEY_RE.test(k) && !isSafeNumericDiagField(k, v)) continue;
         const sv = sanitizeValue(v, 0);
         if (sv !== undefined) record[k] = sv;
       }

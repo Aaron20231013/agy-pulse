@@ -174,6 +174,43 @@ test("cache-analyzer: post-compact continuity, full-prefix large-delta non-bust,
     assert.equal(analyzed.recentTurns[2].bustCause, "prefix_change");
     assert.equal(analyzed.bustCount, 1);
 
+    // 3b. Upstream replica drift attribution: only reclassify when replica-rollback evidence proves pre-bust prefix stayed intact
+    const driftPath = writeFakeTranscript(sb.agyDir, "conv-upstream-drift", [
+      { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(base).toISOString(), content: "go" },
+      { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(base + 1_000).toISOString(), model: "gemini-4-neon-high", input_tokens: 186410, cache_read_tokens: 0, output_tokens: 500 },
+      { step_index: 3, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(base + 133_000).toISOString(), model: "gemini-4-neon-high", input_tokens: 189500, cache_read_tokens: 0, output_tokens: 500 },
+      { step_index: 4, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(base + 150_000).toISOString(), model: "gemini-4-neon-high", input_tokens: 17869, cache_read_tokens: 189500, output_tokens: 500 },
+      { step_index: 5, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(base + 284_000).toISOString(), model: "gemini-4-neon-high", input_tokens: 23435, cache_read_tokens: 186408, output_tokens: 500 }
+    ]);
+    const drift = analyzeTranscriptCache(driftPath, { conversationId: "conv-upstream-drift", dataDir: sb.dataDir, env: sb.env });
+    assert.equal(drift.recentTurns[1].isBust, true);
+    assert.equal(drift.recentTurns[1].bustCause, "upstream_miss");
+    assert.equal(drift.bustsByCause.upstream_miss, 1);
+    assert.equal(drift.bustsByCause.prefix_change, 0);
+
+    // Unproven cr===0 without rollback evidence MUST stay prefix_change (never mask genuine head prefix corruption)
+    const headChangePath = writeFakeTranscript(sb.agyDir, "conv-head-change", [
+      { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(base).toISOString(), content: "go" },
+      { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(base + 1_000).toISOString(), model: "gemini-4-neon-high", input_tokens: 186410, cache_read_tokens: 0, output_tokens: 500 },
+      { step_index: 3, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(base + 20_000).toISOString(), model: "gemini-4-neon-high", input_tokens: 189500, cache_read_tokens: 0, output_tokens: 500 },
+      { step_index: 4, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(base + 40_000).toISOString(), model: "gemini-4-neon-high", input_tokens: 5500, cache_read_tokens: 189500, output_tokens: 500 }
+    ]);
+    const headChange = analyzeTranscriptCache(headChangePath, { conversationId: "conv-head-change", dataDir: sb.dataDir, env: sb.env });
+    assert.equal(headChange.recentTurns[1].isBust, true);
+    assert.equal(headChange.recentTurns[1].bustCause, "prefix_change");
+    assert.equal(headChange.bustsByCause.upstream_miss, 0);
+
+    // Direct stale-replica bust (turn itself hits an earlier turn's exact totalInput) also classifies as upstream_miss
+    const staleHitPath = writeFakeTranscript(sb.agyDir, "conv-stale-replica-bust", [
+      { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(base).toISOString(), content: "go" },
+      { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(base + 1_000).toISOString(), model: "gemini-4-neon-high", input_tokens: 50000, cache_read_tokens: 0, output_tokens: 400 },
+      { step_index: 3, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(base + 15_000).toISOString(), model: "gemini-4-neon-high", input_tokens: 70000, cache_read_tokens: 50000, output_tokens: 400 },
+      { step_index: 4, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(base + 30_000).toISOString(), model: "gemini-4-neon-high", input_tokens: 80000, cache_read_tokens: 50000, output_tokens: 400 }
+    ]);
+    const staleHit = analyzeTranscriptCache(staleHitPath, { conversationId: "conv-stale-replica-bust", dataDir: sb.dataDir, env: sb.env });
+    assert.equal(staleHit.recentTurns[2].isBust, true);
+    assert.equal(staleHit.recentTurns[2].bustCause, "upstream_miss");
+
     // 4. Anthropic token normalization + ERROR failed-edit detection
     const editTarget = path.join(sb.workDir, "target.mjs");
     fs.writeFileSync(editTarget, "export const a = 1;\n", "utf8");

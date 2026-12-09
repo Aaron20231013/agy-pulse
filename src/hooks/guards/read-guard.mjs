@@ -580,7 +580,7 @@ export function handleReadFile(ctx, cfg, store, { deny, allowWithUpdate }) {
         "warn"
       );
       return deny(
-        `[agy-pulse] Main context is ${(latestContextTokens / 1000).toFixed(1)}k tokens (>=${(cfg.imageGuardMinContextTokens / 1000).toFixed(0)}k). Reading ${mediaKind} \`${path.basename(absPath)}\` directly risks KV-cache invalidation and TTFT spikes. Delegate media inspection to a subagent returning text-only findings.`
+        `[agy-pulse] Main context is ${(latestContextTokens / 1000).toFixed(1)}k tokens (>=${(cfg.imageGuardMinContextTokens / 1000).toFixed(0)}k). Reading ${mediaKind} \`${path.basename(absPath)}\` directly risks KV-cache invalidation and TTFT spikes. Delegate media inspection to a subagent returning text-only findings (prefer Model: "flash" for routine visual inspection; use "inherit" only when fine-grained OCR or pixel-level review is required).`
       );
     }
     return {};
