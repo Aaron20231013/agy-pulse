@@ -8,16 +8,17 @@ import { getConfigPath, getDataDir } from "../core/config.mjs";
 import { getDiagLogPath, logDiag } from "../core/diag-log.mjs";
 import { isMainModule, isPathInsideDir, normalizePathKey, resolveHomeDir } from "../core/fs-utils.mjs";
 import { getDatabaseSync } from "../core/state-db.mjs";
+import { resolveAntigravityRoot } from "../core/summary-meta.mjs";
 import { APP_VERSION, APP_VERSION_LABEL } from "../core/version.mjs";
 import { resolveRgBinary } from "../mcp/batch-search.mjs";
+import { buildStatsReport, formatLogLines, formatStatsReport, readDiagEntries } from "./report.mjs";
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(THIS_DIR, "..", "..");
 const PLUGIN_NAME = "agy-pulse";
-const COPY_ITEMS = [
+const CORE_COPY_ITEMS = [
   "assets",
   "rules",
-  "sidecars",
   "src",
   "hooks.json",
   "mcp_config.json",
@@ -25,6 +26,17 @@ const COPY_ITEMS = [
   "plugin.json",
   "LICENSE"
 ];
+
+export function shouldInstallSidecarByDefault(platform = process.platform) {
+  return platform !== "linux";
+}
+
+function shouldCopySidecarEntry(srcPath, platform = process.platform) {
+  const base = path.basename(srcPath);
+  if (base === "island-win.ps1" && platform !== "win32") return false;
+  if (base === "island-mac.js" && platform !== "darwin") return false;
+  return true;
+}
 
 export function resolvePluginsRoot(env = process.env) {
   if (env.ANTIGRAVITY_CONFIG_DIR && env.ANTIGRAVITY_CONFIG_DIR.trim()) {
@@ -83,10 +95,11 @@ function assertSafeManagedDir(dirPath, { env = process.env, requirePluginManifes
   }
 }
 
-export function installPlugin({ env = process.env, silent = false } = {}) {
+export function installPlugin({ env = process.env, silent = false, sidecar = undefined, platform = process.platform } = {}) {
   const targetDir = resolvePluginInstallDir(env);
   const dataDir = getDataDir(env);
   const cfgPath = getConfigPath(env);
+  const installSidecar = typeof sidecar === "boolean" ? sidecar : shouldInstallSidecarByDefault(platform);
   assertSafeManagedDir(targetDir, { env, requirePluginManifest: true, label: "plugin install dir" });
   assertSafeManagedDir(dataDir, { env, label: "data dir" });
   if (isPathInsideDir(targetDir, dataDir, { allowSame: true }) || isPathInsideDir(dataDir, targetDir, { allowSame: true })) {
@@ -104,11 +117,22 @@ export function installPlugin({ env = process.env, silent = false } = {}) {
 
   try {
     fs.mkdirSync(stagingDir, { recursive: true });
-    for (const rel of COPY_ITEMS) {
+    for (const rel of CORE_COPY_ITEMS) {
       const src = path.join(REPO_ROOT, rel);
       const dst = path.join(stagingDir, rel);
       if (!fs.existsSync(src)) continue;
       fs.cpSync(src, dst, { recursive: true, force: true });
+    }
+    if (installSidecar) {
+      const sidecarSrc = path.join(REPO_ROOT, "sidecars");
+      const sidecarDst = path.join(stagingDir, "sidecars");
+      if (fs.existsSync(sidecarSrc)) {
+        fs.cpSync(sidecarSrc, sidecarDst, {
+          recursive: true,
+          force: true,
+          filter: (p) => shouldCopySidecarEntry(p, platform)
+        });
+      }
     }
 
     if (fs.existsSync(targetDir)) {
@@ -170,24 +194,31 @@ export function installPlugin({ env = process.env, silent = false } = {}) {
   }
 
   if (!fs.existsSync(cfgPath)) {
-    fs.writeFileSync(cfgPath, "{}\n", "utf8");
+    const initialCfg = !installSidecar || platform === "linux" ? { islandAutoLaunch: false } : {};
+    fs.writeFileSync(cfgPath, `${JSON.stringify(initialCfg, null, 2)}\n`, "utf8");
   }
 
   logDiag(
     "cli",
     "plugin_installed",
-    { version: APP_VERSION, versionLabel: APP_VERSION_LABEL, targetDir, inPlaceFallback, backupDir },
+    { version: APP_VERSION, versionLabel: APP_VERSION_LABEL, platform, sidecarInstalled: installSidecar, targetDir, inPlaceFallback, backupDir },
     { dataDir, env }
   );
 
   if (!silent) {
-    console.log(`[agy-pulse] Installed plugin ${APP_VERSION_LABEL} (${APP_VERSION}) to: ${targetDir}${inPlaceFallback ? " (in-place update)" : ""}`);
+    console.log(
+      `[agy-pulse] Installed plugin ${APP_VERSION_LABEL} (${APP_VERSION}) to: ${targetDir}${inPlaceFallback ? " (in-place update)" : ""}${installSidecar ? "" : " (headless: sidecar/island skipped)"}`
+    );
     if (backupDir) console.log(`[agy-pulse] Previous install backed up to: ${backupDir}`);
     console.log(`[agy-pulse] Data & config directory: ${dataDir}`);
-    console.log("[agy-pulse] Restart Google Antigravity to activate the sidecar pane, hooks, and MCP tools.");
+    console.log(
+      installSidecar
+        ? "[agy-pulse] Restart Google Antigravity to activate the sidecar pane, hooks, and MCP tools."
+        : "[agy-pulse] Restart Google Antigravity / antigravity-cli to activate hooks and MCP tools (pass --with-sidecar to include UI sidecar)."
+    );
   }
 
-  return { ok: true, version: APP_VERSION, versionLabel: APP_VERSION_LABEL, targetDir, backupDir, dataDir, inPlaceFallback };
+  return { ok: true, version: APP_VERSION, versionLabel: APP_VERSION_LABEL, targetDir, backupDir, dataDir, inPlaceFallback, sidecarInstalled: installSidecar };
 }
 
 export function uninstallPlugin({ env = process.env, purge = false, silent = false } = {}) {
@@ -214,7 +245,7 @@ export function uninstallPlugin({ env = process.env, purge = false, silent = fal
   return { ok: true, removedPlugin, removedData, targetDir };
 }
 
-export function runDoctor({ env = process.env } = {}) {
+export function runDoctor({ env = process.env, platform = process.platform } = {}) {
   const checks = [];
 
   checks.push({
@@ -255,12 +286,7 @@ export function runDoctor({ env = process.env } = {}) {
   });
 
   const targetDir = resolvePluginInstallDir(env);
-  const requiredManifests = [
-    "plugin.json",
-    "hooks.json",
-    "mcp_config.json",
-    path.join("sidecars", "dashboard", "sidecar.json")
-  ];
+  const requiredManifests = ["plugin.json", "hooks.json", "mcp_config.json"];
   const missing = requiredManifests.filter((f) => !fs.existsSync(path.join(targetDir, f)));
   checks.push({
     name: "plugin_install",
@@ -269,13 +295,45 @@ export function runDoctor({ env = process.env } = {}) {
     detail: missing.length === 0 ? targetDir : `not installed or incomplete (${missing.join(", ")})`
   });
 
+  const sidecarPath = path.join(targetDir, "sidecars", "dashboard", "sidecar.json");
+  const sidecarInstalled = fs.existsSync(sidecarPath);
+  checks.push({
+    name: "sidecar",
+    ok: true,
+    required: false,
+    detail: sidecarInstalled
+      ? `installed (${sidecarPath})`
+      : platform === "linux"
+        ? "skipped (default on linux; pass --with-sidecar to install)"
+        : "not installed (headless mode)"
+  });
+
+  const agyRoot = resolveAntigravityRoot(env);
+  const brainExists = fs.existsSync(path.join(agyRoot, "brain"));
+  const summariesExists = fs.existsSync(path.join(agyRoot, "conversation_summaries.db"));
+  checks.push({
+    name: "antigravity_root",
+    ok: brainExists || summariesExists,
+    required: false,
+    detail: `${agyRoot} (brain=${brainExists ? "yes" : "no"}, summaries=${summariesExists ? "yes" : "no"})`
+  });
+
   const dataDir = getDataDir(env);
-  const logPath = getDiagLogPath(dataDir);
+  const logPath = getDiagLogPath(dataDir, env);
+  const diagSummary = readDiagEntries({ dataDir, env, tail: 5 });
   checks.push({
     name: "data_dir",
     ok: true,
     required: true,
     detail: `${dataDir} (log: ${logPath})`
+  });
+  checks.push({
+    name: "diag_log",
+    ok: diagSummary.levelCounts.error === 0,
+    required: false,
+    detail: diagSummary.exists
+      ? `${diagSummary.totalLines} lines (warn=${diagSummary.levelCounts.warn || 0}, error=${diagSummary.levelCounts.error || 0})`
+      : "not created yet (enabled by default)"
   });
 
   // Validate native Antigravity protojson output contracts for all 4 hooks in an isolated tmp dir
@@ -356,14 +414,23 @@ export function runDoctor({ env = process.env } = {}) {
   return { ok: !requiredFailed, checks };
 }
 
+function parseFlagValue(args, flagName, fallback = "") {
+  const idx = args.indexOf(flagName);
+  if (idx === -1 || idx + 1 >= args.length) return fallback;
+  return args[idx + 1];
+}
+
 function main() {
   const args = process.argv.slice(2);
   const cmd = args[0] || "doctor";
   const asJson = args.includes("--json");
   const purge = args.includes("--purge");
+  const withSidecar = args.includes("--with-sidecar");
+  const noSidecar = args.includes("--no-sidecar");
 
   if (cmd === "install") {
-    const res = installPlugin({ silent: asJson });
+    const sidecarOpt = withSidecar ? true : noSidecar ? false : undefined;
+    const res = installPlugin({ silent: asJson, sidecar: sidecarOpt });
     if (asJson) console.log(JSON.stringify(res, null, 2));
     return;
   }
@@ -389,7 +456,35 @@ function main() {
     return;
   }
 
-  console.log("Usage: agy-pulse <install|uninstall|doctor> [--json] [--purge]");
+  if (cmd === "stats" || cmd === "status") {
+    const recent = Number(parseFlagValue(args, "--recent", "30")) || 30;
+    const days = Number(parseFlagValue(args, "--days", "0")) || 0;
+    const rep = buildStatsReport({ pluginDir: resolvePluginInstallDir(), recent, days });
+    if (asJson) {
+      console.log(JSON.stringify(rep, null, 2));
+    } else {
+      console.log(formatStatsReport(rep));
+    }
+    return;
+  }
+
+  if (cmd === "logs") {
+    const tail = Number(parseFlagValue(args, "--tail", "40")) || 40;
+    const level = parseFlagValue(args, "--level", "");
+    const comp = parseFlagValue(args, "--comp", "");
+    const res = readDiagEntries({ tail, level, comp });
+    if (asJson) {
+      console.log(JSON.stringify(res, null, 2));
+    } else {
+      console.log(`# ${res.logPath} (total=${res.totalLines}, showing=${res.entries.length})`);
+      console.log(formatLogLines(res.entries));
+    }
+    return;
+  }
+
+  console.log(
+    "Usage: agy-pulse <install|uninstall|doctor|stats|logs> [--with-sidecar|--no-sidecar] [--recent N] [--days N] [--tail N] [--level info|warn|error] [--comp hook|mcp|cli] [--json] [--purge]"
+  );
 }
 
 if (isMainModule(import.meta.url)) {

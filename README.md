@@ -83,6 +83,9 @@ npm run doctor
 
 Restart Google Antigravity after installation. Open the **agy-pulse** side pane in the auxiliary pane, or monitor context and KV-cache status directly from the floating Dynamic Island.
 
+- **Linux / headless `antigravity-cli`**: `install` automatically skips the UI sidecar and Dynamic Island scripts on Linux (`islandAutoLaunch: false`), and auto-detects `~/.gemini/antigravity-cli` when `~/.gemini/antigravity` is absent. Pass `--with-sidecar` on Linux desktop IDE to include the web side pane, or `--no-sidecar` on macOS/Windows for headless CLI mode.
+- **CLI diagnostics (headless SSH)**: run `npm run stats` (`agy-pulse stats [--recent 30] [--json]`) for guardrails/cache/savings summaries, or `npm run logs` (`agy-pulse logs [--tail 40] [--level warn|error] [--comp hook|mcp|cli]`) to inspect `~/.agy-pulse/logs/runtime.jsonl`.
+
 ### Uninstall
 
 ```bash
