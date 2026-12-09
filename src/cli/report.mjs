@@ -20,6 +20,7 @@ export function readDiagEntries({ dataDir = null, env = process.env, tail = 40, 
     totalLines: 0,
     levelCounts: { info: 0, warn: 0, error: 0 },
     eventCounts: {},
+    guardrailCounts: {},
     recentIssues: [],
     entries: []
   };
@@ -54,6 +55,15 @@ export function readDiagEntries({ dataDir = null, env = process.env, tail = 40, 
       }
       const evKey = `${rec.comp || "pulse"}/${rec.event || "event"}`;
       res.eventCounts[evKey] = (res.eventCounts[evKey] || 0) + 1;
+      if (rec.comp === "hook") {
+        if (rec.event === "pre_tool_action" && typeof rec.kind === "string" && rec.kind.trim()) {
+          const gk = rec.kind.trim();
+          res.guardrailCounts[gk] = (res.guardrailCounts[gk] || 0) + 1;
+        } else if (rec.event === "idle_wakeup_guard" && typeof rec.decision === "string" && rec.decision.trim()) {
+          const gk = `idle_wakeup_${rec.decision.trim()}`;
+          res.guardrailCounts[gk] = (res.guardrailCounts[gk] || 0) + 1;
+        }
+      }
       if (lv === "warn" || lv === "error") {
         res.recentIssues.push(rec);
         if (res.recentIssues.length > 8) res.recentIssues.shift();
@@ -126,7 +136,7 @@ export function buildStatsReport({
     avgWeightedHitRate: 0,
     peakContextTokens: 0,
     totalBusts: 0,
-    bustsByCause: { ttl_expired: 0, model_switch: 0, prefix_change: 0, context_reset: 0 },
+    bustsByCause: { ttl_expired: 0, model_switch: 0, prefix_change: 0, upstream_miss: 0, context_reset: 0 },
     totalSpentUsd: 0
   };
 
@@ -176,7 +186,7 @@ export function buildStatsReport({
           cacheSummary.peakContextTokens = Number(an.peakContextTokens || 0);
         }
         cacheSummary.totalBusts += Number(an.bustCount || 0);
-        for (const k of ["ttl_expired", "model_switch", "prefix_change", "context_reset"]) {
+        for (const k of ["ttl_expired", "model_switch", "prefix_change", "upstream_miss", "context_reset"]) {
           cacheSummary.bustsByCause[k] += Number(an.bustsByCause?.[k] || 0);
         }
         cacheSummary.totalSpentUsd += Number(an.cost?.spentUsd || 0);
@@ -193,6 +203,9 @@ export function buildStatsReport({
     .sort((a, b) => b[1] - a[1])
     .slice(0, 10)
     .map(([name, count]) => ({ name, count }));
+  const guardrailActions = Object.entries(diag.guardrailCounts || {})
+    .sort((a, b) => b[1] - a[1])
+    .map(([kind, count]) => ({ kind, count }));
 
   return {
     version: APP_VERSION,
@@ -226,6 +239,7 @@ export function buildStatsReport({
       totalLines: diag.totalLines,
       levelCounts: diag.levelCounts,
       topEvents,
+      guardrailActions,
       recentIssues: diag.recentIssues
     }
   };
@@ -270,7 +284,7 @@ export function formatStatsReport(rep) {
   );
   const b = rep.cache.bustsByCause;
   lines.push(
-    `  busts=${rep.cache.totalBusts} (ttl_expired=${b.ttl_expired}, model_switch=${b.model_switch}, prefix_change=${b.prefix_change}, context_reset=${b.context_reset})`
+    `  busts=${rep.cache.totalBusts} (ttl_expired=${b.ttl_expired}, model_switch=${b.model_switch}, prefix_change=${b.prefix_change}, upstream_miss=${b.upstream_miss || 0}, context_reset=${b.context_reset})`
   );
   lines.push("");
   lines.push(`Diagnostics Log (${rep.diagnostics.logPath}):`);
@@ -281,6 +295,9 @@ export function formatStatsReport(rep) {
     lines.push(`  size=${fmtBytes(rep.diagnostics.sizeBytes)}, lines=${rep.diagnostics.totalLines} (info=${lc.info || 0}, warn=${lc.warn || 0}, error=${lc.error || 0})`);
     if (rep.diagnostics.topEvents.length > 0) {
       lines.push(`  top events: ${rep.diagnostics.topEvents.map((e) => `${e.name}=${e.count}`).join(", ")}`);
+    }
+    if (Array.isArray(rep.diagnostics.guardrailActions) && rep.diagnostics.guardrailActions.length > 0) {
+      lines.push(`  guardrails (log): ${rep.diagnostics.guardrailActions.map((g) => `${g.kind}=${g.count}`).join(", ")}`);
     }
     if (rep.diagnostics.recentIssues.length > 0) {
       lines.push("  recent warnings/errors:");

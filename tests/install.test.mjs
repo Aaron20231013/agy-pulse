@@ -12,10 +12,10 @@ import { makeSandbox, REPO_ROOT, withStore, writeFakeTranscript } from "./helper
 test("version sync across package.json, plugin.json, version.mjs, and UI", () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"));
   const plugin = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "plugin.json"), "utf8"));
-  assert.equal(pkg.version, "1.3.8");
+  assert.equal(pkg.version, "1.3.9");
   assert.equal(plugin.version, pkg.version);
   assert.equal(APP_VERSION, pkg.version);
-  assert.equal(APP_VERSION_LABEL, "v1.3.8");
+  assert.equal(APP_VERSION_LABEL, "v1.3.9");
   assert.equal(formatVersionLabel("1.2.0"), "v1.2");
   assert.equal(formatVersionLabel("1.2.3"), "v1.2.3");
   assert.equal(formatVersionLabel("1.3.0-rc.1"), "v1.3.0-rc.1");
@@ -129,6 +129,7 @@ test("installer: platform-specific sidecar/island defaults and CLI stats/logs re
       }
     ]);
     logDiag("hook", "pre_tool_action", { action: "deny", kind: "read_guard" }, { dataDir: sb.dataDir, env: sb.env });
+    logDiag("hook", "pre_tool_action", { action: "deny", kind: "image_guard", contextTokens: 168000 }, { level: "warn", dataDir: sb.dataDir, env: sb.env });
     logDiag("mcp", "test_warn", { reason: "probe" }, { level: "warn", dataDir: sb.dataDir, env: sb.env });
 
     const rep = buildStatsReport({ env: sb.env, dataDir: sb.dataDir, pluginDir: macIns.targetDir, recent: 10 });
@@ -136,8 +137,12 @@ test("installer: platform-specific sidecar/island defaults and CLI stats/logs re
     assert.equal(rep.savings.byKind.read_guard.count, 1);
     assert.equal(rep.cache.sessionsAnalyzed, 1);
     assert.ok(rep.cache.avgWeightedHitRate >= 40 && rep.cache.avgWeightedHitRate <= 100, `expected pct hit rate, got ${rep.cache.avgWeightedHitRate}`);
-    assert.equal(rep.diagnostics.levelCounts.warn >= 1, true);
-    assert.match(formatStatsReport(rep), /read_guard: 1x/);
+    assert.equal(rep.diagnostics.levelCounts.warn >= 2, true);
+    assert.ok(rep.diagnostics.guardrailActions.some((g) => g.kind === "image_guard" && g.count === 1));
+    const formattedStats = formatStatsReport(rep);
+    assert.match(formattedStats, /read_guard: 1x/);
+    assert.match(formattedStats, /upstream_miss=0/);
+    assert.match(formattedStats, /guardrails \(log\):.*image_guard=1/);
 
     const warnLogs = readDiagEntries({ dataDir: sb.dataDir, env: sb.env, level: "warn", comp: "mcp", tail: 10 });
     assert.equal(warnLogs.entries.length, 1);

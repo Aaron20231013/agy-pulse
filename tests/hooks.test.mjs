@@ -205,6 +205,36 @@ test("hooks: session-start, dedup, failed-edit unlock, diff-read redaction, pagi
     const capLog = logs.find((l) => l.event === "pre_tool_action" && l.kind === "read_head_cap");
     assert.ok(capLog && capLog.returnedBytes > 0 && capLog.returnedBytes < 10000);
     assert.ok(logs.some((l) => l.event === "pre_tool_action" && l.kind === "read_guard_large"));
+
+    // High-context image_guard denies main session with flash-preferred guidance and logs contextTokens, while allowing subagents
+    const imgFile = path.join(sb.workDir, "preview.png");
+    fs.writeFileSync(imgFile, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    writeFakeTranscript(sb.agyDir, "conv-img-main", [
+      { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date().toISOString(), content: "check image" },
+      { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date().toISOString(), model: "gemini-4-neon-high", input_tokens: 15000, cache_read_tokens: 150000 }
+    ]);
+    const imgDeny = runHookScript(
+      "src/hooks/pre-tool-use.mjs",
+      { conversation_id: "conv-img-main", cwd: sb.workDir, tool_name: "read_file", tool_input: { Path: imgFile } },
+      sb.env
+    );
+    assert.equal(imgDeny.hookSpecificOutput?.permissionDecision, "deny");
+    assert.match(imgDeny.hookSpecificOutput.permissionDecisionReason, /Model: "flash"/);
+    assert.match(imgDeny.hookSpecificOutput.permissionDecisionReason, /"inherit"/);
+    const imgLog = readDiagLogs(sb.dataDir).find((l) => l.event === "pre_tool_action" && l.kind === "image_guard");
+    assert.ok(imgLog, "expected image_guard log entry");
+    assert.equal(imgLog.contextTokens, 165000);
+
+    writeFakeTranscript(sb.agyDir, "conv-img-sub", [
+      { step_index: 1, source: "SYSTEM", type: "SYSTEM_MESSAGE", created_at: new Date().toISOString(), content: "[Message] sender=conv-img-main recipient=conv-img-sub inspect preview" },
+      { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date().toISOString(), model: "gemini-3-flash", input_tokens: 15000, cache_read_tokens: 150000 }
+    ]);
+    const imgSubAllow = runHookScript(
+      "src/hooks/pre-tool-use.mjs",
+      { conversation_id: "conv-img-sub", cwd: sb.workDir, tool_name: "read_file", tool_input: { Path: imgFile } },
+      sb.env
+    );
+    assert.deepEqual(imgSubAllow, {});
   } finally {
     sb.cleanup();
   }

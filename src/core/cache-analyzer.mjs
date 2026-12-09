@@ -709,6 +709,11 @@ export function analyzeTranscriptCache(
 
   const profile = resolveModelProfile(latestModel);
   const initialTtl = configuredTtl || profile.defaultTtlSec;
+  const matchesTurnPrefix = (cached, targetTotal) =>
+    targetTotal >= 4000 &&
+    cached >= 4000 &&
+    Math.abs(cached - targetTotal) <= Math.max(32, Math.round(targetTotal * 0.001));
+
   const classifyBusts = (ttlSec) => {
     for (let i = 0; i < allTurns.length; i++) {
       const t = allTurns[i];
@@ -734,6 +739,50 @@ export function analyzeTranscriptCache(
         }
       }
     }
+
+    // Reclassify `prefix_change` -> `upstream_miss` ONLY with falsifiable replica-drift evidence:
+    // either this bust turn itself hits a stale pre-previous turn's totalInput, or a later turn
+    // in the same unbroken segment hits a pre-bust turn's totalInput, proving the prefix stayed intact.
+    let segStart = 0;
+    for (let i = 0; i < allTurns.length; i++) {
+      const t = allTurns[i];
+      const prev = i > 0 ? allTurns[i - 1] : null;
+      if (i === 0 || t.isColdStart || t.afterCompaction || (prev?.model && t.model && prev.model !== t.model)) {
+        segStart = i;
+      }
+      if (!t.isBust || t.bustCause !== "prefix_change" || i <= segStart) continue;
+
+      let provenUpstream = false;
+      if (t.cachedTokens >= 4000 && !matchesTurnPrefix(t.cachedTokens, allTurns[i - 1].totalInput)) {
+        for (let m = segStart; m <= i - 2; m++) {
+          if (matchesTurnPrefix(t.cachedTokens, allTurns[m].totalInput)) {
+            provenUpstream = true;
+            break;
+          }
+        }
+      }
+      if (!provenUpstream) {
+        for (let j = i + 1; j < allTurns.length; j++) {
+          const later = allTurns[j];
+          if (later.isColdStart || later.afterCompaction || (t.model && later.model && later.model !== t.model)) {
+            break;
+          }
+          if (later.cachedTokens < 4000) continue;
+          if (matchesTurnPrefix(later.cachedTokens, allTurns[j - 1].totalInput)) continue;
+          for (let m = segStart; m < i; m++) {
+            const pre = allTurns[m];
+            if (pre.totalInput < t.totalInput - 32 && matchesTurnPrefix(later.cachedTokens, pre.totalInput)) {
+              provenUpstream = true;
+              break;
+            }
+          }
+          if (provenUpstream) break;
+        }
+      }
+      if (provenUpstream) {
+        t.bustCause = "upstream_miss";
+      }
+    }
   };
 
   classifyBusts(initialTtl);
@@ -745,7 +794,7 @@ export function analyzeTranscriptCache(
   const postForkAllTurns = forkCreatedAtMs > 0 ? allTurns.filter((t) => !t.isInherited) : allTurns;
   const spectrumSourceTurns = postForkAllTurns.length > 0 ? postForkAllTurns : allTurns;
   const visibleSpectrumTurns = spectrumSourceTurns.slice(-20);
-  const bustsByCause = { ttl_expired: 0, prefix_change: 0, model_switch: 0, context_reset: 0 };
+  const bustsByCause = { ttl_expired: 0, prefix_change: 0, upstream_miss: 0, model_switch: 0, context_reset: 0 };
   let bustCount = 0;
   for (const t of visibleSpectrumTurns) {
     if (t.isBust) {
