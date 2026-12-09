@@ -296,6 +296,32 @@ test("state-db: reads, snapshots, per-file savings budget, WAL/user_version, nes
       store.rememberSessionWorkspace("conv-root-bad", path.parse(monoRoot).root);
       assert.equal(store.resolveSessionWorkspace("conv-root-bad"), "");
 
+      // Cross-repo read from an active preferred session must NOT misattribute to an idle older session matching targetCwd
+      const otherRepo = path.join(sb.root, "other-repo");
+      fs.mkdirSync(otherRepo, { recursive: true });
+      store.rememberSessionWorkspace("conv-old-other", otherRepo);
+      const staleTs = Date.now() - 10 * 60 * 1000;
+      store.db.prepare("UPDATE meta SET updated_at_ms = ? WHERE key = ?").run(staleTs, "workspace:conv-old-other");
+      store.setMeta("last_active_conv", "conv-mono-parent");
+      store.setMeta("last_active_user_at_ms", Date.now());
+      assert.equal(
+        store.findSessionForCwd(otherRepo, { preferredSessionId: "conv-mono-parent", maxStaleMs: 120_000 }),
+        "",
+        "stale idle workspace session must yield to active preferred session on cross-repo tool calls"
+      );
+
+      // Worktree paths are normalized consistently on write
+      store.recordSaving({
+        sessionId: "conv-wt-norm",
+        worktree: monoRoot,
+        kind: "mcp_run_checks",
+        tool: "run_checks",
+        rawBytes: 10000,
+        returnedBytes: 2000
+      });
+      const wtRow = store.db.prepare("SELECT worktree FROM savings_events WHERE session_id = ?").get("conv-wt-norm");
+      assert.equal(wtRow.worktree, normalizePathKey(monoRoot));
+
       store.setMeta("island_manual_conv", "conv-1");
       store.pruneStale(1, 7);
       assert.equal(store.getMeta("island_manual_conv"), "conv-1");
@@ -329,6 +355,12 @@ test("outline extractor, sensitive outline cache skip, and compact unified diff"
     assert.match(jsonOutline, /"scripts"/);
     assert.doesNotMatch(jsonOutline, /"leaf"/);
 
+    // Long Markdown outline is byte-capped so guard responses stay compact
+    const manyHeadings = Array.from({ length: 80 }, (_, i) => `## Section ${i + 1}: ${"Detailed Heading Text ".repeat(3)}`).join("\n\nbody\n\n");
+    const cappedMdOutline = buildOutline(manyHeadings, "guide.md");
+    assert.ok(Buffer.byteLength(cappedMdOutline, "utf8") <= 3072, `outline should stay <=3KB, got ${Buffer.byteLength(cappedMdOutline, "utf8")}`);
+    assert.match(cappedMdOutline, /more symbols omitted/);
+
     // Sensitive file outline must NOT be persisted into outline_cache
     const secretFile = path.join(sb.workDir, ".env.custom");
     fs.writeFileSync(secretFile, "export const tok = 'ghp_abcdefghijklmnopqrstuvwxyz123456';\n", "utf8");
@@ -361,6 +393,12 @@ test("cli-rules identifies filterable commands, compacts diffs/45-line tail, and
   assert.equal(shouldFilterCommand("git diff -- src/app.js").match, false);
   assert.equal(shouldFilterCommand("git status -s").match, false);
   assert.equal(shouldFilterCommand("git log -n 10 --oneline").match, false);
+  assert.equal(shouldFilterCommand("git log -n 8 --format='%h %ai %s'").match, false);
+  assert.equal(shouldFilterCommand("git log -n 5 --pretty=short").match, false);
+  assert.equal(shouldFilterCommand("git log").match, true);
+  assert.equal(shouldFilterCommand("cd app;\nnpm test").match, false);
+  assert.equal(shouldFilterCommand("npm version minor --no-git-tag-version; npm test").match, false);
+  assert.equal(shouldFilterCommand("npm test && git push").match, false);
   assert.equal(shouldFilterCommand("docker logs -f app").match, false);
   assert.equal(shouldFilterCommand("vitest").match, false);
   assert.equal(shouldFilterCommand("vitest run").match, true);

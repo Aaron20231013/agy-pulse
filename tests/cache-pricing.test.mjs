@@ -239,6 +239,18 @@ test("cache-analyzer: post-compact continuity, full-prefix large-delta non-bust,
     assert.equal(a1.recentTurns, a2.recentTurns);
     assert.equal(summarizeConversationBrief({ conversationId: "conv-chunk-cache", transcriptPath: bigPath }, { env: sb.env }).currentContextTokens, 50000);
 
+    // 6. Overnight idle TTL expiration (>3600s) must NOT drag auto TTL into multi-hour values
+    const overnightBase = Date.now() - 32_000_000;
+    const overnightPath = writeFakeTranscript(sb.agyDir, "conv-overnight-ttl", [
+      { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(overnightBase).toISOString(), model: "gemini-4-neon-xhigh", input_tokens: 40000, cache_read_tokens: 0, output_tokens: 500 },
+      { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(overnightBase + 850_000).toISOString(), model: "gemini-4-neon-xhigh", input_tokens: 2000, cache_read_tokens: 40000, output_tokens: 500 },
+      { step_index: 3, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(overnightBase + 850_000 + 27_842_000).toISOString(), model: "gemini-4-neon-xhigh", input_tokens: 45000, cache_read_tokens: 0, output_tokens: 500 }
+    ]);
+    const overnight = analyzeTranscriptCache(overnightPath, { conversationId: "conv-overnight-ttl", dataDir: sb.dataDir, env: sb.env });
+    assert.equal(overnight.bustsByCause.ttl_expired, 1);
+    assert.ok(overnight.cacheTtlSec <= 3600, `overnight auto TTL must be capped <=3600s, got ${overnight.cacheTtlSec}`);
+    assert.equal(overnight.cacheTtlSec, 900);
+
     bigEntries.push({
       step_index: 92,
       source: "MODEL",

@@ -3,6 +3,7 @@ import path from "node:path";
 import { getEffectiveConfig } from "../core/config.mjs";
 import { logDiag, logDiagError } from "../core/diag-log.mjs";
 import { StateStore } from "../core/state-db.mjs";
+import { getSummariesDbStampForEnv } from "../core/summary-meta.mjs";
 import {
   maybePruneDaily,
   readHookStdin,
@@ -70,6 +71,32 @@ async function main() {
     }
 
     if (role.isSubagent) {
+      writeHookOutput({});
+      return;
+    }
+
+    // In a live Antigravity host (summaries DB exists) or when a 0-byte transcript stub was
+    // just created, an unverified SessionStart is typically a freshly spawned subagent whose
+    // parent metadata has not flushed yet. Skip injecting workspace snapshots to avoid
+    // polluting subagent prompts.
+    let isZeroByteTranscript = false;
+    if (transcriptPath) {
+      try {
+        isZeroByteTranscript = fs.statSync(transcriptPath).size === 0;
+      } catch {}
+    }
+    if (ctx.conversationId && !role.verified && (isZeroByteTranscript || Boolean(getSummariesDbStampForEnv()))) {
+      logDiag(
+        "hook",
+        "session_start",
+        {
+          sessionId: ctx.conversationId || ctx.sessionId,
+          injected: false,
+          reason: "unverified_role",
+          roleSource: role.source
+        },
+        { config: cfg }
+      );
       writeHookOutput({});
       return;
     }

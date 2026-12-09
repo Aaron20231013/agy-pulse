@@ -459,6 +459,8 @@ function formatToolCallLabel(tc) {
   return argText ? `${shortName}(${argText})` : shortName;
 }
 
+const AUTO_TTL_MAX_SEC = 3600;
+
 function estimateAutoTtl(turns, defaultTtlSec) {
   let maxWarmGap = 0;
   let minExpiredGap = Infinity;
@@ -473,13 +475,19 @@ function estimateAutoTtl(turns, defaultTtlSec) {
     }
   }
   if (Number.isFinite(minExpiredGap) && minExpiredGap >= 120) {
-    if (maxWarmGap > 0 && maxWarmGap < minExpiredGap) {
-      return Math.round((maxWarmGap + minExpiredGap) / 2);
+    // Overnight / very long idle expirations (> AUTO_TTL_MAX_SEC) only prove eventual expiry;
+    // never let them drag the midpoint above the cap or wildly above observed warm gaps.
+    if (minExpiredGap > AUTO_TTL_MAX_SEC) {
+      return Math.min(AUTO_TTL_MAX_SEC, maxWarmGap > defaultTtlSec ? Math.round(maxWarmGap * 1.15) : defaultTtlSec);
     }
-    return Math.max(180, Math.round(minExpiredGap * 0.85));
+    if (maxWarmGap > 0 && maxWarmGap < minExpiredGap) {
+      const upper = Math.min(minExpiredGap, Math.max(defaultTtlSec, Math.round(maxWarmGap * 1.5)));
+      return Math.min(AUTO_TTL_MAX_SEC, Math.round((maxWarmGap + upper) / 2));
+    }
+    return Math.min(AUTO_TTL_MAX_SEC, Math.max(180, Math.round(minExpiredGap * 0.85)));
   }
   if (maxWarmGap > defaultTtlSec) {
-    return Math.min(3600, Math.round(maxWarmGap * 1.15));
+    return Math.min(AUTO_TTL_MAX_SEC, Math.round(maxWarmGap * 1.15));
   }
   return defaultTtlSec;
 }

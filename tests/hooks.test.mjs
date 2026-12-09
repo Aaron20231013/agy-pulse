@@ -136,6 +136,21 @@ test("hooks: session-start, dedup, failed-edit unlock, diff-read redaction, pagi
     assert.equal(noCap.decision, "allow");
     assert.equal(noCap.overwrite, undefined);
 
+    // 3b2. 24-45KB file where 250-line head cap saves <4KB/<15% (e.g. SKILL.md trailing lines) skips capping
+    const nearFullSkill = path.join(sb.workDir, "pptx-SKILL.md");
+    const skillLines = [
+      ...Array.from({ length: 250 }, (_, i) => `Line ${i + 1}: ${"documentation guidance text ".repeat(4)}`),
+      ...Array.from({ length: 6 }, (_, i) => `Trailing rule ${i + 1}: final checklist`)
+    ];
+    fs.writeFileSync(nearFullSkill, `${skillLines.join("\n")}\n`, "utf8");
+    const noTinyCap = runHookScript(
+      "src/hooks/pre-tool-use.mjs",
+      { common: { conversationId: "conv-head-cap", cwd: sb.workDir }, toolCall: { name: "read_file", args: { Path: nearFullSkill } } },
+      sb.env
+    );
+    assert.equal(noTinyCap.decision, "allow");
+    assert.equal(noTinyCap.overwrite, undefined, "tiny head-cap savings (<4KB/<15%) must not truncate trailing lines");
+
     // 3c. EndLine-only request on large file is treated as explicit 1..EndLine (not blind read)
     const hugeVue = path.join(sb.workDir, "BigView.vue");
     fs.writeFileSync(hugeVue, `<script setup>\nexport function hugeEntry() {}\n${"const x = 'padding_text_line';\n".repeat(2000)}</script>\n`, "utf8");
@@ -145,6 +160,16 @@ test("hooks: session-start, dedup, failed-edit unlock, diff-read redaction, pagi
       sb.env
     );
     assert.equal(endOnly.decision, "allow");
+
+    // 3c2. Explicit range slightly over 400 lines (401..500) on large file is gently capped instead of hard-denied
+    const softRange = runHookScript(
+      "src/hooks/pre-tool-use.mjs",
+      { common: { conversationId: "conv-A", cwd: sb.workDir }, toolCall: { name: "read_file", args: { Path: hugeVue, StartLine: 1, EndLine: 450 } } },
+      sb.env
+    );
+    assert.equal(softRange.decision, "allow");
+    assert.equal(softRange.overwrite?.StartLine, 1);
+    assert.equal(softRange.overwrite?.EndLine, 400);
 
     // 3d. IsDaemon: true skips cli-filter rewrite
     const daemonRes = runHookScript(
@@ -321,7 +346,12 @@ test("hooks: multi-session anti-hijack, subagent recovery, idle wake-up guard, a
     fs.mkdirSync(raceLogDir, { recursive: true });
     const raceTranscript = path.join(raceLogDir, "transcript.jsonl");
     fs.writeFileSync(raceTranscript, "", "utf8");
-    runHookScript("src/hooks/session-start.mjs", { conversationId: "conv-sub-race", cwd: sb.workDir, modelName: "gemini-4-hydrogen" }, sb.env);
+    const raceSess = runHookScript(
+      "src/hooks/session-start.mjs",
+      { conversationId: "conv-sub-race", cwd: sb.workDir, modelName: "gemini-4-hydrogen" },
+      sb.env
+    );
+    assert.deepEqual(raceSess, {}, "unverified 0-byte SessionStart stub must not inject workspace snapshot into subagents");
     withStore(sb.dataDir, (st) => {
       assert.equal(st.getMeta("conv_role:conv-sub-race", null), null, "0-byte transcript must not cache main role");
       assert.equal(st.resolveSessionWorkspace("conv-sub-race"), "", "unverified SessionStart must not persist workspace");
