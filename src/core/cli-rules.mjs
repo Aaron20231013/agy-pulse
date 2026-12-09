@@ -19,6 +19,8 @@ const FILTERABLE_PATTERNS = [
 
 const UNSAFE_SHELL_REWRITE_RE = /(?:<<|>>|>\s*[^&]|<\s*\S|\bssh\b|\bdocker\s+exec\b|\bvim?\b|\bnano\b|\bless\b|\bmore\b)/i;
 const STREAMING_FLAG_RE = /(?:^|\s)(?:-f|--follow|-w|--watch)\b/i;
+const SIDE_EFFECT_ORCHESTRATION_RE =
+  /\b(?:npm|pnpm|yarn|bun)\s+(?:version|publish)\b|\bgit\s+(?:-C\s+\S+\s+)?(?:commit|push|rebase|merge|cherry-pick|reset|checkout|switch|tag)\b/i;
 
 function stripQuotedText(cmd) {
   return String(cmd || "").replace(/"(?:\\.|[^"\\])*"|'[^']*'/g, " ");
@@ -31,9 +33,15 @@ function isAlreadyCompactGit(unquoted) {
     return true;
   }
   const logMatch = /^\s*git\s+(?:-C\s+\S+\s+)?log\b([^\n]*)$/i.exec(unquoted);
-  if (logMatch && /--oneline\b/i.test(logMatch[1])) {
-    const cnt = /(?:\s-n\s*|\s--max-count=|\s-)(\d+)\b/.exec(logMatch[1]);
-    if (cnt && Number(cnt[1]) > 0 && Number(cnt[1]) <= 30) {
+  if (logMatch) {
+    const args = logMatch[1];
+    const cnt = /(?:\s-n\s*|\s--max-count=|\s-)(\d+)\b/.exec(args);
+    const count = cnt ? Number(cnt[1]) : 0;
+    if (
+      count > 0 &&
+      count <= 30 &&
+      /(?:--oneline\b|--format(?:=|\s|$)|--pretty(?:=|\s|$)|--name-only\b|--name-status\b|--shortstat\b)/i.test(args)
+    ) {
       return true;
     }
   }
@@ -44,12 +52,15 @@ export function shouldFilterCommand(cmd) {
   if (typeof cmd !== "string") return { match: false, rule: "" };
   const trimmed = cmd.trim();
   if (!trimmed || trimmed.length > 4000) return { match: false, rule: "" };
+  // Never wrap multi-line scripts (e.g. release/deploy orchestrations) in a base64 cli-filter wrapper
+  if (/[\r\n]/.test(trimmed)) return { match: false, rule: "" };
   if (trimmed.includes("cli-filter.mjs") || trimmed.includes("AGY_PULSE_NO_FILTER")) {
     return { match: false, rule: "" };
   }
   if (UNSAFE_SHELL_REWRITE_RE.test(trimmed)) return { match: false, rule: "" };
   const unquoted = stripQuotedText(trimmed);
   if (STREAMING_FLAG_RE.test(unquoted)) return { match: false, rule: "" };
+  if (SIDE_EFFECT_ORCHESTRATION_RE.test(unquoted)) return { match: false, rule: "" };
   // Vitest without `run` defaults to watch mode; never buffer a watch session
   if (/(?:^|&&|\|\||;)\s*vitest\b/i.test(unquoted) && !/\brun\b/i.test(unquoted)) {
     return { match: false, rule: "" };

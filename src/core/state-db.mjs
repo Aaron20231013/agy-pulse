@@ -34,6 +34,12 @@ function safeInt(v, fallback = 0) {
   return Number.isFinite(n) ? Math.max(0, Math.floor(n)) : fallback;
 }
 
+function normalizeWorktree(worktree) {
+  const raw = String(worktree || "").trim();
+  if (!raw) return "";
+  return normalizePathKey(raw) || raw;
+}
+
 const SLEEP_BUF = typeof SharedArrayBuffer === "function" ? new Int32Array(new SharedArrayBuffer(4)) : null;
 function sleepSync(ms) {
   if (SLEEP_BUF) {
@@ -309,7 +315,10 @@ export class StateStore {
     return typeof v === "string" ? v : "";
   }
 
-  findSessionForCwd(targetCwd, { preferredSessionId = "", isExcluded = null } = {}) {
+  findSessionForCwd(
+    targetCwd,
+    { preferredSessionId = "", isExcluded = null, maxStaleMs = 0, getActivityMs = null, nowMs = Date.now() } = {}
+  ) {
     if (!targetCwd || typeof targetCwd !== "string") return "";
     const targetKey = normalizePathKey(targetCwd);
     if (!targetKey) return "";
@@ -331,7 +340,19 @@ export class StateStore {
     ).all();
     if (!rows || rows.length === 0) return "";
 
-    const turnStmt = this._stmt("SELECT updated_at_ms FROM meta WHERE key = ?");
+    const metaTimeStmt = this._stmt("SELECT updated_at_ms FROM meta WHERE key = ?");
+    const computeActivityMs = (sid, fallbackMs = 0) => {
+      const turnRow = metaTimeStmt.get(`turn_seq:${sid}`);
+      const syncRow = metaTimeStmt.get(`transcript_sync:${sid}`);
+      const extMs = typeof getActivityMs === "function" ? Number(getActivityMs(sid) || 0) : 0;
+      return Math.max(
+        Number(turnRow?.updated_at_ms || 0),
+        Number(syncRow?.updated_at_ms || 0),
+        Number(fallbackMs || 0),
+        Number.isFinite(extMs) ? extMs : 0
+      );
+    };
+
     let best = null;
     for (const row of rows) {
       const sid = String(row.key || "").slice("workspace:".length).trim();
@@ -344,8 +365,7 @@ export class StateStore {
       const score = matchScore(wsPath);
       if (score <= 0) continue;
       if (typeof isExcluded === "function" && isExcluded(sid)) continue;
-      const turnRow = turnStmt.get(`turn_seq:${sid}`);
-      const activityMs = Number(turnRow?.updated_at_ms || row.updated_at_ms || 0);
+      const activityMs = computeActivityMs(sid, row.updated_at_ms);
       const isPref = pref && sid === pref ? 1 : 0;
       if (
         !best ||
@@ -356,7 +376,21 @@ export class StateStore {
         best = { sid, score, isPref, activityMs };
       }
     }
-    return best ? best.sid : "";
+    if (!best) return "";
+    // Avoid misattributing cross-repo reads from an active preferred session to an older idle
+    // session whose workspace happened to match targetCwd.
+    if (maxStaleMs > 0 && pref && best.sid !== pref && !(typeof isExcluded === "function" && isExcluded(pref))) {
+      const lastActiveUserMs = Number(this.getMeta("last_active_user_at_ms", 0) || 0);
+      const prefWsRow = metaTimeStmt.get(`workspace:${pref}`);
+      const prefActivityMs = Math.max(
+        computeActivityMs(pref, prefWsRow?.updated_at_ms || 0),
+        String(this.getMeta("last_active_conv", "") || "").trim() === pref ? lastActiveUserMs : 0
+      );
+      if (nowMs - best.activityMs > maxStaleMs && prefActivityMs > best.activityMs && nowMs - prefActivityMs <= maxStaleMs) {
+        return "";
+      }
+    }
+    return best.sid;
   }
 
   getFileRead(sessionId, absPath, subagentId = "") {
@@ -533,7 +567,7 @@ export class StateStore {
       ).run(
         Date.now(),
         String(sessionId || "default"),
-        String(worktree || ""),
+        normalizeWorktree(worktree),
         String(kind || "other"),
         String(tool || ""),
         String(filePath || ""),
@@ -600,7 +634,7 @@ export class StateStore {
       ).run(
         Date.now(),
         sid,
-        String(worktree || ""),
+        normalizeWorktree(worktree),
         String(kind || "mcp_read_slices"),
         String(tool || ""),
         normPath,

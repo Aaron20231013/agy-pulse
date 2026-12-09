@@ -101,6 +101,18 @@ function extractPathHintFromToolArgs(toolArgs = {}) {
   return "";
 }
 
+const CWD_MATCH_MAX_STALE_MS = 2 * 60 * 1000;
+
+function getSessionTranscriptMtimeMs(sid) {
+  if (!sid) return 0;
+  try {
+    const found = findTranscriptForConversation(sid, { exactOnly: true });
+    return Number(found?.mtimeMs || 0);
+  } catch {
+    return 0;
+  }
+}
+
 function resolveActiveSessionAttribution(toolArgs = {}) {
   try {
     const s = getStore();
@@ -115,7 +127,9 @@ function resolveActiveSessionAttribution(toolArgs = {}) {
     if (hintCwd) {
       const matched = s.findSessionForCwd(hintCwd, {
         preferredSessionId: preferred,
-        isExcluded: (sid) => Boolean(getSessionMeta(sid)?.isSubagent)
+        isExcluded: (sid) => Boolean(getSessionMeta(sid)?.isSubagent),
+        maxStaleMs: CWD_MATCH_MAX_STALE_MS,
+        getActivityMs: getSessionTranscriptMtimeMs
       });
       if (matched) return { sessionId: matched, source: "cwd_match", hintCwd };
     }

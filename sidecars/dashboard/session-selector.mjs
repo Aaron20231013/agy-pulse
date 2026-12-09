@@ -96,12 +96,30 @@ export function createSessionSelector({ store, env = process.env, dataDir = "" }
 
     let newestSummaryUser = null;
     let newestView = null;
+    let curRecentItem = null;
     for (const item of recentMain) {
-      if (item.lastUserInputAtMs > 0 && (!newestSummaryUser || item.lastUserInputAtMs > newestSummaryUser.lastUserInputAtMs)) {
-        newestSummaryUser = item;
+      if (lastIslandConvId && item.conversationId === lastIslandConvId) {
+        curRecentItem = item;
       }
-      if (item.lastUserViewAtMs > 0 && (!newestView || item.lastUserViewAtMs > newestView.lastUserViewAtMs)) {
-        newestView = item;
+      if (item.lastUserInputAtMs > 0) {
+        const tiePrefCur =
+          newestSummaryUser &&
+          item.lastUserInputAtMs === newestSummaryUser.lastUserInputAtMs &&
+          item.conversationId === lastIslandConvId;
+        if (!newestSummaryUser || item.lastUserInputAtMs > newestSummaryUser.lastUserInputAtMs || tiePrefCur) {
+          newestSummaryUser = item;
+        }
+      }
+      if (item.lastUserViewAtMs > 0) {
+        // When multiple open IDE windows share an identical last_user_view_time millisecond,
+        // keep the currently displayed island conversation instead of ping-ponging on mtime.
+        const tiePrefCur =
+          newestView &&
+          item.lastUserViewAtMs === newestView.lastUserViewAtMs &&
+          item.conversationId === lastIslandConvId;
+        if (!newestView || item.lastUserViewAtMs > newestView.lastUserViewAtMs || tiePrefCur) {
+          newestView = item;
+        }
       }
     }
     if (newestSummaryUser) {
@@ -111,22 +129,48 @@ export function createSessionSelector({ store, env = process.env, dataDir = "" }
         kind: "summary_user"
       });
     }
+    if (
+      curRecentItem &&
+      curRecentItem.lastUserInputAtMs > 0 &&
+      curRecentItem.conversationId !== newestSummaryUser?.conversationId
+    ) {
+      candidates.push({
+        convId: curRecentItem.conversationId,
+        tsMs: curRecentItem.lastUserInputAtMs,
+        kind: "summary_user"
+      });
+    }
+    const isSameTabManualHeartbeatFor = (item) =>
+      Boolean(manual.convId && manual.atMs > 0 && manual.baseViewConv) &&
+      item.conversationId === manual.baseViewConv &&
+      item.conversationId !== manual.convId &&
+      item.lastUserViewAtMs > manual.atMs;
+
     if (newestView) {
       // Antigravity periodically ticks last_user_view_time for the active tab while the user stays
       // on it. Ignore same-tab view heartbeats against an active manual chip override, while still
       // following genuine tab switches to any different conversation immediately.
-      const isSameTabManualHeartbeat =
-        Boolean(manual.convId && manual.atMs > 0 && manual.baseViewConv) &&
-        newestView.conversationId === manual.baseViewConv &&
-        newestView.conversationId !== manual.convId &&
-        newestView.lastUserViewAtMs > manual.atMs;
-      if (!isSameTabManualHeartbeat) {
+      if (!isSameTabManualHeartbeatFor(newestView)) {
         candidates.push({
           convId: newestView.conversationId,
           tsMs: newestView.lastUserViewAtMs,
           kind: "view"
         });
       }
+    }
+    // Keep the current island conversation's own view timestamp in candidates so hysteresis
+    // can compare against it when two open windows refresh last_user_view_time within 1.5s.
+    if (
+      curRecentItem &&
+      curRecentItem.lastUserViewAtMs > 0 &&
+      curRecentItem.conversationId !== newestView?.conversationId &&
+      !isSameTabManualHeartbeatFor(curRecentItem)
+    ) {
+      candidates.push({
+        convId: curRecentItem.conversationId,
+        tsMs: curRecentItem.lastUserViewAtMs,
+        kind: "view"
+      });
     }
 
     candidates.sort((a, b) => b.tsMs - a.tsMs);
@@ -205,8 +249,15 @@ export function createSessionSelector({ store, env = process.env, dataDir = "" }
     for (const item of recentMain) {
       if (item.lastUserInputAtMs >= maxTs) maxTs = item.lastUserInputAtMs + 1;
       if (item.lastUserViewAtMs >= maxTs) maxTs = item.lastUserViewAtMs + 1;
-      if (item.lastUserViewAtMs > 0 && (!newestView || item.lastUserViewAtMs > newestView.lastUserViewAtMs)) {
-        newestView = item;
+      if (item.lastUserViewAtMs > 0) {
+        const tiePrefOther =
+          newestView &&
+          item.lastUserViewAtMs === newestView.lastUserViewAtMs &&
+          newestView.conversationId === cleanId &&
+          item.conversationId !== cleanId;
+        if (!newestView || item.lastUserViewAtMs > newestView.lastUserViewAtMs || tiePrefOther) {
+          newestView = item;
+        }
       }
     }
     setManualSelectionState(cleanId, maxTs, newestView?.conversationId || "");

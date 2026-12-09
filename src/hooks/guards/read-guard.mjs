@@ -8,6 +8,9 @@ import { buildCompactUnifiedDiff } from "../../core/text-diff.mjs";
 import { resolveConversationRole, syncTranscriptToStore } from "../runtime.mjs";
 
 const MAX_EXPLICIT_RANGE_LINES = 400;
+const SOFT_CAP_EXPLICIT_RANGE_LINES = 500;
+const READ_HEAD_MIN_SAVINGS_BYTES = 4096;
+const READ_HEAD_MIN_SAVINGS_RATIO = 0.15;
 const READ_FILE_MAX_BYTES = 46080;
 const NOISE_EXTS = new Set([".lock", ".map", ".svg", ".csv", ".tsv", ".log", ".har", ".snap"]);
 const NOISE_NAMES = new Set(["package-lock.json", "yarn.lock", "pnpm-lock.yaml", "cargo.lock", "poetry.lock", "composer.lock"]);
@@ -95,6 +98,30 @@ function measureHeadSlice(absPath, maxLines, fileSize) {
         fs.closeSync(fd);
       } catch {}
     }
+  }
+}
+
+function measureRangeSlice(absPath, reqStart, reqEnd, fileSize) {
+  const fallbackBytes = Math.min(fileSize, READ_FILE_MAX_BYTES, Math.max(256, (reqEnd - reqStart + 1) * 64));
+  if (!absPath || reqEnd < reqStart || fileSize <= 0) {
+    return { bytes: fallbackBytes, actualEndLine: reqEnd };
+  }
+  try {
+    const content = fs.readFileSync(absPath, "utf8");
+    const lines = content.split(/\r?\n/);
+    const startIdx = Math.max(0, reqStart - 1);
+    const endIdx = Math.min(lines.length - 1, reqEnd - 1);
+    let accBytes = 0;
+    let lastFitLine = reqStart;
+    for (let i = startIdx; i <= endIdx; i++) {
+      const lb = Buffer.byteLength(lines[i], "utf8") + 1;
+      if (accBytes + lb > READ_FILE_MAX_BYTES) break;
+      accBytes += lb;
+      lastFitLine = i + 1;
+    }
+    return { bytes: Math.max(1, accBytes), actualEndLine: lastFitLine };
+  } catch {
+    return { bytes: fallbackBytes, actualEndLine: reqEnd };
   }
 }
 
@@ -326,6 +353,53 @@ function applyLargeFileGuard({ ctx, cfg, store, absPath, st, isSensitive, hasExp
   }
 
   if (st.size > cfg.maxReadBytes) {
+    // When the caller already requested an explicit slice that only slightly exceeds 400 lines
+    // (401..500 lines), gently cap EndLine to 400 lines instead of failing the call with a deny.
+    if (hasExplicitRange && rangeSpan > MAX_EXPLICIT_RANGE_LINES && rangeSpan <= SOFT_CAP_EXPLICIT_RANGE_LINES) {
+      const useLower = "startLine" in ctx.toolInput || "endLine" in ctx.toolInput;
+      const startKey = useLower ? "startLine" : "StartLine";
+      const endKey = useLower ? "endLine" : "EndLine";
+      const cappedEnd = reqStart + MAX_EXPLICIT_RANGE_LINES - 1;
+      const slice = measureRangeSlice(absPath, reqStart, cappedEnd, st.size);
+      store.upsertFileRead({
+        sessionId: ctx.sessionId,
+        subagentId: ctx.subagentId,
+        absPath,
+        mtimeMs: st.mtimeMs,
+        fileSize: st.size,
+        startLine: reqStart,
+        endLine: slice.actualEndLine,
+        isFull: false,
+        readBytes: slice.bytes,
+        turnSeq,
+        contextTokens: latestContextTokens
+      });
+      store.recordFileReadSaving({
+        sessionId: ctx.sessionId,
+        worktree: ctx.cwd,
+        kind: "read_guard_large",
+        tool: ctx.toolName,
+        filePath: absPath,
+        fileSize: st.size,
+        returnedBytes: slice.bytes
+      });
+      logAction(cfg, {
+        action: "rewrite",
+        kind: "read_guard_large",
+        tool: ctx.toolName,
+        sessionId: ctx.sessionId,
+        target: path.basename(absPath),
+        requestedSpan: rangeSpan,
+        cappedEndLine: cappedEnd,
+        rawBytes: st.size,
+        returnedBytes: slice.bytes
+      });
+      return allowWithUpdate(
+        { [startKey]: reqStart, [endKey]: cappedEnd },
+        `[agy-pulse] Capped read range of ${path.basename(absPath)} from L${reqStart}-L${reqEnd} to L${reqStart}-L${cappedEnd} (<= ${MAX_EXPLICIT_RANGE_LINES} lines/call; continue from L${cappedEnd + 1} if needed).`
+      );
+    }
+
     const outline = getOrBuildCachedOutline(store, absPath, st, cfg, { sensitive: isSensitive });
     const outBytes = Buffer.byteLength(outline, "utf8");
     store.recordFileReadSaving({
@@ -359,9 +433,12 @@ function applyLargeFileGuard({ ctx, cfg, store, absPath, st, isSensitive, hasExp
     const endKey = useLower ? "endLine" : "EndLine";
     const maxLines = cfg.readHeadMaxLines || 250;
     const head = measureHeadSlice(absPath, maxLines, st.size);
+    const savedBytes = Math.max(0, st.size - head.bytes);
+    const minSavingsBytes = Math.max(READ_HEAD_MIN_SAVINGS_BYTES, Math.floor(st.size * READ_HEAD_MIN_SAVINGS_RATIO));
     // If the entire file already fits in <= maxLines and <= READ_FILE_MAX_BYTES,
-    // skip rewriting so we avoid useless hook notices and preserve full-read snapshots.
-    if (head.fitsAll && st.size <= READ_FILE_MAX_BYTES) {
+    // or capping saves too little (<4 KB or <15%, e.g. SKILL.md trailing lines),
+    // skip rewriting so we avoid useless truncation and preserve full-read snapshots.
+    if ((head.fitsAll || savedBytes < minSavingsBytes) && st.size <= READ_FILE_MAX_BYTES) {
       return null;
     }
     store.upsertFileRead({

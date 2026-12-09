@@ -43,7 +43,9 @@ function detectLang(filePath) {
   return "generic";
 }
 
-export function buildOutline(content, filePath = "", maxItems = 80) {
+const DEFAULT_OUTLINE_MAX_BYTES = 3072;
+
+export function buildOutline(content, filePath = "", maxItems = 80, { maxBytes = DEFAULT_OUTLINE_MAX_BYTES } = {}) {
   const lines = String(content || "").split(/\r?\n/);
   const base = path.basename(filePath || "file");
   const lang = detectLang(filePath);
@@ -102,7 +104,23 @@ export function buildOutline(content, filePath = "", maxItems = 80) {
   if (items.length === 0) {
     return `${header}\n(no structured symbols detected; read targeted line slices)`;
   }
-  return `${header}\n${items.join("\n")}`;
+  const budget = Number.isFinite(maxBytes) && maxBytes >= 256 ? Math.floor(maxBytes) : 0;
+  if (!budget) {
+    return `${header}\n${items.join("\n")}`;
+  }
+  const kept = [header];
+  let usedBytes = Buffer.byteLength(header, "utf8");
+  const reserveBytes = 48;
+  for (let i = 0; i < items.length; i++) {
+    const lineBytes = Buffer.byteLength(items[i], "utf8") + 1;
+    if (i > 0 && usedBytes + lineBytes + reserveBytes > budget) {
+      kept.push(`...(+${items.length - i} more symbols omitted)`);
+      break;
+    }
+    kept.push(items[i]);
+    usedBytes += lineBytes;
+  }
+  return kept.join("\n");
 }
 
 export function getOrBuildCachedOutline(

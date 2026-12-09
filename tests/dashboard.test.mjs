@@ -179,6 +179,29 @@ test("dashboard sidecar: loopback security, 401/403/405/413/415, removed legacy 
     const islandFollowBack2 = await (await fetch(`${bridge.url}/api/status`, { headers: { "X-Pulse-Token": bridge.token } })).json();
     assert.equal(islandFollowBack2.conversationId, "conv-2", "switching back to conv-2 after manual pin cleared must follow immediately");
 
+    // Multi-window identical last_user_view_time (or <=1500ms jitter) must NOT ping-pong away from current island conversation
+    const tiedViewSec = viewBaseSec + 90;
+    fs.writeFileSync(
+      path.join(annDir, "conv-1.pbtxt"),
+      `title:"Conv One" last_user_view_time:{seconds:${tiedViewSec} nanos:500000000}\n`,
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(annDir, "conv-2.pbtxt"),
+      `title:"Conv Two" last_user_view_time:{seconds:${tiedViewSec} nanos:500000000}\n`,
+      "utf8"
+    );
+    const islandTiedHold = await (await fetch(`${bridge.url}/api/status`, { headers: { "X-Pulse-Token": bridge.token } })).json();
+    assert.equal(islandTiedHold.conversationId, "conv-2", "identical last_user_view_time across open windows must preserve current island target");
+
+    fs.writeFileSync(
+      path.join(annDir, "conv-1.pbtxt"),
+      `title:"Conv One" last_user_view_time:{seconds:${tiedViewSec + 1} nanos:100000000}\n`,
+      "utf8"
+    );
+    const islandJitterHold = await (await fetch(`${bridge.url}/api/status`, { headers: { "X-Pulse-Token": bridge.token } })).json();
+    assert.equal(islandJitterHold.conversationId, "conv-2", "sub-1500ms cross-window view jitter must be absorbed by hysteresis");
+
     // Locale switch persists EN / ZH
     const locEnJson = await (
       await fetch(`${bridge.url}/api/island`, {
