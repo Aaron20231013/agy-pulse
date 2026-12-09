@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 
 import { isIdleSystemNotice } from "../src/core/transcript-state.mjs";
-import { makeSandbox, readDiagLogs, runHookScript, withStore, writeFakeTranscript } from "./helpers.mjs";
+import { makeSandbox, readDiagLogs, REPO_ROOT, runHookScript, withStore, writeFakeTranscript } from "./helpers.mjs";
 
 test("hooks: session-start, dedup, failed-edit unlock, diff-read redaction, pagination, head-cap, and 400-line guard", () => {
   const sb = makeSandbox("agy-hooks-read-");
@@ -393,6 +394,36 @@ test("hooks: multi-session anti-hijack, subagent recovery, idle wake-up guard, a
     );
     withStore(sb.dataDir, (st) => {
       assert.deepEqual(st.getMeta("conv_role:conv-sub-legacy"), { role: "subagent", parent: "conv-real-main" });
+    });
+
+    // cli-filter backfills model from transcript tail when subagent skipped PreInvocation sync
+    writeFakeTranscript(sb.agyDir, "conv-sub-cli", [
+      { step_index: 0, source: "SYSTEM", type: "SYSTEM_MESSAGE", created_at: new Date().toISOString(), content: "[Message] sender=conv-real-main recipient=conv-sub-cli" },
+      { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: new Date().toISOString(), model: "gemini-4-neon-xhigh" }
+    ]);
+    const noisyCmd = "node -e \"for (let i = 0; i < 300; i++) console.log('diff line ' + i + ' ' + 'x'.repeat(40));\"";
+    const cliRes = spawnSync(
+      process.execPath,
+      [
+        path.join(REPO_ROOT, "src/hooks/cli-filter.mjs"),
+        "--b64",
+        Buffer.from(noisyCmd, "utf8").toString("base64"),
+        "--rule",
+        "git-diff",
+        "--sid",
+        "conv-sub-cli",
+        "--cwd",
+        sb.workDir
+      ],
+      { encoding: "utf8", env: sb.env, timeout: 30000, windowsHide: true }
+    );
+    assert.equal(cliRes.status, 0, cliRes.stderr);
+    withStore(sb.dataDir, (st) => {
+      const evs = st.getSessionSavingEvents("conv-sub-cli");
+      assert.equal(evs.length, 1);
+      assert.equal(evs[0].kind, "cli_filter");
+      assert.equal(evs[0].model, "gemini-4-neon-xhigh");
+      assert.equal(st.getSessionModel("conv-sub-cli"), "gemini-4-neon-xhigh");
     });
   } finally {
     sb.cleanup();

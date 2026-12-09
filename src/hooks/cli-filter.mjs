@@ -6,6 +6,7 @@ import { logDiag, logDiagError } from "../core/diag-log.mjs";
 import { redactSecrets } from "../core/security.mjs";
 import { buildShellCommand, terminateChildTree } from "../core/shell-exec.mjs";
 import { StateStore } from "../core/state-db.mjs";
+import { findTranscriptForConversation, readTranscriptTail } from "../core/transcript-io.mjs";
 
 function parseArgs(argv) {
   const out = { b64: "", rule: "", sid: "default", cwd: process.cwd() };
@@ -141,13 +142,32 @@ child.on("close", (code, signal) => {
     let store;
     try {
       store = new StateStore({ hookMode: true });
+      const sid = args.sid || "default";
+      let effModel = store.getSessionModel(sid);
+      if (!effModel && sid !== "default") {
+        try {
+          const hit = findTranscriptForConversation(sid, { exactOnly: true });
+          if (hit?.transcriptPath) {
+            const { entries } = readTranscriptTail(hit.transcriptPath, 32768);
+            for (let i = entries.length - 1; i >= 0; i--) {
+              const m = String(entries[i]?.model || "").trim();
+              if (m) {
+                effModel = m;
+                store.setSessionModel(sid, m);
+                break;
+              }
+            }
+          }
+        } catch {}
+      }
       store.recordSaving({
-        sessionId: args.sid || "default",
+        sessionId: sid,
         worktree: args.cwd || "",
         kind: "cli_filter",
         tool: args.rule || "run_command",
         rawBytes: effectiveRawBytes,
-        returnedBytes: res.returnedBytes
+        returnedBytes: res.returnedBytes,
+        model: effModel
       });
       logDiag(
         "cli-filter",

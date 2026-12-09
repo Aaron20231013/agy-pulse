@@ -118,6 +118,7 @@ const subagentHeadCache = createLruCache(SUBAGENT_HEAD_CACHE_MAX);
 const recentMainCache = createLruCache(RECENT_MAIN_CACHE_MAX);
 const convMetaCache = createLruCache(CONV_META_CACHE_MAX);
 const childIdsCache = createLruCache(CHILD_IDS_CACHE_MAX);
+const recentActiveCache = createLruCache(8);
 const pbtxtAnnCache = createLruCache(PBTXT_ANN_CACHE_MAX);
 const schemaColsCache = createLruCache(8);
 
@@ -557,6 +558,57 @@ export function listChildConversationIds(parentConvId, { env = process.env } = {
   const list = [...children];
   childIdsCache.set(cacheKey, list);
   return [...list];
+}
+
+/**
+ * Lists recent active conversation IDs (both main and subagent) from conversation_summaries.db,
+ * prioritizing currently running / non-idle conversations followed by latest modified time.
+ */
+export function listRecentActiveConversationIds({ limit = 20, env = process.env } = {}) {
+  const root = resolveAntigravityRoot(env);
+  const maxItems = Math.max(1, Math.min(40, Number(limit) || 20));
+  const dbStamp = getSummariesDbStamp(root);
+  if (!dbStamp) return [];
+  const cacheKey = `${root}|${maxItems}|${dbStamp}`;
+  const cached = recentActiveCache.get(cacheKey);
+  if (cached) return [...cached];
+
+  const db = openSummariesDb(root);
+  if (!db) return [];
+  const out = [];
+  const seen = new Set();
+  try {
+    const cols = getSummariesCols(db, root, dbStamp);
+    const whereParts = [];
+    if (cols.has("killed")) whereParts.push("COALESCE(killed, 0) = 0");
+    const whereSql = whereParts.length > 0 ? `WHERE ${whereParts.join(" AND ")}` : "";
+
+    const activeExprs = [];
+    if (cols.has("status")) activeExprs.push("status = 'CASCADE_RUN_STATUS_RUNNING'");
+    if (cols.has("not_fully_idle")) activeExprs.push("COALESCE(not_fully_idle, 0) != 0");
+    const orderParts = [];
+    if (activeExprs.length > 0) orderParts.push(`CASE WHEN ${activeExprs.join(" OR ")} THEN 1 ELSE 0 END DESC`);
+    if (cols.has("last_modified_time")) orderParts.push("last_modified_time DESC");
+    if (cols.has("last_user_input_time")) orderParts.push("last_user_input_time DESC");
+    const orderSql = orderParts.length > 0 ? `ORDER BY ${orderParts.join(", ")}` : "";
+
+    const rows = db
+      .prepare(`SELECT conversation_id FROM conversation_summaries ${whereSql} ${orderSql} LIMIT ?`)
+      .all(maxItems);
+    for (const row of rows) {
+      const id = String(row?.conversation_id || "").trim();
+      if (!isSafeConversationId(id) || seen.has(id)) continue;
+      seen.add(id);
+      out.push(id);
+    }
+  } catch {
+  } finally {
+    try {
+      db.close();
+    } catch {}
+  }
+  recentActiveCache.set(cacheKey, out);
+  return [...out];
 }
 
 function parseSqlDateMs(raw) {

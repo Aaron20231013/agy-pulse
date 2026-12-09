@@ -7,10 +7,11 @@ import test from "node:test";
 import { terminateChildTree } from "../src/core/shell-exec.mjs";
 import { APP_VERSION, APP_VERSION_LABEL } from "../src/core/version.mjs";
 import { executeApplyEdits } from "../src/mcp/apply-edits.mjs";
+import { matchTranscriptCallerForMcpCall, unwrapTranscriptArg } from "../src/mcp/attribution.mjs";
 import { executeBatchSearch } from "../src/mcp/batch-search.mjs";
 import { executeReadSlices } from "../src/mcp/read-slices.mjs";
 import { executeRunChecks } from "../src/mcp/run-checks.mjs";
-import { makeSandbox, readDiagLogs, REPO_ROOT, runHookScript, withStore, writeFakeTranscript } from "./helpers.mjs";
+import { makeSandbox, readDiagLogs, REPO_ROOT, runHookScript, seedSummariesDb, withStore, writeFakeTranscript } from "./helpers.mjs";
 
 test("MCP stdio server: initialize, flat schemas, parse error -32700, explicit isError, tools, and JSON-RPC batch", async () => {
   const sb = makeSandbox("agy-mcp-stdio-");
@@ -373,6 +374,191 @@ test("MCP apply_edits, read_slices, run_checks head+tail capture, and workspace 
       { env: sb.env }
     );
     assert.equal(bestEffortAllFail.isError, true);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("MCP attribution: transcript_match resolves cross-repo & subagent callers, skips finished turns, and cwd_match honors transcript mtimeMs", async () => {
+  const sb = makeSandbox("agy-mcp-attr-");
+  try {
+    assert.equal(unwrapTranscriptArg('"Inspect pay channel"'), "Inspect pay channel");
+    assert.equal(unwrapTranscriptArg("Plain summary"), "Plain summary");
+    assert.deepEqual(unwrapTranscriptArg('[{"command":"git status"}]'), [{ command: "git status" }]);
+    assert.equal(unwrapTranscriptArg("[PASS] ok"), "[PASS] ok");
+
+    const wsWork = path.join(sb.root, "knowledge-work");
+    const wsOther = path.join(sb.root, "google-common");
+    const siblingRepo = path.join(sb.root, "pay-channel");
+    fs.mkdirSync(wsWork, { recursive: true });
+    fs.mkdirSync(wsOther, { recursive: true });
+    fs.mkdirSync(siblingRepo, { recursive: true });
+    const siblingFile = path.join(siblingRepo, "ChannelService.java");
+    fs.writeFileSync(siblingFile, `${Array.from({ length: 120 }, (_, i) => `// line ${i + 1} payment channel handler`).join("\n")}\n`, "utf8");
+
+    const nowIso = new Date().toISOString();
+
+    // 1. Cross-repo sibling call: conv-bg (knowledge-work) actively reads sibling pay-channel while conv-active (google-common) is last_active_conv
+    writeFakeTranscript(sb.agyDir, "conv-bg-main", [
+      { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: nowIso, content: "inspect pay-channel" },
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: nowIso,
+        model: "gemini-4-neon-high",
+        tool_calls: [
+          {
+            name: "mcp_agy-pulse_pulse_read_slices",
+            args: {
+              cwd: JSON.stringify(siblingRepo),
+              lineRanges: JSON.stringify(["ChannelService.java:1-5"]),
+              toolSummary: JSON.stringify("Read pay channel handler")
+            }
+          }
+        ]
+      }
+    ]);
+    // Active preferred conversation already finished replying with plain text -> must NOT match
+    writeFakeTranscript(sb.agyDir, "conv-active-other", [
+      { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: nowIso, content: "upgrade service" },
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: nowIso,
+        model: "gemini-4-neon-high",
+        tool_calls: [
+          {
+            name: "mcp_agy-pulse_pulse_read_slices",
+            args: {
+              cwd: JSON.stringify(siblingRepo),
+              lineRanges: JSON.stringify(["ChannelService.java:1-5"]),
+              toolSummary: JSON.stringify("Read pay channel handler")
+            }
+          }
+        ]
+      },
+      {
+        step_index: 2,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: nowIso,
+        model: "gemini-4-neon-high",
+        content: "Finished replying."
+      }
+    ]);
+    // 2. Brand-new subagent calling batch_search on siblingRepo (with truncated queries JSON in transcript, matched via toolSummary + cwd)
+    writeFakeTranscript(sb.agyDir, "conv-sub-research", [
+      { step_index: 0, source: "SYSTEM", type: "SYSTEM_MESSAGE", created_at: nowIso, content: "[Message] sender=conv-bg-main recipient=conv-sub-research" },
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: nowIso,
+        model: "gemini-4-hydrogen-high",
+        tool_calls: [
+          {
+            name: "mcp_agy-pulse_pulse_batch_search",
+            args: {
+              cwd: JSON.stringify(siblingRepo),
+              queries: '[{"type":"text","pattern":"payment',
+              toolSummary: JSON.stringify("Search payment channel handlers")
+            }
+          }
+        ]
+      }
+    ]);
+    // 3. Stale-meta workspace session whose transcript.jsonl was freshly modified (tests fixed getSessionTranscriptMtimeMs in cwd_match)
+    const wsFreshTx = path.join(sb.root, "fresh-tx-repo");
+    fs.mkdirSync(wsFreshTx, { recursive: true });
+    fs.writeFileSync(path.join(wsFreshTx, "target.txt"), "hello world\n", "utf8");
+    writeFakeTranscript(sb.agyDir, "conv-fresh-tx", [
+      { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: nowIso, content: "work in fresh-tx-repo" }
+    ]);
+
+    seedSummariesDb(sb.agyDir, [
+      { id: "conv-bg-main", title: "BG", status: "CASCADE_RUN_STATUS_RUNNING", lastModifiedTime: nowIso },
+      { id: "conv-active-other", title: "Other", status: "CASCADE_RUN_STATUS_IDLE", lastModifiedTime: nowIso }
+      // Intentionally omit conv-sub-research from summaries DB to verify Tier-2 brain scan fallback
+    ]);
+
+    withStore(sb.dataDir, (st) => {
+      st.rememberSessionWorkspace("conv-bg-main", wsWork);
+      st.rememberSessionWorkspace("conv-active-other", wsOther);
+      st.rememberSessionWorkspace("conv-fresh-tx", wsFreshTx);
+      const staleTs = Date.now() - 10 * 60 * 1000;
+      st.db.prepare("UPDATE meta SET updated_at_ms = ? WHERE key = ?").run(staleTs, "workspace:conv-fresh-tx");
+      st.setMeta("last_active_conv", "conv-active-other");
+      st.setMeta("last_active_user_at_ms", Date.now());
+    });
+
+    // Direct unit check on matchTranscriptCallerForMcpCall
+    const directSub = matchTranscriptCallerForMcpCall(
+      "batch_search",
+      { cwd: siblingRepo, queries: [{ type: "text", pattern: "payment" }], toolSummary: "Search payment channel handlers" },
+      { preferredSessionId: "conv-active-other", env: sb.env }
+    );
+    assert.equal(directSub?.sessionId, "conv-sub-research");
+    assert.equal(directSub?.model, "gemini-4-hydrogen-high");
+
+    // End-to-end stdio MCP calls verifying transcript_match (main + subagent) and cwd_match mtimeMs fallback
+    const mcpCalls = spawnSync(process.execPath, [path.join(REPO_ROOT, "src/mcp/server.mjs")], {
+      input:
+        `${JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: {
+            name: "read_slices",
+            arguments: { cwd: siblingRepo, lineRanges: ["ChannelService.java:1-5"], toolSummary: "Read pay channel handler" }
+          }
+        })}\n` +
+        `${JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: "batch_search",
+            arguments: { cwd: siblingRepo, queries: [{ type: "text", pattern: "payment" }], toolSummary: "Search payment channel handlers" }
+          }
+        })}\n` +
+        `${JSON.stringify({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: {
+            name: "batch_search",
+            arguments: { cwd: wsFreshTx, queries: [{ type: "text", pattern: "hello" }], toolSummary: "Unmatched summary fallback" }
+          }
+        })}\n`,
+      encoding: "utf8",
+      env: sb.env,
+      timeout: 30000,
+      windowsHide: true
+    });
+    assert.equal(mcpCalls.status, 0, mcpCalls.stderr);
+
+    const logs = readDiagLogs(sb.dataDir).filter((r) => r.comp === "mcp" && r.event === "tool_call");
+    assert.equal(logs.length, 3);
+    assert.equal(logs[0].sessionId, "conv-bg-main");
+    assert.equal(logs[0].attribution, "transcript_match");
+    assert.equal(logs[1].sessionId, "conv-sub-research");
+    assert.equal(logs[1].attribution, "transcript_match");
+    assert.equal(logs[2].sessionId, "conv-fresh-tx");
+    assert.equal(logs[2].attribution, "cwd_match");
+
+    withStore(sb.dataDir, (st) => {
+      const bgEv = st.getSessionSavingEvents("conv-bg-main");
+      assert.equal(bgEv.length, 1);
+      assert.equal(bgEv[0].model, "gemini-4-neon-high");
+      assert.equal(st.getSessionSavingEvents("conv-active-other").length, 0);
+      assert.equal(st.getSessionModel("conv-sub-research"), "gemini-4-hydrogen-high");
+    });
   } finally {
     sb.cleanup();
   }

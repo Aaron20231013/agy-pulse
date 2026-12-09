@@ -5,9 +5,10 @@ import { getEffectiveConfig } from "../core/config.mjs";
 import { logDiag, logDiagError } from "../core/diag-log.mjs";
 import { StateStore } from "../core/state-db.mjs";
 import { readConversationMeta } from "../core/summary-meta.mjs";
-import { findTranscriptForConversation } from "../core/transcript-io.mjs";
+import { findTranscriptForConversation, getTranscriptPathForConv } from "../core/transcript-io.mjs";
 import { APP_VERSION, APP_VERSION_LABEL } from "../core/version.mjs";
 import { executeApplyEdits } from "./apply-edits.mjs";
+import { matchTranscriptCallerForMcpCall } from "./attribution.mjs";
 import { executeBatchSearch } from "./batch-search.mjs";
 import { executeReadSlices } from "./read-slices.mjs";
 import { executeRunChecks } from "./run-checks.mjs";
@@ -106,17 +107,19 @@ const CWD_MATCH_MAX_STALE_MS = 2 * 60 * 1000;
 function getSessionTranscriptMtimeMs(sid) {
   if (!sid) return 0;
   try {
-    const found = findTranscriptForConversation(sid, { exactOnly: true });
-    return Number(found?.mtimeMs || 0);
+    const tPath = getTranscriptPathForConv(sid);
+    if (!tPath) return 0;
+    return Number(fs.statSync(tPath).mtimeMs || 0);
   } catch {
     return 0;
   }
 }
 
-function resolveActiveSessionAttribution(toolArgs = {}) {
+function resolveActiveSessionAttribution(toolName = "", toolArgs = {}) {
   try {
     const s = getStore();
     const rawLast = String(s.getMeta("last_active_conv", "") || "").trim();
+    const prevMain = String(s.getMeta("prev_main_active_conv", "") || "").trim();
     const lastMeta = getSessionMeta(rawLast);
     const preferred =
       lastMeta?.isSubagent
@@ -124,6 +127,19 @@ function resolveActiveSessionAttribution(toolArgs = {}) {
         : rawLast;
 
     const hintCwd = extractPathHintFromToolArgs(toolArgs);
+    const transcriptHit = matchTranscriptCallerForMcpCall(toolName, toolArgs, {
+      candidateIds: [rawLast, preferred, prevMain].filter(Boolean),
+      preferredSessionId: preferred
+    });
+    if (transcriptHit?.sessionId) {
+      return {
+        sessionId: transcriptHit.sessionId,
+        source: "transcript_match",
+        hintCwd,
+        model: transcriptHit.model || ""
+      };
+    }
+
     if (hintCwd) {
       const matched = s.findSessionForCwd(hintCwd, {
         preferredSessionId: preferred,
@@ -131,19 +147,23 @@ function resolveActiveSessionAttribution(toolArgs = {}) {
         maxStaleMs: CWD_MATCH_MAX_STALE_MS,
         getActivityMs: getSessionTranscriptMtimeMs
       });
-      if (matched) return { sessionId: matched, source: "cwd_match", hintCwd };
+      if (matched) return { sessionId: matched, source: "cwd_match", hintCwd, model: "" };
     }
-    return { sessionId: preferred, source: preferred ? "preferred" : "none", hintCwd };
+    return { sessionId: preferred, source: preferred ? "preferred" : "none", hintCwd, model: "" };
   } catch {
-    return { sessionId: "", source: "error", hintCwd: "" };
+    return { sessionId: "", source: "error", hintCwd: "", model: "" };
   }
 }
 
-function recordToolSavings(toolName, res, cwd, activeConv = "") {
+function recordToolSavings(toolName, res, cwd, activeConv = "", model = "") {
   if (!res) return;
   try {
     const s = getStore();
     const sid = activeConv || "mcp";
+    const effModel = String(model || "").trim();
+    if (effModel && activeConv) {
+      s.setSessionModel(activeConv, effModel);
+    }
     if (toolName === "read_slices" && Array.isArray(res.fileItems) && res.fileItems.length > 0) {
       for (const item of res.fileItems) {
         s.recordFileReadSaving({
@@ -153,7 +173,8 @@ function recordToolSavings(toolName, res, cwd, activeConv = "") {
           tool: toolName,
           filePath: item.path,
           fileSize: item.fileSize,
-          returnedBytes: item.returnedBytes
+          returnedBytes: item.returnedBytes,
+          model: effModel
         });
       }
       return;
@@ -165,7 +186,8 @@ function recordToolSavings(toolName, res, cwd, activeConv = "") {
       kind: `mcp_${toolName}`,
       tool: toolName,
       rawBytes: res.rawBytes,
-      returnedBytes: res.returnedBytes
+      returnedBytes: res.returnedBytes,
+      model: effModel
     });
   } catch (err) {
     logDiagError("mcp", "record_saving_failed", err, { tool: toolName });
@@ -209,24 +231,25 @@ async function handleRequest(msg, emit = writeMessage) {
     const toolArgs = params?.["arguments"] || {};
     const t0 = Date.now();
     const cfg = getEffectiveConfig();
-    const attr = resolveActiveSessionAttribution(toolArgs);
+    const attr = resolveActiveSessionAttribution(name, toolArgs);
     const activeConv = attr.sessionId;
+    const activeModel = attr.model || "";
     try {
       let res;
       if (name === "batch_search") {
         res = await executeBatchSearch(toolArgs);
-        recordToolSavings("batch_search", res, toolArgs.cwd, activeConv);
+        recordToolSavings("batch_search", res, toolArgs.cwd, activeConv, activeModel);
       } else if (name === "read_slices") {
         res = await executeReadSlices(toolArgs, { store: getStore() });
-        recordToolSavings("read_slices", res, toolArgs.cwd, activeConv);
+        recordToolSavings("read_slices", res, toolArgs.cwd, activeConv, activeModel);
       } else if (name === "apply_edits") {
         res = await executeApplyEdits(toolArgs, { store: getStore(), sessionId: activeConv });
         if (Number(res?.rawBytes || 0) > Number(res?.returnedBytes || 0)) {
-          recordToolSavings("apply_edits", res, toolArgs.cwd, activeConv);
+          recordToolSavings("apply_edits", res, toolArgs.cwd, activeConv, activeModel);
         }
       } else if (name === "run_checks") {
         res = await executeRunChecks(toolArgs);
-        recordToolSavings("run_checks", res, toolArgs.cwd, activeConv);
+        recordToolSavings("run_checks", res, toolArgs.cwd, activeConv, activeModel);
       } else {
         emit({
           jsonrpc: "2.0",
