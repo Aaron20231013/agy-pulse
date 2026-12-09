@@ -1,5 +1,5 @@
 import { getEffectiveConfig } from "../core/config.mjs";
-import { logDiagError } from "../core/diag-log.mjs";
+import { logDiag, logDiagError } from "../core/diag-log.mjs";
 import { StateStore } from "../core/state-db.mjs";
 import { handleRunCommand } from "./guards/command-guard.mjs";
 import { handleReadFile } from "./guards/read-guard.mjs";
@@ -55,6 +55,9 @@ async function main() {
   const isCommand = ctx.toolName === "run_command";
   const isRead = ctx.toolName === "read_file" || ctx.toolName === "view_file";
   if (!isCommand && !isRead) {
+    if (!ctx.toolName) {
+      logDiag("hook", "pre_tool_empty_name", { sessionId: ctx.sessionId }, { level: "warn", config: cfg });
+    }
     writeHookOutput(formatPreToolVerdict({ decision: "allow" }, ctx));
     return;
   }

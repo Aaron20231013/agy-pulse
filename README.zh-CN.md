@@ -83,6 +83,9 @@ npm run doctor
 
 安装完成后重启 Google Antigravity，即可在辅助侧边栏打开 **agy-pulse** 面板，桌面同步浮出毛玻璃灵动岛。
 
+- **Linux / 无头 `antigravity-cli` 适配**：在 Linux 下默认跳过侧边栏与桌面灵动岛安装（并写入 `"islandAutoLaunch": false`），同时在不存在 `~/.gemini/antigravity` 时自动识别 `~/.gemini/antigravity-cli` 数据目录。Linux 桌面 IDE 如需网页侧边栏可传 `--with-sidecar`，macOS/Windows 纯 CLI 模式可传 `--no-sidecar`。
+- **SSH 命令行统计与排查日志**：支持 `npm run stats`（`agy-pulse stats [--recent 30] [--json]`）查看护栏拦截、缓存命中与省 token 统计，支持 `npm run logs`（`agy-pulse logs [--tail 40] [--level warn|error] [--comp hook|mcp|cli]`）筛选查看 `~/.agy-pulse/logs/runtime.jsonl`。
+
 ### 卸载
 
 ```bash

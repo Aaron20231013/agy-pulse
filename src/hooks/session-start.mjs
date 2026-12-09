@@ -3,7 +3,7 @@ import path from "node:path";
 import { getEffectiveConfig } from "../core/config.mjs";
 import { logDiag, logDiagError } from "../core/diag-log.mjs";
 import { StateStore } from "../core/state-db.mjs";
-import { getSummariesDbStampForEnv } from "../core/summary-meta.mjs";
+import { getSummariesDbStampForEnv, resolveAntigravityRoot } from "../core/summary-meta.mjs";
 import {
   maybePruneDaily,
   readHookStdin,
@@ -129,7 +129,8 @@ async function main() {
         sessionId: ctx.conversationId || ctx.sessionId,
         injected: true,
         snapshotBytes: Buffer.byteLength(snapshot, "utf8"),
-        roleSource: role.source
+        roleSource: role.source,
+        antigravityRoot: resolveAntigravityRoot()
       },
       { config: cfg }
     );

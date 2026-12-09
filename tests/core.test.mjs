@@ -15,7 +15,8 @@ import {
   listRecentActiveConversationIds,
   listRecentMainConversations,
   parseRawSummaryForkMeta,
-  readConversationMeta
+  readConversationMeta,
+  resolveAntigravityRoot
 } from "../src/core/summary-meta.mjs";
 import { buildCompactUnifiedDiff } from "../src/core/text-diff.mjs";
 import { APP_VERSION_LABEL } from "../src/core/version.mjs";
@@ -71,6 +72,35 @@ test("fs-utils: true LRU eviction, ancestor realpath, path containment, and atom
 
     const missingChild = path.join(sb.workDir, "nested", "new-file.txt");
     assert.ok(resolveRealPathWithAncestors(missingChild).endsWith(path.join("nested", "new-file.txt")));
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("resolveAntigravityRoot: auto-detects antigravity-cli on headless Linux and prefers fresher root", () => {
+  const sb = makeSandbox("agy-core-root-");
+  try {
+    const fakeHome = path.join(sb.root, "home");
+    const cliDir = path.join(fakeHome, ".gemini", "antigravity-cli");
+    const ideDir = path.join(fakeHome, ".gemini", "antigravity");
+    fs.mkdirSync(path.join(cliDir, "brain"), { recursive: true });
+
+    const cleanEnv = { HOME: fakeHome, USERPROFILE: fakeHome };
+    assert.equal(resolveAntigravityRoot(cleanEnv), cliDir);
+
+    // When both exist, prefer whichever has more recent summaries/brain activity
+    fs.mkdirSync(path.join(ideDir, "brain"), { recursive: true });
+    const oldTs = new Date(Date.now() - 60000);
+    const newTs = new Date(Date.now() + 5000);
+    fs.writeFileSync(path.join(ideDir, "conversation_summaries.db"), "old", "utf8");
+    fs.utimesSync(path.join(ideDir, "conversation_summaries.db"), oldTs, oldTs);
+    fs.utimesSync(path.join(ideDir, "brain"), oldTs, oldTs);
+    fs.writeFileSync(path.join(cliDir, "conversation_summaries.db"), "new", "utf8");
+    fs.utimesSync(path.join(cliDir, "conversation_summaries.db"), newTs, newTs);
+    assert.equal(resolveAntigravityRoot(cleanEnv), cliDir);
+
+    // Explicit env override always wins
+    assert.equal(resolveAntigravityRoot({ ...cleanEnv, ANTIGRAVITY_APP_DATA_DIR: ideDir }), ideDir);
   } finally {
     sb.cleanup();
   }

@@ -5,15 +5,17 @@ import test from "node:test";
 
 import { APP_VERSION, APP_VERSION_LABEL, formatVersionLabel } from "../src/core/version.mjs";
 import { installPlugin, runDoctor, uninstallPlugin } from "../src/cli/install.mjs";
-import { makeSandbox, REPO_ROOT } from "./helpers.mjs";
+import { buildStatsReport, formatLogLines, formatStatsReport, readDiagEntries } from "../src/cli/report.mjs";
+import { logDiag } from "../src/core/diag-log.mjs";
+import { makeSandbox, REPO_ROOT, withStore, writeFakeTranscript } from "./helpers.mjs";
 
 test("version sync across package.json, plugin.json, version.mjs, and UI", () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"));
   const plugin = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "plugin.json"), "utf8"));
-  assert.equal(pkg.version, "1.3.7");
+  assert.equal(pkg.version, "1.3.8");
   assert.equal(plugin.version, pkg.version);
   assert.equal(APP_VERSION, pkg.version);
-  assert.equal(APP_VERSION_LABEL, "v1.3.7");
+  assert.equal(APP_VERSION_LABEL, "v1.3.8");
   assert.equal(formatVersionLabel("1.2.0"), "v1.2");
   assert.equal(formatVersionLabel("1.2.3"), "v1.2.3");
   assert.equal(formatVersionLabel("1.3.0-rc.1"), "v1.3.0-rc.1");
@@ -28,14 +30,19 @@ test("installer: atomic staging install, doctor, uninstall lifecycle, and foreig
     const ins = installPlugin({ env: sb.env, silent: true });
     assert.equal(ins.ok, true);
     assert.ok(fs.existsSync(path.join(ins.targetDir, "plugin.json")));
-    assert.ok(fs.existsSync(path.join(ins.targetDir, "sidecars/dashboard/sidecar.json")));
-    assert.ok(fs.existsSync(path.join(ins.targetDir, "sidecars/dashboard/ui/spectrum.js")));
-    assert.ok(fs.existsSync(path.join(ins.targetDir, "sidecars/dashboard/ui/sidecar-bridge.js")));
-    assert.equal(fs.existsSync(path.join(ins.targetDir, "sidecars/dashboard/ui/island.html")), false);
+    const expectSidecar = process.platform !== "linux";
+    assert.equal(ins.sidecarInstalled, expectSidecar);
+    assert.equal(fs.existsSync(path.join(ins.targetDir, "sidecars/dashboard/sidecar.json")), expectSidecar);
+    if (expectSidecar) {
+      assert.ok(fs.existsSync(path.join(ins.targetDir, "sidecars/dashboard/ui/spectrum.js")));
+      assert.ok(fs.existsSync(path.join(ins.targetDir, "sidecars/dashboard/ui/sidecar-bridge.js")));
+      assert.equal(fs.existsSync(path.join(ins.targetDir, "sidecars/dashboard/ui/island.html")), false);
+    }
 
     const doc = runDoctor({ env: sb.env });
     assert.equal(doc.ok, true);
     assert.equal(doc.checks.find((c) => c.name === "plugin_install").ok, true);
+    assert.equal(doc.checks.find((c) => c.name === "sidecar").ok, true);
     assert.equal(doc.checks.find((c) => c.name === "hook_contracts").ok, true);
 
     // Reinstall over existing valid agy-pulse dir creates backup and succeeds atomically
@@ -66,6 +73,75 @@ test("installer: atomic staging install, doctor, uninstall lifecycle, and foreig
       /missing plugin\.json/i
     );
     assert.equal(fs.readFileSync(path.join(foreignTarget, "important-user-file.txt"), "utf8"), "do not overwrite\n");
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("installer: platform-specific sidecar/island defaults and CLI stats/logs reports", () => {
+  const sb = makeSandbox("agy-install-linux-");
+  try {
+    // Linux default skips sidecar/island and sets islandAutoLaunch=false
+    const linuxDefault = installPlugin({ env: sb.env, silent: true, platform: "linux" });
+    assert.equal(linuxDefault.sidecarInstalled, false);
+    assert.equal(fs.existsSync(path.join(linuxDefault.targetDir, "sidecars")), false);
+    const cfgObj = JSON.parse(fs.readFileSync(path.join(sb.dataDir, "config.json"), "utf8"));
+    assert.equal(cfgObj.islandAutoLaunch, false);
+    const linuxDoc = runDoctor({ env: sb.env, platform: "linux" });
+    assert.equal(linuxDoc.ok, true);
+    assert.match(linuxDoc.checks.find((c) => c.name === "sidecar").detail, /skipped/);
+
+    // Linux with explicit --with-sidecar includes sidecar web UI but omits macOS/Windows island scripts
+    const linuxWithSidecar = installPlugin({ env: sb.env, silent: true, platform: "linux", sidecar: true });
+    assert.equal(linuxWithSidecar.sidecarInstalled, true);
+    assert.ok(fs.existsSync(path.join(linuxWithSidecar.targetDir, "sidecars/dashboard/sidecar.json")));
+    assert.equal(fs.existsSync(path.join(linuxWithSidecar.targetDir, "sidecars/dashboard/island-mac.js")), false);
+    assert.equal(fs.existsSync(path.join(linuxWithSidecar.targetDir, "sidecars/dashboard/island-win.ps1")), false);
+
+    // Windows includes only island-win.ps1; macOS includes only island-mac.js
+    const winIns = installPlugin({ env: sb.env, silent: true, platform: "win32" });
+    assert.ok(fs.existsSync(path.join(winIns.targetDir, "sidecars/dashboard/island-win.ps1")));
+    assert.equal(fs.existsSync(path.join(winIns.targetDir, "sidecars/dashboard/island-mac.js")), false);
+
+    const macIns = installPlugin({ env: sb.env, silent: true, platform: "darwin" });
+    assert.ok(fs.existsSync(path.join(macIns.targetDir, "sidecars/dashboard/island-mac.js")));
+    assert.equal(fs.existsSync(path.join(macIns.targetDir, "sidecars/dashboard/island-win.ps1")), false);
+
+    // Verify stats & logs reports against seeded DB, transcript, and diag log
+    withStore(sb.dataDir, (store) => {
+      store.recordSaving({
+        sessionId: "conv-report-1",
+        worktree: sb.workDir,
+        kind: "read_guard",
+        tool: "read_file",
+        rawBytes: 80000,
+        returnedBytes: 2000,
+        model: "gemini-4-neon"
+      });
+    });
+    writeFakeTranscript(sb.agyDir, "conv-report-1", [
+      { type: "USER_INPUT", source: "USER", created_at: "2026-12-09T10:00:00.000Z", text: "check" },
+      {
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-09T10:00:05.000Z",
+        model: "gemini-4-neon",
+        usage: { input_tokens: 10000, cache_read_input_tokens: 8000, output_tokens: 200 }
+      }
+    ]);
+    logDiag("hook", "pre_tool_action", { action: "deny", kind: "read_guard" }, { dataDir: sb.dataDir, env: sb.env });
+    logDiag("mcp", "test_warn", { reason: "probe" }, { level: "warn", dataDir: sb.dataDir, env: sb.env });
+
+    const rep = buildStatsReport({ env: sb.env, dataDir: sb.dataDir, pluginDir: macIns.targetDir, recent: 10 });
+    assert.equal(rep.savings.eventCount, 1);
+    assert.equal(rep.savings.byKind.read_guard.count, 1);
+    assert.equal(rep.cache.sessionsAnalyzed, 1);
+    assert.ok(rep.cache.avgWeightedHitRate >= 40 && rep.cache.avgWeightedHitRate <= 100, `expected pct hit rate, got ${rep.cache.avgWeightedHitRate}`);
+    assert.equal(rep.diagnostics.levelCounts.warn >= 1, true);
+    assert.match(formatStatsReport(rep), /read_guard: 1x/);
+
+    const warnLogs = readDiagEntries({ dataDir: sb.dataDir, env: sb.env, level: "warn", comp: "mcp", tail: 10 });
+    assert.equal(warnLogs.entries.length, 1);
+    assert.match(formatLogLines(warnLogs.entries), /mcp\/test_warn/);
   } finally {
     sb.cleanup();
   }

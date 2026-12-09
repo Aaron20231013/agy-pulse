@@ -1,6 +1,7 @@
 import { getEffectiveConfig } from "../core/config.mjs";
 import { logDiag, logDiagError } from "../core/diag-log.mjs";
 import { StateStore } from "../core/state-db.mjs";
+import { resolveAntigravityRoot } from "../core/summary-meta.mjs";
 import { findTranscriptForConversation, resolveModelProfile } from "../core/transcript-io.mjs";
 import {
   readHookStdin,
@@ -182,6 +183,18 @@ async function main() {
       } else if (nowMs > prevUserAtMs) {
         store.setMeta("last_active_user_at_ms", nowMs);
       }
+      if (isTurnStart) {
+        logDiag(
+          "hook",
+          "pre_invocation_sync",
+          {
+            sessionId: ctx.sessionId,
+            transcriptFound: false,
+            antigravityRoot: resolveAntigravityRoot()
+          },
+          { level: "warn", config: cfg }
+        );
+      }
       writeHookOutput({});
       return;
     }
@@ -208,6 +221,19 @@ async function main() {
       writeHookOutput({});
       return;
     }
+
+    logDiag(
+      "hook",
+      "pre_invocation_sync",
+      {
+        sessionId: ctx.sessionId,
+        transcriptFound: true,
+        model: state.lastModel || ctx.modelName || "",
+        contextTokens: Number(state.latestContextTokens || 0),
+        compactionStep: Number(state.compactionStep ?? -1)
+      },
+      { config: cfg }
+    );
 
     // Multi-session anti-hijack rule: only switch last_active_conv when this conversation
     // has a strictly newer genuine user input (never hijack on background tool loops).

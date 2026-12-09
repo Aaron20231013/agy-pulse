@@ -11,8 +11,11 @@ export function resolveAntigravityRoot(env = process.env) {
     env.ANTIGRAVITY_APP_DATA_DIR,
     env.AGY_APP_DATA_DIR,
     env.ANTIGRAVITY_GEMINI_DIR ? path.join(env.ANTIGRAVITY_GEMINI_DIR, "antigravity") : "",
+    env.ANTIGRAVITY_GEMINI_DIR ? path.join(env.ANTIGRAVITY_GEMINI_DIR, "antigravity-cli") : "",
     env.GEMINI_HOME ? path.join(env.GEMINI_HOME, ".gemini", "antigravity") : "",
-    env.GEMINI_HOME ? path.join(env.GEMINI_HOME, "antigravity") : ""
+    env.GEMINI_HOME ? path.join(env.GEMINI_HOME, ".gemini", "antigravity-cli") : "",
+    env.GEMINI_HOME ? path.join(env.GEMINI_HOME, "antigravity") : "",
+    env.GEMINI_HOME ? path.join(env.GEMINI_HOME, "antigravity-cli") : ""
   ].filter((c) => c && !isUncPath(c));
 
   for (const c of candidates) {
@@ -20,7 +23,28 @@ export function resolveAntigravityRoot(env = process.env) {
     if (!isUncPath(resolved) && fs.existsSync(resolved)) return resolved;
   }
 
-  return path.join(resolveHomeDir(env), ".gemini", "antigravity");
+  const home = resolveHomeDir(env);
+  const ideDir = path.join(home, ".gemini", "antigravity");
+  const cliDir = path.join(home, ".gemini", "antigravity-cli");
+  const ideExists = fs.existsSync(ideDir);
+  const cliExists = fs.existsSync(cliDir);
+  if (ideExists && !cliExists) return ideDir;
+  if (cliExists && !ideExists) return cliDir;
+  if (ideExists && cliExists) {
+    const activityMtime = (dir) => {
+      let best = 0;
+      for (const rel of ["conversation_summaries.db", "brain"]) {
+        try {
+          const st = fs.statSync(path.join(dir, rel));
+          if (st.mtimeMs > best) best = st.mtimeMs;
+        } catch {}
+      }
+      return best;
+    };
+    return activityMtime(cliDir) > activityMtime(ideDir) ? cliDir : ideDir;
+  }
+
+  return ideDir;
 }
 
 function decodeWorkspaceUri(raw) {

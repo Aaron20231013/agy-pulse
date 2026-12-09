@@ -204,6 +204,10 @@ async function handleRequest(msg, emit = writeMessage) {
 
   if (method === "initialize") {
     const proto = params?.protocolVersion || "2024-11-05";
+    logDiag("mcp", "initialize", {
+      protocolVersion: proto,
+      clientName: params?.clientInfo?.name || ""
+    });
     emit({
       jsonrpc: "2.0",
       id,
@@ -312,7 +316,8 @@ const MAX_RX_BYTES = 16 * 1024 * 1024;
 let inFlight = 0;
 let stdinEnded = false;
 
-function shutdownAndExit(code = 0) {
+function shutdownAndExit(code = 0, reason = "normal") {
+  logDiag("mcp", "shutdown", { code, reason }, { level: code === 0 ? "info" : "warn" });
   if (store) {
     try {
       store.close();
@@ -324,7 +329,7 @@ function shutdownAndExit(code = 0) {
 
 function maybeExitAfterDrain() {
   if (stdinEnded && inFlight === 0) {
-    shutdownAndExit(0);
+    shutdownAndExit(0, "stdin_end");
   }
 }
 
@@ -454,9 +459,18 @@ process.stdin.on("end", () => {
 
 process.stdout.on("error", (err) => {
   if (err?.code === "EPIPE" || err?.code === "ERR_STREAM_DESTROYED") {
-    shutdownAndExit(0);
+    shutdownAndExit(0, err.code);
   }
 });
 
-process.on("SIGINT", () => shutdownAndExit(0));
-process.on("SIGTERM", () => shutdownAndExit(0));
+process.on("uncaughtException", (err) => {
+  logDiagError("mcp", "uncaught_exception", err);
+  shutdownAndExit(1, "uncaught_exception");
+});
+process.on("unhandledRejection", (reason) => {
+  const err = reason instanceof Error ? reason : new Error(String(reason || "unhandled rejection"));
+  logDiagError("mcp", "unhandled_rejection", err);
+});
+
+process.on("SIGINT", () => shutdownAndExit(0, "SIGINT"));
+process.on("SIGTERM", () => shutdownAndExit(0, "SIGTERM"));
