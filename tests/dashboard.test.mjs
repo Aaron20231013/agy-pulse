@@ -8,7 +8,7 @@ import vm from "node:vm";
 import { APP_VERSION, APP_VERSION_LABEL } from "../src/core/version.mjs";
 import { IslandLauncher } from "../sidecars/dashboard/island-launcher.mjs";
 import { buildBundledIndexHtml, createDashboardController } from "../sidecars/dashboard/server.mjs";
-import { createFakeLauncher, makeSandbox, REPO_ROOT, writeFakeTranscript } from "./helpers.mjs";
+import { createFakeLauncher, makeSandbox, readDiagLogs, REPO_ROOT, writeFakeTranscript } from "./helpers.mjs";
 
 test("dashboard sidecar: loopback security, 401/403/405/413/415, removed legacy routes, multi-session switching, and plugin cost", async () => {
   const sb = makeSandbox("agy-dash-bridge-");
@@ -219,6 +219,19 @@ test("dashboard sidecar: loopback security, 401/403/405/413/415, removed legacy 
       })
     ).json();
     assert.equal(locZhJson.locale, "zh");
+
+    // Repeated idle PASSIVE WAL checkpoints must deduplicate unchanged diag log entries
+    ctrl.store.setMeta("wal_dedup_probe", "v1");
+    const cp1 = ctrl.checkpointWalOnce();
+    assert.ok(cp1 && cp1.log > 0);
+    ctrl.checkpointWalOnce();
+    const walLogsAfterIdle = readDiagLogs(sb.dataDir).filter((r) => r.event === "wal_checkpoint");
+    assert.equal(walLogsAfterIdle.length, 1, "unchanged idle WAL checkpoint should not emit duplicate log entries");
+    ctrl.store.setMeta("wal_dedup_probe", "x".repeat(Math.max(20000, (cp1.log + 4) * 4096)));
+    const cp3 = ctrl.checkpointWalOnce();
+    assert.ok(cp3 && cp3.log > cp1.log);
+    const walLogsAfterGrowth = readDiagLogs(sb.dataDir).filter((r) => r.event === "wal_checkpoint");
+    assert.equal(walLogsAfterGrowth.length, 2, "WAL page count change should emit a fresh checkpoint log entry");
   } finally {
     await ctrl.close();
     sb.cleanup();

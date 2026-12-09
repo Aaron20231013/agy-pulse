@@ -59,14 +59,26 @@ export function createDashboardController({ dataDir = null, env = process.env, i
   let bridgeUrl = "";
   let dismissTimer = null;
   let dismissTargetPid = 0;
-  const walCheckpointTimer = setInterval(() => {
+  let lastWalDiagKey = "";
+  function checkpointWalOnce() {
     try {
       const cp = store.checkpointWal("PASSIVE");
-      if (cp && cp.log > 0) {
-        logDiag("sidecar", "wal_checkpoint", cp, { dataDir: effectiveDataDir, env: effectiveEnv });
+      if (!cp) return null;
+      if (cp.log > 0 || cp.busy > 0) {
+        const key = `${cp.busy}:${cp.log}:${cp.checkpointed}`;
+        if (cp.busy > 0 || key !== lastWalDiagKey) {
+          lastWalDiagKey = key;
+          logDiag("sidecar", "wal_checkpoint", cp, { dataDir: effectiveDataDir, env: effectiveEnv });
+        }
+      } else {
+        lastWalDiagKey = "";
       }
-    } catch {}
-  }, 15 * 60 * 1000);
+      return cp;
+    } catch {
+      return null;
+    }
+  }
+  const walCheckpointTimer = setInterval(checkpointWalOnce, 15 * 60 * 1000);
   walCheckpointTimer.unref?.();
 
   function clearPendingDismiss(reason = "") {
@@ -359,6 +371,7 @@ export function createDashboardController({ dataDir = null, env = process.env, i
     handleIslandAction,
     launchIsland,
     startBridgeServer,
+    checkpointWalOnce,
     launcher,
     store,
     close
