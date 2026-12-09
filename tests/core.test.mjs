@@ -12,6 +12,7 @@ import { clipUtf8, detectSensitiveFile, isSafeConversationId, redactSecrets } fr
 import { normalizePathKey } from "../src/core/state-db.mjs";
 import {
   detectSubagentFromTranscriptHead,
+  listRecentActiveConversationIds,
   listRecentMainConversations,
   parseRawSummaryForkMeta,
   readConversationMeta
@@ -615,6 +616,20 @@ test("summary-meta parses pbtxt octal UTF-8, Emoji pairs, JSON workspace_uris, a
     assert.equal(recent[0].conversationId, "conv-fork-child");
     assert.equal(recent[0].lastUserViewAtMs, viewSec * 1000 + 288);
     assert.ok(newerInputTx);
+
+    // listRecentActiveConversationIds prioritizes running conversations (including subagents) over idle ones
+    seedSummariesDb(sb.agyDir, [
+      {
+        id: "conv-sub-running",
+        parentId: "conv-fork-child",
+        nestingDepth: 1,
+        status: "CASCADE_RUN_STATUS_RUNNING",
+        lastModifiedTime: new Date((viewSec - 900) * 1000).toISOString()
+      }
+    ]);
+    const activeIds = listRecentActiveConversationIds({ limit: 5, env: sb.env });
+    assert.equal(activeIds[0], "conv-sub-running");
+    assert.ok(activeIds.includes("conv-newer-input"));
   } finally {
     sb.cleanup();
   }

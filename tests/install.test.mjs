@@ -10,10 +10,10 @@ import { makeSandbox, REPO_ROOT } from "./helpers.mjs";
 test("version sync across package.json, plugin.json, version.mjs, and UI", () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"));
   const plugin = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "plugin.json"), "utf8"));
-  assert.equal(pkg.version, "1.3.6");
+  assert.equal(pkg.version, "1.3.7");
   assert.equal(plugin.version, pkg.version);
   assert.equal(APP_VERSION, pkg.version);
-  assert.equal(APP_VERSION_LABEL, "v1.3.6");
+  assert.equal(APP_VERSION_LABEL, "v1.3.7");
   assert.equal(formatVersionLabel("1.2.0"), "v1.2");
   assert.equal(formatVersionLabel("1.2.3"), "v1.2.3");
   assert.equal(formatVersionLabel("1.3.0-rc.1"), "v1.3.0-rc.1");
