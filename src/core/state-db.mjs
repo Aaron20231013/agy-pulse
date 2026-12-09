@@ -2,7 +2,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { resolveDefaultDbPath } from "./config.mjs";
-import { createLruCache, normalizePathKey } from "./fs-utils.mjs";
+import { createLruCache, normalizePathKey, resolveHomeDir } from "./fs-utils.mjs";
 
 export { normalizePathKey };
 
@@ -59,7 +59,8 @@ function isBusyErr(err) {
 
 export class StateStore {
   constructor(options = {}) {
-    this.dbPath = options.dbPath ? path.resolve(options.dbPath) : resolveDefaultDbPath(options.env);
+    this.env = options.env || process.env;
+    this.dbPath = options.dbPath ? path.resolve(options.dbPath) : resolveDefaultDbPath(this.env);
     this.hookMode = Boolean(options.hookMode);
     this.db = null;
     this._stmtCache = createLruCache(64);
@@ -317,16 +318,20 @@ export class StateStore {
 
   findSessionForCwd(
     targetCwd,
-    { preferredSessionId = "", isExcluded = null, maxStaleMs = 0, getActivityMs = null, nowMs = Date.now() } = {}
+    { preferredSessionId = "", isExcluded = null, maxStaleMs = 0, getActivityMs = null, nowMs = Date.now(), env = this.env } = {}
   ) {
     if (!targetCwd || typeof targetCwd !== "string") return "";
     const targetKey = normalizePathKey(targetCwd);
     if (!targetKey) return "";
+    const homeRaw = resolveHomeDir(env || this.env);
+    const homeKey = homeRaw ? normalizePathKey(homeRaw) : "";
 
     const matchScore = (wsRaw) => {
       const wsKey = normalizePathKey(wsRaw);
       if (!wsKey) return 0;
       if (targetKey === wsKey) return wsKey.length + 1;
+      // Never let a $HOME workspace act as a wildcard ancestor matching every repo under home.
+      if (homeKey && wsKey === homeKey) return 0;
       const prefix = wsKey.endsWith(path.sep) ? wsKey : `${wsKey}${path.sep}`;
       if (targetKey.startsWith(prefix)) return wsKey.length;
       return 0;
@@ -821,7 +826,7 @@ export class StateStore {
       this._stmt("DELETE FROM outline_cache WHERE updated_at_ms < ?").run(cutoffMs);
       this._stmt("DELETE FROM savings_events WHERE ts_ms < ?").run(savingsCutoffMs);
       this._stmt(
-        "DELETE FROM meta WHERE updated_at_ms < ? AND key NOT IN ('last_active_conv','last_active_user_at_ms','prev_main_active_conv','prev_main_user_at_ms','last_prune_ms','island_panel_conv','island_panel_signal_ms','island_manual_conv','island_manual_at_ms')"
+        "DELETE FROM meta WHERE updated_at_ms < ? AND key NOT IN ('last_active_conv','last_active_user_at_ms','prev_main_active_conv','prev_main_user_at_ms','last_prune_ms','island_panel_conv','island_panel_signal_ms','island_manual_conv','island_manual_at_ms','island_manual_base_view_conv')"
       ).run(cutoffMs);
     });
     this.checkpointWal("TRUNCATE");

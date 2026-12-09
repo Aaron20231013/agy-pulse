@@ -151,7 +151,7 @@ function compactTestOrBuildLog(text, maxBytes, { exitCode = 0 } = {}) {
 
   const out = [`[agy-pulse cli-filter: compacted ${lines.length} lines -> <=${maxBytes}B]`];
   if (failIdx.length > 0) {
-    out.push("--- Failures / Errors ---");
+    out.push(exitCode === 0 ? "--- Key Matches ---" : "--- Failures / Errors ---");
     const picked = new Set();
     for (const idx of failIdx.slice(0, 12)) {
       for (let j = Math.max(0, idx - 1); j <= Math.min(lines.length - 1, idx + 4); j++) {

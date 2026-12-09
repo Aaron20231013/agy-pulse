@@ -310,6 +310,19 @@ test("state-db: reads, snapshots, per-file savings budget, WAL/user_version, nes
         "stale idle workspace session must yield to active preferred session on cross-repo tool calls"
       );
 
+      // $HOME workspace only matches exact $HOME, never acting as a wildcard ancestor for repos under home
+      const fakeHome = path.join(sb.root, "fake-home");
+      const fakeRepo = path.join(fakeHome, "repo-under-home");
+      fs.mkdirSync(fakeRepo, { recursive: true });
+      const homeEnv = { ...sb.env, HOME: fakeHome, USERPROFILE: fakeHome };
+      store.rememberSessionWorkspace("conv-home-dir", fakeHome);
+      assert.equal(store.findSessionForCwd(fakeHome, { env: homeEnv }), "conv-home-dir");
+      assert.equal(
+        store.findSessionForCwd(fakeRepo, { env: homeEnv }),
+        "",
+        "$HOME workspace must not wildcard-match child repositories under home"
+      );
+
       // Worktree paths are normalized consistently on write
       store.recordSaving({
         sessionId: "conv-wt-norm",
@@ -323,8 +336,12 @@ test("state-db: reads, snapshots, per-file savings budget, WAL/user_version, nes
       assert.equal(wtRow.worktree, normalizePathKey(monoRoot));
 
       store.setMeta("island_manual_conv", "conv-1");
+      store.setMeta("island_manual_base_view_conv", "conv-base");
+      const oldMetaTs = Date.now() - 10 * 86400000;
+      store.db.prepare("UPDATE meta SET updated_at_ms = ? WHERE key IN ('island_manual_conv','island_manual_base_view_conv')").run(oldMetaTs);
       store.pruneStale(1, 7);
       assert.equal(store.getMeta("island_manual_conv"), "conv-1");
+      assert.equal(store.getMeta("island_manual_base_view_conv"), "conv-base");
     });
   } finally {
     sb.cleanup();
@@ -417,7 +434,20 @@ test("cli-rules identifies filterable commands, compacts diffs/45-line tail, and
   ].join("\n");
   const crashCompacted = compactCliOutput(crashLog, { rule: "node-test", maxBytes: 3000, exitCode: 1 });
   assert.equal(crashCompacted.compacted, true);
+  assert.match(crashCompacted.text, /--- Failures \/ Errors ---/);
   assert.match(crashCompacted.text, /TypeError/);
+
+  // Zero-exit logs with incidental error keywords use a neutral section header instead of Failures / Errors
+  const okWithKeywordLog = [
+    ...Array.from({ length: 140 }, (_, i) => `✔ test ${i}: handles error path gracefully ${".".repeat(40)}`),
+    "ℹ tests 140",
+    "ℹ pass 140",
+    "ℹ fail 0"
+  ].join("\n");
+  const okCompacted = compactCliOutput(okWithKeywordLog, { rule: "node-test", maxBytes: 2400, exitCode: 0 });
+  assert.equal(okCompacted.compacted, true);
+  assert.match(okCompacted.text, /--- Key Matches ---/);
+  assert.doesNotMatch(okCompacted.text, /--- Failures \/ Errors ---/);
 
   const bigDiff =
     "diff --git a/src/a.js b/src/a.js\n@@ -1,5 +1,5 @@\n" +
