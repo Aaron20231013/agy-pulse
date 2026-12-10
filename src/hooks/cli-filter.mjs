@@ -165,7 +165,7 @@ child.on("close", (code, signal) => {
         worktree: args.cwd || "",
         kind: "cli_filter",
         tool: args.rule || "run_command",
-        rawBytes: effectiveRawBytes,
+        rawBytes: Math.min(effectiveRawBytes, 65536),
         returnedBytes: res.returnedBytes,
         model: effModel
       });

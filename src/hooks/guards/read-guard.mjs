@@ -182,8 +182,8 @@ function tryReadDedup({ ctx, cfg, store, absPath, st, prevRead, latestContextTok
   if (!covers || ageMs > cfg.readDedupMaxAgeMs || !withinDelta) return null;
 
   const estRawBytes = hasExplicitRange
-    ? Math.min(st.size, Math.max(256, (reqEnd - reqStart + 1) * 64))
-    : st.size;
+    ? Math.min(st.size, READ_FILE_MAX_BYTES, Math.max(256, (reqEnd - reqStart + 1) * 64))
+    : Math.min(st.size, READ_FILE_MAX_BYTES);
   store.recordSaving({
     sessionId: ctx.sessionId,
     worktree: ctx.cwd,
@@ -249,7 +249,7 @@ function tryDiffRead({ ctx, cfg, store, absPath, st, prevRead, isSensitive, isSu
         kind: "read_dedup",
         tool: ctx.toolName,
         filePath: absPath,
-        rawBytes: st.size,
+        rawBytes: Math.min(st.size, READ_FILE_MAX_BYTES),
         returnedBytes: 150
       });
       logAction(cfg, {
@@ -301,7 +301,7 @@ function tryDiffRead({ ctx, cfg, store, absPath, st, prevRead, isSensitive, isSu
       kind: "diff_read",
       tool: ctx.toolName,
       filePath: absPath,
-      rawBytes: st.size,
+      rawBytes: Math.min(st.size, READ_FILE_MAX_BYTES),
       returnedBytes: diffBytes
     });
     logAction(cfg, {
@@ -335,7 +335,7 @@ function applyLargeFileGuard({ ctx, cfg, store, absPath, st, isSensitive, hasExp
       kind: "read_guard_noise",
       tool: ctx.toolName,
       filePath: absPath,
-      fileSize: st.size,
+      fileSize: Math.min(st.size, READ_FILE_MAX_BYTES),
       returnedBytes: outBytes
     });
     logAction(cfg, {
@@ -380,7 +380,7 @@ function applyLargeFileGuard({ ctx, cfg, store, absPath, st, isSensitive, hasExp
         kind: "read_guard_large",
         tool: ctx.toolName,
         filePath: absPath,
-        fileSize: st.size,
+        fileSize: Math.min(st.size, READ_FILE_MAX_BYTES),
         returnedBytes: slice.bytes
       });
       logAction(cfg, {
@@ -408,7 +408,7 @@ function applyLargeFileGuard({ ctx, cfg, store, absPath, st, isSensitive, hasExp
       kind: "read_guard_large",
       tool: ctx.toolName,
       filePath: absPath,
-      fileSize: st.size,
+      fileSize: Math.min(st.size, READ_FILE_MAX_BYTES),
       returnedBytes: outBytes
     });
     logAction(cfg, {
@@ -460,7 +460,7 @@ function applyLargeFileGuard({ ctx, cfg, store, absPath, st, isSensitive, hasExp
       kind: "read_head_cap",
       tool: ctx.toolName,
       filePath: absPath,
-      fileSize: st.size,
+      fileSize: Math.min(st.size, READ_FILE_MAX_BYTES),
       returnedBytes: head.bytes
     });
     logAction(cfg, {

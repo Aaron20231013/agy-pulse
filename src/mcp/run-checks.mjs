@@ -5,8 +5,13 @@ import { compactCliOutput } from "../core/cli-rules.mjs";
 import { getEffectiveConfig } from "../core/config.mjs";
 import { clipUtf8, redactSecrets } from "../core/security.mjs";
 import { buildShellCommand, terminateChildTree } from "../core/shell-exec.mjs";
+import {
+  allocateSectionBudgets,
+  clipSectionText,
+  MAX_CMD_SAVINGS_BASELINE,
+  resolveBatchMaxChars
+} from "./budget.mjs";
 
-const HARD_MAX_CHARS = 8800;
 const MAX_COMMANDS = 12;
 const MAX_HEAD_CAPTURE = 512 * 1024;
 const MAX_TAIL_CAPTURE = 1536 * 1024;
@@ -120,7 +125,7 @@ export async function executeRunChecks(args = {}, opts = {}) {
   }
 
   const concurrency = Math.min(6, Math.max(1, Number(args.concurrency || 4)));
-  const maxChars = Math.min(HARD_MAX_CHARS, Math.max(512, Number(args.maxChars || HARD_MAX_CHARS)));
+  const maxChars = resolveBatchMaxChars(args.maxChars, commands.length);
   const defaultTimeoutSec = Math.min(180, Math.max(2, Number(args.timeoutSec || 30)));
   const outputMode = args.outputMode === "full" ? "full" : "compact";
   const cfg = getEffectiveConfig(env);
@@ -150,16 +155,11 @@ export async function executeRunChecks(args = {}, opts = {}) {
       const timeoutMs = Math.min(180, Math.max(2, Number(item.timeoutSec || defaultTimeoutSec))) * 1000;
       const res = await spawnShell(cmd, cwd, timeoutMs, env);
       const rawBytes = Math.max(Buffer.byteLength(res.output, "utf8"), Number(res.streamedBytes || 0));
-      const perBudget = Math.max(800, Math.floor((maxChars - 256) / commands.length));
-      const text =
-        outputMode === "compact"
-          ? compactCliOutput(res.output, { maxBytes: perBudget, exitCode: res.exitCode }).text
-          : res.output;
       results[i] = {
         name,
         exitCode: res.exitCode,
         timedOut: res.timedOut,
-        output: text.trim() || "(no output)",
+        output: res.output.trim() || "(no output)",
         rawBytes
       };
     }
@@ -168,28 +168,65 @@ export async function executeRunChecks(args = {}, opts = {}) {
   await Promise.all(Array.from({ length: Math.min(concurrency, commands.length) }, () => worker()));
 
   let totalRawBytes = 0;
+  let savingsRawBytes = 0;
   let failedCount = 0;
-  const blocks = [];
-  for (const r of results) {
+  const noteBlock =
+    rawCommands.length > MAX_COMMANDS
+      ? `Note: ${rawCommands.length - MAX_COMMANDS} additional command(s) omitted (max ${MAX_COMMANDS} per run_checks call).`
+      : "";
+  const noteReserve = noteBlock ? Buffer.byteLength(noteBlock, "utf8") + 2 : 0;
+
+  const prepared = results.map((r) => {
     totalRawBytes += r.rawBytes;
+    savingsRawBytes += Math.min(r.rawBytes, MAX_CMD_SAVINGS_BASELINE);
     if (r.timedOut || r.exitCode !== 0) failedCount += 1;
     const badge = r.timedOut ? "TIMEOUT" : r.exitCode === 0 ? "PASS" : `FAIL(${r.exitCode})`;
-    blocks.push(`### [${badge}] ${r.name}\n${r.output}`);
-  }
-  if (rawCommands.length > MAX_COMMANDS) {
-    blocks.push(`Note: ${rawCommands.length - MAX_COMMANDS} additional command(s) omitted (max ${MAX_COMMANDS} per run_checks call).`);
-  }
+    const header = `### [${badge}] ${r.name}\n`;
+    return {
+      ...r,
+      header,
+      headerBytes: Buffer.byteLength(header, "utf8"),
+      bodyBytes: Buffer.byteLength(r.output, "utf8")
+    };
+  });
+
+  const budgets = allocateSectionBudgets(prepared, maxChars, { separatorBytes: 2, reserveBytes: noteReserve });
+  let anyTruncated = false;
+  const blocks = prepared.map((r, idx) => {
+    const budget = budgets[idx];
+    let bodyText = r.output;
+    if (outputMode === "compact") {
+      if (r.bodyBytes > budget && budget >= 256) {
+        const compacted = compactCliOutput(r.output, { maxBytes: budget, exitCode: r.exitCode });
+        bodyText = compacted.text.trim() || "(no output)";
+        if (compacted.compacted) anyTruncated = true;
+      }
+      const clipped = clipSectionText(bodyText, budget, `\n...[truncated ${r.rawBytes}B -> ${budget}B]`);
+      bodyText = clipped.text;
+      if (clipped.truncated) anyTruncated = true;
+    } else {
+      const clipped = clipSectionText(r.output, budget, `\n...[truncated ${r.rawBytes}B -> ${budget}B]`);
+      bodyText = clipped.text;
+      if (clipped.truncated) anyTruncated = true;
+    }
+    return `${r.header}${bodyText}`;
+  });
+  if (noteBlock) blocks.push(noteBlock);
 
   let text = blocks.join("\n\n");
   if (cfg.secretRedaction !== false) {
     text = redactSecrets(text).text;
   }
+  const beforeFinalClip = Buffer.byteLength(text, "utf8");
   text = clipUtf8(text, maxChars, "\n...[truncated by agy-pulse run_checks]");
   const returnedBytes = Buffer.byteLength(text, "utf8");
+  if (returnedBytes < beforeFinalClip) anyTruncated = true;
   return {
     text,
     rawBytes: Math.max(totalRawBytes, returnedBytes),
+    savingsRawBytes: Math.max(savingsRawBytes, returnedBytes),
     returnedBytes,
-    failedCount
+    failedCount,
+    truncated: anyTruncated
   };
 }

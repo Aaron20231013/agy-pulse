@@ -141,7 +141,7 @@ function compactTestOrBuildLog(text, maxBytes, { exitCode = 0 } = {}) {
   const summaryLines = [];
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i];
-    if (/(?:\bFAIL\b|\bERROR\b|[A-Za-z]*Error\b|not ok\b|Exception|Traceback|BUILD FAILURE|FAILED|\bpanic:|\bfatal:|TS\d{4}:|error\[E\d+\]|✖|×)/i.test(l)) {
+    if (/(?:\bFAIL\b|\bERROR\b|Error\b|not ok\b|Exception|Traceback|BUILD FAILURE|FAILED|\bpanic:|\bfatal:|TS\d{4}:|error\[E\d+\]|✖|×)/i.test(l)) {
       failIdx.push(i);
     }
     if (/(?:^\s*(?:ℹ|#)\s*(?:tests|pass|fail|cancelled|skipped)|Tests?\s+run:|passed|failed|Build\s+(?:SUCCESS|FAILED)|Done in\s+)/i.test(l)) {

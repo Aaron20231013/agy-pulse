@@ -4,10 +4,63 @@ import { getEffectiveConfig } from "../core/config.mjs";
 import { logDiag } from "../core/diag-log.mjs";
 import { getOrBuildCachedOutline } from "../core/outline.mjs";
 import { clipUtf8, detectSensitiveFile, normalizeUserPath, redactSecrets } from "../core/security.mjs";
+import {
+  allocateSectionBudgets,
+  clipSectionText,
+  MAX_FILE_SAVINGS_BASELINE,
+  resolveBatchMaxChars
+} from "./budget.mjs";
 
-const HARD_MAX_CHARS = 8800;
 const MAX_READ_FILE_BYTES = 4 * 1024 * 1024;
 const MAX_ITEMS_PER_FIELD = 40;
+
+function clipSliceLines(bodyLines, budget, totalFileLines) {
+  const full = bodyLines.join("\n");
+  const fullBytes = Buffer.byteLength(full, "utf8");
+  if (fullBytes <= budget) return { text: full, truncated: false };
+  if (budget <= 0) return { text: "", truncated: fullBytes > 0 };
+
+  const codeLineIndices = [];
+  for (let i = 0; i < bodyLines.length; i++) {
+    if (/^\d+: /.test(bodyLines[i])) codeLineIndices.push(i);
+  }
+  const totalCodeLines = codeLineIndices.length;
+
+  const kept = [];
+  let accBytes = 0;
+  let shownCodeLines = 0;
+  let lastLineNum = 0;
+
+  for (let i = 0; i < bodyLines.length; i++) {
+    const line = bodyLines[i];
+    const lineBytes = Buffer.byteLength(line, "utf8") + (kept.length > 0 ? 1 : 0);
+    const m = /^(\d+): /.exec(line);
+    const nextShown = shownCodeLines + (m ? 1 : 0);
+    const nextLast = m ? Number(m[1]) : lastLineNum;
+    const remCode = Math.max(0, totalCodeLines - nextShown);
+    const estSuffix =
+      nextLast > 0
+        ? `\n...[truncated at L${nextLast}/${totalFileLines}, ${remCode} lines omitted]`
+        : "\n...[truncated by agy-pulse read_slices]";
+    if (accBytes + lineBytes + Buffer.byteLength(estSuffix, "utf8") > budget) {
+      break;
+    }
+    kept.push(line);
+    accBytes += lineBytes;
+    shownCodeLines = nextShown;
+    lastLineNum = nextLast;
+  }
+
+  if (kept.length === 0) {
+    return clipSectionText(full, budget, "\n...[truncated by agy-pulse read_slices]");
+  }
+  const remCode = Math.max(0, totalCodeLines - shownCodeLines);
+  const suffix =
+    lastLineNum > 0
+      ? `\n...[truncated at L${lastLineNum}/${totalFileLines}, ${remCode} lines omitted]`
+      : "\n...[truncated by agy-pulse read_slices]";
+  return { text: `${kept.join("\n")}${suffix}`, truncated: true };
+}
 
 function parseLineRangeSpec(spec) {
   const s = String(spec || "").trim();
@@ -57,7 +110,6 @@ function validateReadableFile(rawPath, cwd, cfg, { header, tooLargeLabel, env, d
 
 export async function executeReadSlices(args = {}, { store = null, env = process.env, dataDir = "" } = {}) {
   const cwd = path.resolve(args.cwd || process.cwd());
-  const maxChars = Math.min(HARD_MAX_CHARS, Math.max(512, Number(args.maxChars || HARD_MAX_CHARS)));
   const cfg = getEffectiveConfig(env);
 
   const rawOutlines = Array.isArray(args.outlines) ? args.outlines : [];
@@ -85,8 +137,8 @@ export async function executeReadSlices(args = {}, { store = null, env = process
     return { text: "Error: provide at least one entry in outlines, lineRanges, or slices.", rawBytes: 0, returnedBytes: 0, isError: true };
   }
 
-  const chunks = [];
-  const fileItems = [];
+  const maxChars = resolveBatchMaxChars(args.maxChars, outlines.length + sliceItems.length);
+  const sections = [];
   let totalRawBytes = 0;
 
   for (const rawPath of outlines) {
@@ -97,11 +149,12 @@ export async function executeReadSlices(args = {}, { store = null, env = process
       dataDir
     });
     if (!check.ok) {
-      chunks.push(check.message);
+      sections.push({ kind: "error", header: "", body: check.message });
       continue;
     }
     const { abs, st, sens } = check;
-    totalRawBytes += st.size;
+    const baselineBytes = Math.min(st.size, MAX_FILE_SAVINGS_BASELINE);
+    totalRawBytes += baselineBytes;
     let outline = getOrBuildCachedOutline(store, abs, st, cfg, {
       sensitive: sens.sensitive,
       maxBytes: MAX_READ_FILE_BYTES
@@ -109,8 +162,17 @@ export async function executeReadSlices(args = {}, { store = null, env = process
     if (sens.sensitive && cfg.sensitiveFileGuard === "warn") {
       outline = `! Warning: ${sens.reason}\n${outline}`;
     }
-    chunks.push(outline);
-    fileItems.push({ path: abs, fileSize: st.size, chunkBytes: Buffer.byteLength(outline, "utf8") });
+    const nl = outline.indexOf("\n");
+    const header = nl >= 0 ? outline.slice(0, nl + 1) : "";
+    const body = nl >= 0 ? outline.slice(nl + 1) : outline;
+    sections.push({
+      kind: "outline",
+      path: abs,
+      fileSize: baselineBytes,
+      header,
+      body,
+      chunkBytes: Buffer.byteLength(outline, "utf8")
+    });
   }
 
   for (const item of sliceItems) {
@@ -121,7 +183,7 @@ export async function executeReadSlices(args = {}, { store = null, env = process
       dataDir
     });
     if (!check.ok) {
-      chunks.push(check.message);
+      sections.push({ kind: "error", header: "", body: check.message });
       continue;
     }
     const { abs, st, sens } = check;
@@ -129,54 +191,109 @@ export async function executeReadSlices(args = {}, { store = null, env = process
     try {
       content = fs.readFileSync(abs, "utf8");
     } catch (err) {
-      chunks.push(`### ${item.path}\n(unable to read file: ${err?.message || "read error"})`);
+      sections.push({ kind: "error", header: "", body: `### ${item.path}\n(unable to read file: ${err?.message || "read error"})` });
       continue;
     }
-    totalRawBytes += st.size;
     const lines = content.split(/\r?\n/);
     const rel = path.relative(cwd, abs).replace(/\\/g, "/") || path.basename(abs);
-    const out = [`### ${rel} (${lines.length} lines)`];
+    const header = `### ${rel} (${lines.length} lines)\n`;
+    const bodyLines = [];
     if (sens.sensitive && cfg.sensitiveFileGuard === "warn") {
-      out.push(`! Warning: ${sens.reason}`);
+      bodyLines.push(`! Warning: ${sens.reason}`);
     }
     for (const r of item.ranges) {
       if (!Array.isArray(r) || r.length === 0) continue;
       const start = Math.max(1, Math.min(lines.length, Math.floor(Number(r[0] || 1))));
       const end = Math.max(start, Math.min(lines.length, Math.floor(Number(r[1] || start))));
-      out.push(`-- L${start}-L${end} --`);
+      bodyLines.push(`-- L${start}-L${end} --`);
       for (let i = start; i <= end; i++) {
-        out.push(`${i}: ${lines[i - 1] ?? ""}`);
+        bodyLines.push(`${i}: ${lines[i - 1] ?? ""}`);
       }
     }
-    const sliceText = out.join("\n");
-    chunks.push(sliceText);
-    fileItems.push({ path: abs, fileSize: st.size, chunkBytes: Buffer.byteLength(sliceText, "utf8") });
+    const body = bodyLines.join("\n");
+    const chunkBytes = Buffer.byteLength(`${header}${body}`, "utf8");
+    totalRawBytes += chunkBytes;
+    sections.push({
+      kind: "slice",
+      path: abs,
+      fileSize: Math.min(st.size, MAX_FILE_SAVINGS_BASELINE),
+      header,
+      body,
+      bodyLines,
+      totalFileLines: lines.length,
+      chunkBytes
+    });
   }
 
-  if (truncatedCount > 0) {
-    chunks.push(`Note: ${truncatedCount} additional entry(ies) omitted (max ${MAX_ITEMS_PER_FIELD} per field).`);
+  const noteBlock =
+    truncatedCount > 0 ? `Note: ${truncatedCount} additional entry(ies) omitted (max ${MAX_ITEMS_PER_FIELD} per field).` : "";
+  const noteReserve = noteBlock ? Buffer.byteLength(noteBlock, "utf8") + 2 : 0;
+
+  const budgetInputs = sections.map((s) => ({
+    headerBytes: Buffer.byteLength(s.header, "utf8"),
+    bodyBytes: Buffer.byteLength(s.body, "utf8")
+  }));
+  const budgets = allocateSectionBudgets(budgetInputs, maxChars, { separatorBytes: 2, reserveBytes: noteReserve });
+
+  let anyTruncated = false;
+  const renderedChunks = [];
+  const fileItems = [];
+
+  for (let i = 0; i < sections.length; i++) {
+    const s = sections[i];
+    const budget = budgets[i];
+    let clipped;
+    if (s.kind === "slice") {
+      clipped = clipSliceLines(s.bodyLines, budget, s.totalFileLines);
+    } else {
+      clipped = clipSectionText(s.body, budget, "\n...[truncated by agy-pulse read_slices]");
+    }
+    if (clipped.truncated) anyTruncated = true;
+    const chunkText = `${s.header}${clipped.text}`;
+    renderedChunks.push(chunkText);
+    if (s.kind === "outline" || s.kind === "slice") {
+      fileItems.push({
+        mode: s.kind,
+        path: s.path,
+        fileSize: s.fileSize,
+        chunkBytes: s.chunkBytes,
+        returnedBytes: Buffer.byteLength(chunkText, "utf8")
+      });
+    }
   }
 
-  let text = chunks.join("\n\n");
+  if (noteBlock) renderedChunks.push(noteBlock);
+
+  let text = renderedChunks.join("\n\n");
   if (cfg.secretRedaction !== false) {
     text = redactSecrets(text).text;
   }
+  const beforeFinalClip = Buffer.byteLength(text, "utf8");
   text = clipUtf8(text, maxChars, "\n...[truncated by agy-pulse read_slices]");
   const returnedBytes = Buffer.byteLength(text, "utf8");
-  const totalChunkBytes = fileItems.reduce((acc, it) => acc + it.chunkBytes, 0);
+  if (returnedBytes < beforeFinalClip) anyTruncated = true;
+
+  const sumItemRet = fileItems.reduce((acc, it) => acc + it.returnedBytes, 0);
   const scaledItems = fileItems.map((it) => {
-    let ret = it.chunkBytes;
+    let ret = it.returnedBytes;
     if (fileItems.length === 1) {
       ret = returnedBytes;
-    } else if (totalChunkBytes > 0 && returnedBytes < totalChunkBytes) {
-      ret = Math.max(1, Math.round((it.chunkBytes / totalChunkBytes) * returnedBytes));
+    } else if (sumItemRet > 0 && returnedBytes < sumItemRet) {
+      ret = Math.max(1, Math.round((it.returnedBytes / sumItemRet) * returnedBytes));
     }
-    return { path: it.path, fileSize: it.fileSize, returnedBytes: ret };
+    return {
+      mode: it.mode,
+      path: it.path,
+      fileSize: it.fileSize,
+      chunkBytes: it.chunkBytes,
+      returnedBytes: ret
+    };
   });
   return {
     text,
     rawBytes: Math.max(totalRawBytes, returnedBytes),
     returnedBytes,
-    fileItems: scaledItems
+    fileItems: scaledItems,
+    truncated: anyTruncated
   };
 }

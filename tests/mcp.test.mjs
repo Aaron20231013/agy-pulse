@@ -9,6 +9,7 @@ import { APP_VERSION, APP_VERSION_LABEL } from "../src/core/version.mjs";
 import { executeApplyEdits } from "../src/mcp/apply-edits.mjs";
 import { matchTranscriptCallerForMcpCall, unwrapTranscriptArg } from "../src/mcp/attribution.mjs";
 import { executeBatchSearch } from "../src/mcp/batch-search.mjs";
+import { allocateSectionBudgets, resolveBatchMaxChars } from "../src/mcp/budget.mjs";
 import { executeReadSlices } from "../src/mcp/read-slices.mjs";
 import { executeRunChecks } from "../src/mcp/run-checks.mjs";
 import { makeSandbox, readDiagLogs, REPO_ROOT, runHookScript, seedSummariesDb, withStore, writeFakeTranscript } from "./helpers.mjs";
@@ -413,7 +414,7 @@ test("MCP attribution: transcript_match resolves cross-repo & subagent callers, 
             name: "mcp_agy-pulse_pulse_read_slices",
             args: {
               cwd: JSON.stringify(siblingRepo),
-              lineRanges: JSON.stringify(["ChannelService.java:1-5"]),
+              outlines: JSON.stringify(["ChannelService.java"]),
               toolSummary: JSON.stringify("Read pay channel handler")
             }
           }
@@ -435,7 +436,7 @@ test("MCP attribution: transcript_match resolves cross-repo & subagent callers, 
             name: "mcp_agy-pulse_pulse_read_slices",
             args: {
               cwd: JSON.stringify(siblingRepo),
-              lineRanges: JSON.stringify(["ChannelService.java:1-5"]),
+              outlines: JSON.stringify(["ChannelService.java"]),
               toolSummary: JSON.stringify("Read pay channel handler")
             }
           }
@@ -515,7 +516,7 @@ test("MCP attribution: transcript_match resolves cross-repo & subagent callers, 
           method: "tools/call",
           params: {
             name: "read_slices",
-            arguments: { cwd: siblingRepo, lineRanges: ["ChannelService.java:1-5"], toolSummary: "Read pay channel handler" }
+            arguments: { cwd: siblingRepo, outlines: ["ChannelService.java"], toolSummary: "Read pay channel handler" }
           }
         })}\n` +
         `${JSON.stringify({
@@ -597,6 +598,161 @@ test("MCP attribution: transcript_match resolves cross-repo & subagent callers, 
       { env: dualEnv }
     );
     assert.equal(dualMatch?.sessionId, "conv-ide-caller");
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("MCP water-filling budgets prevent trailing starvation and realistic savings baseline caps huge files", async () => {
+  const sb = makeSandbox("agy-mcp-budget-");
+  try {
+    // 1. resolveBatchMaxChars & allocateSectionBudgets unit checks
+    assert.equal(resolveBatchMaxChars(undefined, 1), 8800);
+    assert.equal(resolveBatchMaxChars(undefined, 2), 10400);
+    assert.equal(resolveBatchMaxChars(undefined, 6), 16000);
+    assert.equal(resolveBatchMaxChars(99999, 1), 16000);
+    assert.equal(resolveBatchMaxChars(100, 1), 512);
+
+    const wf = allocateSectionBudgets(
+      [
+        { headerBytes: 20, bodyBytes: 200 },
+        { headerBytes: 20, bodyBytes: 300 },
+        { headerBytes: 20, bodyBytes: 15000 }
+      ],
+      4000,
+      { separatorBytes: 2 }
+    );
+    assert.deepEqual(wf, [200, 300, 3436]);
+
+    // 2. run_checks outputMode=full and compact must NOT starve trailing commands when cmd1 floods output
+    const bigFloodCmd = "node -e \"console.log('A'.repeat(24000))\"";
+    const tinyAliveCmd = "node -e \"console.log('SECOND_CMD_ALIVE_MARKER')\"";
+    for (const mode of ["full", "compact"]) {
+      const res = await executeRunChecks(
+        {
+          cwd: sb.workDir,
+          outputMode: mode,
+          maxChars: 6000,
+          commands: [
+            { name: "flood", command: bigFloodCmd },
+            { name: "alive", command: tinyAliveCmd }
+          ]
+        },
+        { env: sb.env }
+      );
+      assert.match(res.text, /\[PASS\] alive/);
+      assert.match(res.text, /SECOND_CMD_ALIVE_MARKER/);
+      assert.ok(Buffer.byteLength(res.text, "utf8") <= 6000, `mode=${mode} must stay within maxChars`);
+      assert.equal(res.truncated, true);
+    }
+
+    // Single huge command rawBytes stays true, while savingsRawBytes caps at 64 KiB baseline
+    const cappedCmdRes = await executeRunChecks(
+      {
+        cwd: sb.workDir,
+        outputMode: "compact",
+        commands: [{ name: "huge", command: "node -e \"console.log('Z'.repeat(120000))\"" }]
+      },
+      { env: sb.env }
+    );
+    assert.ok(cappedCmdRes.rawBytes >= 120000);
+    assert.equal(cappedCmdRes.savingsRawBytes, 65536);
+
+    // 3. read_slices: fair budget keeps trailing slice intact + shows exact truncation line coordinate
+    const bigSqlPath = path.join(sb.workDir, "big-schema.sql");
+    const sqlLines = Array.from({ length: 1800 }, (_, i) => `CREATE TABLE t_order_${String(i).padStart(4, "0")} (id BIGINT PRIMARY KEY, payload VARCHAR(255) DEFAULT '${"x".repeat(32)}');`);
+    fs.writeFileSync(bigSqlPath, `${sqlLines.join("\n")}\n`, "utf8");
+    const shortJavaPath = path.join(sb.workDir, "ShortService.java");
+    fs.writeFileSync(shortJavaPath, "public class ShortService {\n  String marker = \"SECOND_SLICE_ALIVE\";\n}\n", "utf8");
+
+    const fairSlice = await executeReadSlices(
+      {
+        cwd: sb.workDir,
+        maxChars: 5000,
+        lineRanges: ["big-schema.sql:1-300", "ShortService.java:1-3"]
+      },
+      { env: sb.env, dataDir: sb.dataDir }
+    );
+    assert.match(fairSlice.text, /SECOND_SLICE_ALIVE/);
+    assert.match(fairSlice.text, /truncated at L\d+\/1801, \d+ lines omitted/);
+    assert.ok(Buffer.byteLength(fairSlice.text, "utf8") <= 5000);
+    assert.equal(fairSlice.truncated, true);
+
+    // 4. batch_search: flooding first query must NOT starve second query
+    const bigLog = path.join(sb.workDir, "flood.txt");
+    fs.writeFileSync(bigLog, `${Array.from({ length: 200 }, (_, i) => `FLOOD_TOKEN_${i} ${"y".repeat(90)}`).join("\n")}\n`, "utf8");
+    const needleFile = path.join(sb.workDir, "needle.txt");
+    fs.writeFileSync(needleFile, "UNIQUE_SECOND_QUERY_HIT=1\n", "utf8");
+
+    const fairSearch = await executeBatchSearch(
+      {
+        cwd: sb.workDir,
+        maxChars: 4000,
+        queries: [
+          { type: "text", pattern: "FLOOD_TOKEN", maxResults: 200 },
+          { type: "text", pattern: "UNIQUE_SECOND_QUERY_HIT" }
+        ]
+      },
+      { env: sb.env, dataDir: sb.dataDir }
+    );
+    assert.match(fairSearch.text, /UNIQUE_SECOND_QUERY_HIT=1/);
+    assert.ok(Buffer.byteLength(fairSearch.text, "utf8") <= 4000);
+    assert.equal(fairSearch.truncated, true);
+
+    // 5. End-to-end stdio MCP: explicit lineRanges on 180KB SQL file must NOT inflate savings_events;
+    //    outlines caps raw_bytes at 46080 (45 KiB), and follow-up slice deducts from that outline saving.
+    withStore(sb.dataDir, (st) => st.setMeta("last_active_conv", "conv-sql-check"));
+    const runMcp = (rpcObj) =>
+      spawnSync(process.execPath, [path.join(REPO_ROOT, "src/mcp/server.mjs")], {
+        input: `${JSON.stringify(rpcObj)}\n`,
+        encoding: "utf8",
+        env: sb.env,
+        timeout: 20000,
+        windowsHide: true
+      });
+
+    // Step A: explicit small slice on big-schema.sql -> 0 phantom savings
+    const rSliceOnly = runMcp({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "read_slices", arguments: { cwd: sb.workDir, lineRanges: ["big-schema.sql:10-20"] } }
+    });
+    assert.equal(rSliceOnly.status, 0, rSliceOnly.stderr);
+    withStore(sb.dataDir, (st) => {
+      assert.equal(st.getSessionSavingEvents("conv-sql-check").length, 0, "explicit unclipped lineRanges must not claim whole-file savings");
+    });
+
+    // Step B: outline on big-schema.sql -> raw_bytes capped at 46080 (45 KiB), not ~180 KB
+    const rOutline = runMcp({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "read_slices", arguments: { cwd: sb.workDir, outlines: ["big-schema.sql"] } }
+    });
+    assert.equal(rOutline.status, 0, rOutline.stderr);
+    let savedAfterOutline = 0;
+    withStore(sb.dataDir, (st) => {
+      const row = st.db.prepare("SELECT raw_bytes, returned_bytes, saved_bytes FROM savings_events WHERE session_id = 'conv-sql-check'").get();
+      assert.ok(row, "outline must record a saving row");
+      assert.equal(row.raw_bytes, 46080, "outline baseline must cap at built-in read_file 45 KiB max");
+      assert.ok(row.saved_bytes > 0);
+      savedAfterOutline = row.saved_bytes;
+    });
+
+    // Step C: follow-up explicit slice deducts from the prior outline saving instead of adding a new row
+    const rFollowUp = runMcp({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "read_slices", arguments: { cwd: sb.workDir, lineRanges: ["big-schema.sql:10-20"] } }
+    });
+    assert.equal(rFollowUp.status, 0, rFollowUp.stderr);
+    withStore(sb.dataDir, (st) => {
+      const rows = st.db.prepare("SELECT raw_bytes, returned_bytes, saved_bytes FROM savings_events WHERE session_id = 'conv-sql-check'").all();
+      assert.equal(rows.length, 1);
+      assert.ok(rows[0].saved_bytes < savedAfterOutline, "follow-up slice must deduct from prior outline saving");
+    });
   } finally {
     sb.cleanup();
   }

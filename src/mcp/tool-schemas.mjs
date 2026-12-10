@@ -1,13 +1,13 @@
 export const TOOLS = [
   {
     name: "batch_search",
-    description: "Batch file or read-only git searches (pass cwd; maxChars<=8800, max 12 queries).",
+    description: "Batch file or read-only git searches (pass cwd; maxChars<=16000, max 12 queries).",
     inputSchema: {
       type: "object",
       required: ["queries"],
       properties: {
         cwd: { type: "string" },
-        maxChars: { type: "integer", minimum: 512, maximum: 8800 },
+        maxChars: { type: "integer", minimum: 512, maximum: 16000 },
         queries: {
           type: "array",
           minItems: 1,
@@ -34,12 +34,12 @@ export const TOOLS = [
   },
   {
     name: "read_slices",
-    description: "Outline files or read lineRanges like 'path:1-5,9-12' (pass cwd; maxChars<=8800).",
+    description: "Outline files or read lineRanges like 'path:1-5,9-12' (pass cwd; maxChars<=16000).",
     inputSchema: {
       type: "object",
       properties: {
         cwd: { type: "string" },
-        maxChars: { type: "integer", minimum: 512, maximum: 8800 },
+        maxChars: { type: "integer", minimum: 512, maximum: 16000 },
         outlines: { type: "array", maxItems: 40, items: { type: "string" } },
         lineRanges: { type: "array", maxItems: 40, items: { type: "string" } },
         slices: {
@@ -101,14 +101,14 @@ export const TOOLS = [
   },
   {
     name: "run_checks",
-    description: "Run independent short shell checks concurrently (pass cwd; maxChars<=8800, max 12 commands).",
+    description: "Run independent short shell checks concurrently (pass cwd; maxChars<=16000, max 12 commands).",
     inputSchema: {
       type: "object",
       required: ["commands"],
       properties: {
         cwd: { type: "string" },
         concurrency: { type: "integer", minimum: 1, maximum: 6 },
-        maxChars: { type: "integer", minimum: 512, maximum: 8800 },
+        maxChars: { type: "integer", minimum: 512, maximum: 16000 },
         outputMode: { type: "string", enum: ["compact", "full"] },
         timeoutSec: { type: "integer", minimum: 2, maximum: 180 },
         commands: {
