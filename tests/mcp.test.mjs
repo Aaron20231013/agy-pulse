@@ -935,6 +935,9 @@ test("MCP attribution: truncated apply_edits matches concurrent callers without 
     const zhContent = "说明：支持中文截断匹配和边界保护功能" + "甲".repeat(400);
     const zhEditsRaw = `${JSON.stringify([{ hunks: [{ replacement: zhContent, target: "old" }], path: "docs/zh.md" }]).slice(0, 44)}\uFFFD\n<truncated 1200 bytes>`;
     const shortDelRaw = `${JSON.stringify([{ hunks: [{ replacement: "", target: "import foo_from_session_d" }], path: "src/d.mjs" }]).slice(0, 46)}\n<truncated 300 bytes>`;
+    // Truncation inside a CJK path: the partial char (\uFFFD) must be dropped so the prefix still matches
+    const zhPath = "docs/中文目录/说明文件.md";
+    const zhPathRaw = `${JSON.stringify([{ path: zhPath, hunks: [{ target: "旧内容", replacement: "新内容" }] }]).slice(0, 17)}\uFFFD\n<truncated 200 bytes>`;
     writeFakeTranscript(sb.agyDir, "conv-edit-zh", [
       { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: nowIso, content: "edit zh doc" },
       {
@@ -959,12 +962,25 @@ test("MCP attribution: truncated apply_edits matches concurrent callers without 
         tool_calls: [{ name: "mcp_agy-pulse_pulse_apply_edits", args: { cwd: JSON.stringify(sharedRepo), edits: shortDelRaw } }]
       }
     ]);
+    writeFakeTranscript(sb.agyDir, "conv-edit-zh-path", [
+      { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: nowIso, content: "edit zh path" },
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: nowIso,
+        model: "gemini-4-neon-high",
+        tool_calls: [{ name: "mcp_agy-pulse_pulse_apply_edits", args: { cwd: JSON.stringify(sharedRepo), edits: zhPathRaw } }]
+      }
+    ]);
     seedSummariesDb(sb.agyDir, [
       { id: "conv-edit-a", status: "CASCADE_RUN_STATUS_RUNNING", lastModifiedTime: nowIso },
       { id: "conv-edit-b", status: "CASCADE_RUN_STATUS_RUNNING", lastModifiedTime: nowIso },
       { id: "conv-edit-c", status: "CASCADE_RUN_STATUS_RUNNING", lastModifiedTime: nowIso },
       { id: "conv-edit-zh", status: "CASCADE_RUN_STATUS_RUNNING", lastModifiedTime: nowIso },
-      { id: "conv-edit-short-del", status: "CASCADE_RUN_STATUS_RUNNING", lastModifiedTime: nowIso }
+      { id: "conv-edit-short-del", status: "CASCADE_RUN_STATUS_RUNNING", lastModifiedTime: nowIso },
+      { id: "conv-edit-zh-path", status: "CASCADE_RUN_STATUS_RUNNING", lastModifiedTime: nowIso }
     ]);
 
     const hitZh = matchTranscriptCallerForMcpCall(
@@ -986,6 +1002,16 @@ test("MCP attribution: truncated apply_edits matches concurrent callers without 
       { preferredSessionId: "conv-edit-a", env: sb.env }
     );
     assert.equal(missShortDel, null);
+
+    const hitZhPath = matchTranscriptCallerForMcpCall(
+      "apply_edits",
+      {
+        cwd: sharedRepo,
+        edits: [{ path: zhPath, hunks: [{ target: "旧内容", replacement: "新内容" }] }]
+      },
+      { preferredSessionId: "conv-edit-a", env: sb.env }
+    );
+    assert.equal(hitZhPath?.sessionId, "conv-edit-zh-path");
   } finally {
     sb.cleanup();
   }

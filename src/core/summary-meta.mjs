@@ -195,6 +195,25 @@ const childIdsCache = createLruCache(CHILD_IDS_CACHE_MAX);
 const recentActiveCache = createLruCache(8);
 const pbtxtAnnCache = createLruCache(PBTXT_ANN_CACHE_MAX);
 const schemaColsCache = createLruCache(8);
+// Per-root failure backoff: a locked/corrupt summaries DB is skipped for a short window
+// (same dbStamp only) so hot paths don't repeatedly block on the 250ms busy timeout.
+const SUMMARIES_DB_FAILURE_BACKOFF_MS = 1000;
+const summariesDbFailures = new Map();
+
+function isSummariesDbBackedOff(root, dbStamp) {
+  const f = summariesDbFailures.get(root);
+  if (!f) return false;
+  if (f.dbStamp !== dbStamp || Date.now() >= f.untilMs) {
+    summariesDbFailures.delete(root);
+    return false;
+  }
+  return true;
+}
+
+function noteSummariesDbResult(root, dbStamp, ok) {
+  if (ok) summariesDbFailures.delete(root);
+  else summariesDbFailures.set(root, { dbStamp, untilMs: Date.now() + SUMMARIES_DB_FAILURE_BACKOFF_MS });
+}
 
 function readProtoVarint(buf, offset) {
   let shift = 0n;
@@ -475,11 +494,11 @@ function getSummariesCols(db, root, dbStamp) {
   const cached = schemaColsCache.get(key);
   if (cached) return cached;
   const cols = new Set();
-  try {
-    for (const r of db.prepare("PRAGMA table_info(conversation_summaries)").all()) {
-      if (r?.name) cols.add(String(r.name));
-    }
-  } catch {}
+  // Let SQLITE_BUSY / schema errors propagate so callers mark hadDbError and skip caching;
+  // caching an empty column set here would silently poison later reads for the same dbStamp.
+  for (const r of db.prepare("PRAGMA table_info(conversation_summaries)").all()) {
+    if (r?.name) cols.add(String(r.name));
+  }
   schemaColsCache.set(key, cols);
   return cols;
 }
@@ -526,11 +545,17 @@ export function readConversationMeta(convId, { env = process.env, dataDir = null
 
   for (const rm of rootMeta) {
     if (!rm.dbStamp) continue;
-    const db = openSummariesDb(rm.root);
-    if (!db) {
+    if (isSummariesDbBackedOff(rm.root, rm.dbStamp)) {
       hadDbError = true;
       continue;
     }
+    const db = openSummariesDb(rm.root);
+    if (!db) {
+      hadDbError = true;
+      noteSummariesDbResult(rm.root, rm.dbStamp, false);
+      continue;
+    }
+    let rootOk = true;
     try {
       const cols = getSummariesCols(db, rm.root, rm.dbStamp);
       const sel = [
@@ -580,11 +605,13 @@ export function readConversationMeta(convId, { env = process.env, dataDir = null
       }
     } catch {
       hadDbError = true;
+      rootOk = false;
     } finally {
       try {
         db.close();
       } catch {}
     }
+    noteSummariesDbResult(rm.root, rm.dbStamp, rootOk);
     if (out.foundInSummaries || out.parentConversationId) break;
   }
 
@@ -631,12 +658,18 @@ export function listChildConversationIds(parentConvId, { env = process.env } = {
 
   const children = new Set();
   let hadDbError = false;
-  for (const { root } of rootEntries) {
-    const db = openSummariesDb(root);
-    if (!db) {
+  for (const { root, dbStamp } of rootEntries) {
+    if (isSummariesDbBackedOff(root, dbStamp)) {
       hadDbError = true;
       continue;
     }
+    const db = openSummariesDb(root);
+    if (!db) {
+      hadDbError = true;
+      noteSummariesDbResult(root, dbStamp, false);
+      continue;
+    }
+    let rootOk = true;
     try {
       try {
         const rows = db
@@ -647,6 +680,7 @@ export function listChildConversationIds(parentConvId, { env = process.env } = {
         }
       } catch {
         hadDbError = true;
+        rootOk = false;
       }
       try {
         const rows = db
@@ -661,6 +695,7 @@ export function listChildConversationIds(parentConvId, { env = process.env } = {
         db.close();
       } catch {}
     }
+    noteSummariesDbResult(root, dbStamp, rootOk);
   }
   const list = [...children];
   if (!hadDbError) childIdsCache.set(cacheKey, list);
@@ -683,11 +718,17 @@ export function listRecentActiveConversationIds({ limit = 20, env = process.env 
   const merged = new Map();
   let hadDbError = false;
   for (const { root, dbStamp } of rootEntries) {
-    const db = openSummariesDb(root);
-    if (!db) {
+    if (isSummariesDbBackedOff(root, dbStamp)) {
       hadDbError = true;
       continue;
     }
+    const db = openSummariesDb(root);
+    if (!db) {
+      hadDbError = true;
+      noteSummariesDbResult(root, dbStamp, false);
+      continue;
+    }
+    let rootOk = true;
     try {
       const cols = getSummariesCols(db, root, dbStamp);
       const whereParts = [];
@@ -730,11 +771,13 @@ export function listRecentActiveConversationIds({ limit = 20, env = process.env 
       }
     } catch {
       hadDbError = true;
+      rootOk = false;
     } finally {
       try {
         db.close();
       } catch {}
     }
+    noteSummariesDbResult(root, dbStamp, rootOk);
   }
 
   const out = [...merged.values()]
