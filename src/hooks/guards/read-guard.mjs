@@ -101,27 +101,38 @@ function measureHeadSlice(absPath, maxLines, fileSize) {
   }
 }
 
-function measureRangeSlice(absPath, reqStart, reqEnd, fileSize) {
+function measureRangeSlice(absPath, reqStart, reqEnd, fileSize, rawEnd = reqEnd) {
   const fallbackBytes = Math.min(fileSize, READ_FILE_MAX_BYTES, Math.max(256, (reqEnd - reqStart + 1) * 64));
+  const fallbackRawBytes = Math.min(fileSize, READ_FILE_MAX_BYTES, Math.max(fallbackBytes, (rawEnd - reqStart + 1) * 64));
   if (!absPath || reqEnd < reqStart || fileSize <= 0) {
-    return { bytes: fallbackBytes, actualEndLine: reqEnd };
+    return { bytes: fallbackBytes, rawBytes: fallbackRawBytes, actualEndLine: reqEnd };
   }
   try {
     const content = fs.readFileSync(absPath, "utf8");
     const lines = content.split(/\r?\n/);
     const startIdx = Math.max(0, reqStart - 1);
-    const endIdx = Math.min(lines.length - 1, reqEnd - 1);
+    const capEndIdx = Math.min(lines.length - 1, reqEnd - 1);
+    const maxEndIdx = Math.min(lines.length - 1, Math.max(reqEnd, rawEnd) - 1);
     let accBytes = 0;
+    let rawAccBytes = 0;
     let lastFitLine = reqStart;
-    for (let i = startIdx; i <= endIdx; i++) {
+    for (let i = startIdx; i <= maxEndIdx; i++) {
       const lb = Buffer.byteLength(lines[i], "utf8") + 1;
-      if (accBytes + lb > READ_FILE_MAX_BYTES) break;
-      accBytes += lb;
-      lastFitLine = i + 1;
+      if (rawAccBytes + lb <= READ_FILE_MAX_BYTES) {
+        rawAccBytes += lb;
+      }
+      if (i <= capEndIdx && accBytes + lb <= READ_FILE_MAX_BYTES) {
+        accBytes += lb;
+        lastFitLine = i + 1;
+      }
+      if (rawAccBytes + lb > READ_FILE_MAX_BYTES && (i > capEndIdx || accBytes + lb > READ_FILE_MAX_BYTES)) {
+        break;
+      }
     }
-    return { bytes: Math.max(1, accBytes), actualEndLine: lastFitLine };
+    const capped = Math.max(1, accBytes);
+    return { bytes: capped, rawBytes: Math.max(capped, rawAccBytes), actualEndLine: lastFitLine };
   } catch {
-    return { bytes: fallbackBytes, actualEndLine: reqEnd };
+    return { bytes: fallbackBytes, rawBytes: fallbackRawBytes, actualEndLine: reqEnd };
   }
 }
 
@@ -360,7 +371,7 @@ function applyLargeFileGuard({ ctx, cfg, store, absPath, st, isSensitive, hasExp
       const startKey = useLower ? "startLine" : "StartLine";
       const endKey = useLower ? "endLine" : "EndLine";
       const cappedEnd = reqStart + MAX_EXPLICIT_RANGE_LINES - 1;
-      const slice = measureRangeSlice(absPath, reqStart, cappedEnd, st.size);
+      const slice = measureRangeSlice(absPath, reqStart, cappedEnd, st.size, reqEnd);
       store.upsertFileRead({
         sessionId: ctx.sessionId,
         subagentId: ctx.subagentId,
@@ -381,7 +392,9 @@ function applyLargeFileGuard({ ctx, cfg, store, absPath, st, isSensitive, hasExp
         tool: ctx.toolName,
         filePath: absPath,
         fileSize: Math.min(st.size, READ_FILE_MAX_BYTES),
-        returnedBytes: slice.bytes
+        returnedBytes: slice.bytes,
+        deductOnly: true,
+        sliceRawBytes: slice.rawBytes
       });
       logAction(cfg, {
         action: "rewrite",

@@ -35,14 +35,18 @@ export function createSessionSelector({ store, env = process.env, dataDir = "" }
     store.setMeta("island_manual_base_view_conv", String(baseViewConv || "").trim());
   }
 
-  function isMainTranscriptHit(hit) {
-    if (!hit || !hit.conversationId) return false;
-    const meta = readConversationMeta(hit.conversationId, {
+  function readTranscriptHitMeta(hit) {
+    if (!hit || !hit.conversationId) return null;
+    return readConversationMeta(hit.conversationId, {
       env,
       dataDir,
       transcriptPath: hit.transcriptPath
     });
-    return !meta.isSubagent;
+  }
+
+  function isMainTranscriptHit(hit) {
+    const meta = readTranscriptHitMeta(hit);
+    return Boolean(meta && !meta.isSubagent);
   }
 
   function resolveTargetConversation(reqData = {}, recentMain = []) {
@@ -56,21 +60,26 @@ export function createSessionSelector({ store, env = process.env, dataDir = "" }
     if (reqConv) {
       const exact = findTranscriptForConversation(reqConv, { exactOnly: true, env });
       if (exact && (isFocused || isVisible)) {
-        if (isMainTranscriptHit(exact)) {
-          const cur = getPinnedPanelState();
-          const effectiveSignal = hasExplicitSignal
-            ? rawSignal
-            : isFocused && (reqConv !== cur.convId || cur.signalAtMs <= 0)
-              ? Date.now()
-              : 0;
-          if (!cur.convId || reqConv === cur.convId) {
-            if (effectiveSignal > cur.signalAtMs || !cur.convId) {
-              setPinnedPanelState(reqConv, Math.max(cur.signalAtMs, effectiveSignal));
+        const exactMeta = readTranscriptHitMeta(exact);
+        if (exactMeta && !exactMeta.isSubagent) {
+          // Defer persisting panel pin while summaries DB is transiently busy unless the
+          // transcript head itself already proves genuine human input (verifiedMain).
+          if (!exactMeta.hadDbError || exactMeta.verifiedMain) {
+            const cur = getPinnedPanelState();
+            const effectiveSignal = hasExplicitSignal
+              ? rawSignal
+              : isFocused && (reqConv !== cur.convId || cur.signalAtMs <= 0)
+                ? Date.now()
+                : 0;
+            if (!cur.convId || reqConv === cur.convId) {
+              if (effectiveSignal > cur.signalAtMs || !cur.convId) {
+                setPinnedPanelState(reqConv, Math.max(cur.signalAtMs, effectiveSignal));
+              }
+            } else if (effectiveSignal > cur.signalAtMs) {
+              setPinnedPanelState(reqConv, effectiveSignal);
             }
-          } else if (effectiveSignal > cur.signalAtMs) {
-            setPinnedPanelState(reqConv, effectiveSignal);
           }
-        } else if (lastIgnoredPinSubagentId !== reqConv) {
+        } else if (exactMeta?.isSubagent && lastIgnoredPinSubagentId !== reqConv) {
           lastIgnoredPinSubagentId = reqConv;
           logDiag("sidecar", "panel_pin_ignored_subagent", { convId: reqConv }, { dataDir, env });
         }

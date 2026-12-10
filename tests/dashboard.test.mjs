@@ -5,10 +5,11 @@ import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
 
+import { getDatabaseSync } from "../src/core/state-db.mjs";
 import { APP_VERSION, APP_VERSION_LABEL } from "../src/core/version.mjs";
 import { IslandLauncher } from "../sidecars/dashboard/island-launcher.mjs";
 import { buildBundledIndexHtml, createDashboardController } from "../sidecars/dashboard/server.mjs";
-import { createFakeLauncher, makeSandbox, readDiagLogs, REPO_ROOT, writeFakeTranscript } from "./helpers.mjs";
+import { createFakeLauncher, makeSandbox, readDiagLogs, REPO_ROOT, seedSummariesDb, writeFakeTranscript } from "./helpers.mjs";
 
 test("dashboard sidecar: loopback security, 401/403/405/413/415, removed legacy routes, multi-session switching, and plugin cost", async () => {
   const sb = makeSandbox("agy-dash-bridge-");
@@ -321,6 +322,25 @@ test("dashboard sidecar: subagent isolation, brand-new conv no bleed, selfDismis
     ctrl.store.setMeta("last_active_conv", "conv-sub-pin");
     ctrl.store.setMeta("last_active_user_at_ms", baseMs + 20000);
     assert.equal(ctrl.getStatus({}).conversationId, "conv-main-pin");
+
+    // DB-only subagent (no [Message] sender= in transcript head) must NOT overwrite island_panel_conv while summaries DB is locked
+    writeFakeTranscript(sb.agyDir, "conv-db-only-sub", [
+      { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(baseMs + 25000).toISOString(), model: "gemini-4-neon", input_tokens: 4000, cache_read_tokens: 0, output_tokens: 40 }
+    ]);
+    seedSummariesDb(sb.agyDir, [
+      { id: "conv-db-only-sub", parentId: "conv-main-pin", agentName: "worker", nestingDepth: 1, lastModifiedTime: new Date(baseMs + 25000).toISOString() }
+    ]);
+    const DatabaseSync = getDatabaseSync();
+    const locker = new DatabaseSync(path.join(sb.agyDir, "conversation_summaries.db"));
+    locker.exec("BEGIN EXCLUSIVE");
+    try {
+      const paneStatus = ctrl.getStatus({ conversationId: "conv-db-only-sub", focused: true, visible: true, signalAtMs: baseMs + 30000 });
+      assert.equal(paneStatus.conversationId, "conv-db-only-sub");
+      assert.equal(ctrl.store.getMeta("island_panel_conv"), "conv-main-pin", "unverified session during DB busy must not overwrite pinned panel conv");
+    } finally {
+      locker.exec("ROLLBACK");
+      locker.close();
+    }
 
     // macOS lock cleanup guards
     if (process.platform === "darwin") {

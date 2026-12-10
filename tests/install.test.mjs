@@ -12,10 +12,10 @@ import { makeSandbox, REPO_ROOT, withStore, writeFakeTranscript } from "./helper
 test("version sync across package.json, plugin.json, version.mjs, and UI", () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"));
   const plugin = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "plugin.json"), "utf8"));
-  assert.equal(pkg.version, "1.3.15");
+  assert.equal(pkg.version, "1.3.16");
   assert.equal(plugin.version, pkg.version);
   assert.equal(APP_VERSION, pkg.version);
-  assert.equal(APP_VERSION_LABEL, "v1.3.15");
+  assert.equal(APP_VERSION_LABEL, "v1.3.16");
   assert.equal(formatVersionLabel("1.2.0"), "v1.2");
   assert.equal(formatVersionLabel("1.2.3"), "v1.2.3");
   assert.equal(formatVersionLabel("1.3.0-rc.1"), "v1.3.0-rc.1");
@@ -44,6 +44,17 @@ test("installer: atomic staging install, doctor, uninstall lifecycle, and foreig
     assert.equal(doc.checks.find((c) => c.name === "plugin_install").ok, true);
     assert.equal(doc.checks.find((c) => c.name === "sidecar").ok, true);
     assert.equal(doc.checks.find((c) => c.name === "hook_contracts").ok, true);
+
+    // Doctor flags stale installed plugin version while keeping overall required checks green
+    const installedManifestPath = path.join(ins.targetDir, "plugin.json");
+    const staleManifest = JSON.parse(fs.readFileSync(installedManifestPath, "utf8"));
+    staleManifest.version = "1.3.14";
+    fs.writeFileSync(installedManifestPath, JSON.stringify(staleManifest, null, 2), "utf8");
+    const staleDoc = runDoctor({ env: sb.env });
+    assert.equal(staleDoc.ok, true);
+    const stalePluginCheck = staleDoc.checks.find((c) => c.name === "plugin_install");
+    assert.equal(stalePluginCheck.ok, false);
+    assert.match(stalePluginCheck.detail, /installed v1\.3\.14 != repo v1\.3\.16/);
 
     // Reinstall over existing valid agy-pulse dir creates backup and succeeds atomically
     const ins2 = installPlugin({ env: sb.env, silent: true });

@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { isPathInsideDir } from "../core/fs-utils.mjs";
 import { isSafeConversationId } from "../core/security.mjs";
-import { listRecentActiveConversationIds, resolveAntigravityRoots } from "../core/summary-meta.mjs";
+import { isSummariesDbBusyForRoot, listRecentActiveConversationIds, resolveAntigravityRoots } from "../core/summary-meta.mjs";
 import { getTranscriptPathForConv, readTranscriptTail } from "../core/transcript-io.mjs";
 
 const TRANSCRIPT_MATCH_WINDOW_MS = 120 * 1000;
@@ -425,6 +425,7 @@ export function matchTranscriptCallerForMcpCall(
   let scanned = 0;
   for (const root of resolveAntigravityRoots(env)) {
     if (scanned >= MAX_FALLBACK_SCAN_DIRS) break;
+    if (isSummariesDbBusyForRoot(root)) continue;
     const brainDir = path.join(root, "brain");
     try {
       if (!fs.existsSync(brainDir)) continue;
