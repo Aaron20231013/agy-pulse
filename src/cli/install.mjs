@@ -288,11 +288,24 @@ export function runDoctor({ env = process.env, platform = process.platform } = {
   const targetDir = resolvePluginInstallDir(env);
   const requiredManifests = ["plugin.json", "hooks.json", "mcp_config.json"];
   const missing = requiredManifests.filter((f) => !fs.existsSync(path.join(targetDir, f)));
+  let installedVersion = "";
+  if (missing.length === 0) {
+    try {
+      const installedManifest = JSON.parse(fs.readFileSync(path.join(targetDir, "plugin.json"), "utf8"));
+      installedVersion = String(installedManifest?.version || "").trim();
+    } catch {}
+  }
+  const versionSynced = !installedVersion || installedVersion === APP_VERSION;
   checks.push({
     name: "plugin_install",
-    ok: missing.length === 0,
+    ok: missing.length === 0 && versionSynced,
     required: false,
-    detail: missing.length === 0 ? targetDir : `not installed or incomplete (${missing.join(", ")})`
+    detail:
+      missing.length > 0
+        ? `not installed or incomplete (${missing.join(", ")})`
+        : versionSynced
+          ? `${targetDir}${installedVersion ? ` (v${installedVersion})` : ""}`
+          : `${targetDir} (installed v${installedVersion} != repo v${APP_VERSION}; run 'npm run install:plugin')`
   });
 
   const sidecarPath = path.join(targetDir, "sidecars", "dashboard", "sidecar.json");

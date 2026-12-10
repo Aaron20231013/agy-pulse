@@ -195,10 +195,13 @@ const childIdsCache = createLruCache(CHILD_IDS_CACHE_MAX);
 const recentActiveCache = createLruCache(8);
 const pbtxtAnnCache = createLruCache(PBTXT_ANN_CACHE_MAX);
 const schemaColsCache = createLruCache(8);
+const lastGoodRecentMainCache = createLruCache(16);
+const lastGoodRecentActiveCache = createLruCache(16);
+const lastGoodChildIdsCache = createLruCache(CHILD_IDS_CACHE_MAX);
 // Per-root failure backoff: a locked/corrupt summaries DB is skipped for a short window
 // (same dbStamp only) so hot paths don't repeatedly block on the 250ms busy timeout.
 const SUMMARIES_DB_FAILURE_BACKOFF_MS = 1000;
-const summariesDbFailures = new Map();
+const summariesDbFailures = createLruCache(16);
 
 function isSummariesDbBackedOff(root, dbStamp) {
   const f = summariesDbFailures.get(root);
@@ -213,6 +216,11 @@ function isSummariesDbBackedOff(root, dbStamp) {
 function noteSummariesDbResult(root, dbStamp, ok) {
   if (ok) summariesDbFailures.delete(root);
   else summariesDbFailures.set(root, { dbStamp, untilMs: Date.now() + SUMMARIES_DB_FAILURE_BACKOFF_MS });
+}
+
+export function isSummariesDbBusyForRoot(root) {
+  const dbStamp = getSummariesDbStamp(root);
+  return Boolean(dbStamp && isSummariesDbBackedOff(root, dbStamp));
 }
 
 function readProtoVarint(buf, offset) {
@@ -519,7 +527,8 @@ export function readConversationMeta(convId, { env = process.env, dataDir = null
     lastUserInputAtMs: 0,
     lastUserViewAtMs: 0,
     foundInSummaries: false,
-    verifiedMain: false
+    verifiedMain: false,
+    hadDbError: false
   };
   if (!isSafeConversationId(id)) return empty;
 
@@ -642,6 +651,7 @@ export function readConversationMeta(convId, { env = process.env, dataDir = null
     out.verifiedMain = true;
   }
 
+  out.hadDbError = hadDbError;
   if (!hadDbError) convMetaCache.set(cacheKey, out);
   return { ...out };
 }
@@ -652,6 +662,8 @@ export function listChildConversationIds(parentConvId, { env = process.env } = {
   const roots = resolveAntigravityRoots(env);
   const rootEntries = roots.map((r) => ({ root: r, dbStamp: getSummariesDbStamp(r) })).filter((x) => x.dbStamp);
   if (rootEntries.length === 0) return [];
+  const rootsKey = rootEntries.map((x) => x.root).join("||");
+  const goodKey = `${rootsKey}|${id}`;
   const cacheKey = `${rootEntries.map((x) => `${x.root}:${x.dbStamp}`).join("||")}|${id}`;
   const cached = childIdsCache.get(cacheKey);
   if (cached) return [...cached];
@@ -671,16 +683,14 @@ export function listChildConversationIds(parentConvId, { env = process.env } = {
     }
     let rootOk = true;
     try {
-      try {
+      const cols = getSummariesCols(db, root, dbStamp);
+      if (cols.has("parent_conversation_id")) {
         const rows = db
           .prepare("SELECT conversation_id FROM conversation_summaries WHERE parent_conversation_id = ?")
           .all(id);
         for (const r of rows) {
           if (r?.conversation_id) children.add(String(r.conversation_id));
         }
-      } catch {
-        hadDbError = true;
-        rootOk = false;
       }
       try {
         const rows = db
@@ -689,7 +699,14 @@ export function listChildConversationIds(parentConvId, { env = process.env } = {
         for (const r of rows) {
           if (r?.conversation_id) children.add(String(r.conversation_id));
         }
-      } catch {}
+      } catch (err) {
+        if (!/no such table/i.test(String(err?.message || err || ""))) {
+          throw err;
+        }
+      }
+    } catch {
+      hadDbError = true;
+      rootOk = false;
     } finally {
       try {
         db.close();
@@ -698,7 +715,16 @@ export function listChildConversationIds(parentConvId, { env = process.env } = {
     noteSummariesDbResult(root, dbStamp, rootOk);
   }
   const list = [...children];
-  if (!hadDbError) childIdsCache.set(cacheKey, list);
+  if (!hadDbError) {
+    childIdsCache.set(cacheKey, list);
+    lastGoodChildIdsCache.set(goodKey, list);
+    return [...list];
+  }
+  const lastGood = lastGoodChildIdsCache.get(goodKey);
+  if (lastGood) {
+    for (const cid of lastGood) children.add(cid);
+    return [...children];
+  }
   return [...list];
 }
 
@@ -711,6 +737,7 @@ export function listRecentActiveConversationIds({ limit = 20, env = process.env 
   const maxItems = Math.max(1, Math.min(40, Number(limit) || 20));
   const rootEntries = roots.map((r) => ({ root: r, dbStamp: getSummariesDbStamp(r) })).filter((x) => x.dbStamp);
   if (rootEntries.length === 0) return [];
+  const rootsKey = rootEntries.map((x) => x.root).join("||");
   const cacheKey = `${rootEntries.map((x) => `${x.root}:${x.dbStamp}`).join("||")}|${maxItems}`;
   const cached = recentActiveCache.get(cacheKey);
   if (cached) return [...cached];
@@ -788,7 +815,18 @@ export function listRecentActiveConversationIds({ limit = 20, env = process.env 
     })
     .slice(0, maxItems)
     .map((x) => x.id);
-  if (!hadDbError) recentActiveCache.set(cacheKey, out);
+  if (!hadDbError) {
+    recentActiveCache.set(cacheKey, out);
+    lastGoodRecentActiveCache.set(rootsKey, out);
+    return [...out];
+  }
+  const lastGood = lastGoodRecentActiveCache.get(rootsKey);
+  if (lastGood) {
+    for (const cid of lastGood) {
+      if (out.length >= maxItems) break;
+      if (!merged.has(cid)) out.push(cid);
+    }
+  }
   return [...out];
 }
 
@@ -884,13 +922,19 @@ function collectRecentMainFromRoot(root, poolLimit, { env, dataDir }) {
     }
   }
 
+  if (dbStamp && !hadDbError) {
+    lastGoodRecentMainCache.set(root, items);
+  }
   if (items.length > 0) {
     if (dbStamp && !hadDbError) {
       recentMainCache.set(`${root}|${poolLimit}|${dbStamp}|${brainStamp}`, items);
     }
     return items;
   }
-  if (hadDbError) return [];
+  if (hadDbError) {
+    const lastGood = lastGoodRecentMainCache.get(root);
+    return lastGood ? lastGood.slice(0, poolLimit) : [];
+  }
 
   // Fallback when conversation_summaries.db is absent (e.g., isolated sandboxes)
   if (!fs.existsSync(brainDir)) return [];

@@ -13,6 +13,8 @@ import { getDatabaseSync, normalizePathKey } from "../src/core/state-db.mjs";
 import {
   detectSubagentFromTranscriptHead,
   getSummariesDbStamp,
+  isSummariesDbBusyForRoot,
+  listChildConversationIds,
   listRecentActiveConversationIds,
   listRecentMainConversations,
   parseRawSummaryForkMeta,
@@ -831,6 +833,53 @@ test("summary-meta: locked summaries DB is never cached, schema cols are not poi
     assert.equal(mainAfter.length, 1);
     assert.equal(mainAfter[0].conversationId, "conv-locked");
     assert.equal(mainAfter[0].title, "Locked Task");
+
+    // Once a lastKnownGood snapshot exists, transient DB busy returns the snapshot instead of []
+    // and skips fallback brain scanning while still refreshing once the lock releases.
+    const locker2 = new DatabaseSync(dbPath);
+    locker2.exec("BEGIN EXCLUSIVE");
+    try {
+      const busyMeta = readConversationMeta("conv-locked", { env: sb.env, dataDir: sb.dataDir });
+      // Read a brand-new uncached id to trigger backoff on this stamp, then check list fallbacks
+      const busyUncached = readConversationMeta("conv-never-seen", { env: sb.env, dataDir: sb.dataDir });
+      assert.equal(busyUncached.hadDbError, true);
+      assert.equal(isSummariesDbBusyForRoot(sb.agyDir), true);
+      assert.equal(findTranscriptForConversation("", { exactOnly: false, env: sb.env }), null);
+      assert.equal(busyMeta.foundInSummaries, true, "existing stamp cache remains valid");
+      const fallbackActive = listRecentActiveConversationIds({ limit: 5, env: sb.env });
+      const fallbackMain = listRecentMainConversations({ limit: 5, env: sb.env, dataDir: sb.dataDir });
+      assert.deepEqual(fallbackActive, ["conv-locked"]);
+      assert.equal(fallbackMain.length, 1);
+      assert.equal(fallbackMain[0].conversationId, "conv-locked");
+    } finally {
+      locker2.exec("ROLLBACK");
+      locker2.close();
+    }
+
+    // Schema without parent_conversation_id column (conversation_parents table only) must not trigger failure backoff
+    const sbLegacy = makeSandbox("agy-legacy-schema-");
+    try {
+      const legacyDbPath = path.join(sbLegacy.agyDir, "conversation_summaries.db");
+      const ldb = new DatabaseSync(legacyDbPath);
+      ldb.exec(`
+        CREATE TABLE conversation_summaries (
+          conversation_id TEXT PRIMARY KEY,
+          title TEXT,
+          last_modified_time TEXT
+        );
+        CREATE TABLE conversation_parents (
+          conversation_id TEXT,
+          parent_id TEXT
+        );
+        INSERT INTO conversation_parents (conversation_id, parent_id) VALUES ('child-only-table', 'parent-legacy');
+      `);
+      ldb.close();
+      const kids = listChildConversationIds("parent-legacy", { env: sbLegacy.env });
+      assert.deepEqual(kids, ["child-only-table"]);
+      assert.equal(isSummariesDbBusyForRoot(sbLegacy.agyDir), false);
+    } finally {
+      sbLegacy.cleanup();
+    }
   } finally {
     sb.cleanup();
   }

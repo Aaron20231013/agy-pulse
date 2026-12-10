@@ -163,6 +163,7 @@ test("hooks: session-start, dedup, failed-edit unlock, diff-read redaction, pagi
     assert.equal(endOnly.decision, "allow");
 
     // 3c2. Explicit range slightly over 400 lines (401..500) on large file is gently capped instead of hard-denied
+    // and records only the clipped 50-line slice delta rather than the 45 KiB whole-file baseline
     const softRange = runHookScript(
       "src/hooks/pre-tool-use.mjs",
       { common: { conversationId: "conv-A", cwd: sb.workDir }, toolCall: { name: "read_file", args: { Path: hugeVue, StartLine: 1, EndLine: 450 } } },
@@ -171,6 +172,11 @@ test("hooks: session-start, dedup, failed-edit unlock, diff-read redaction, pagi
     assert.equal(softRange.decision, "allow");
     assert.equal(softRange.overwrite?.StartLine, 1);
     assert.equal(softRange.overwrite?.EndLine, 400);
+    withStore(sb.dataDir, (st) => {
+      const evs = st.getSessionSavingEvents("conv-A").filter((e) => e.kind === "read_guard_large");
+      assert.equal(evs.length, 1);
+      assert.ok(evs[0].savedBytes > 0 && evs[0].savedBytes < 4000, `expected realistic 50-line savings (<4KB), got ${evs[0].savedBytes}`);
+    });
 
     // 3d. IsDaemon: true skips cli-filter rewrite
     const daemonRes = runHookScript(

@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { isPathInsideDir } from "./fs-utils.mjs";
 import { isSafeConversationId } from "./security.mjs";
-import { resolveAntigravityRoots } from "./summary-meta.mjs";
+import { isSummariesDbBusyForRoot, resolveAntigravityRoots } from "./summary-meta.mjs";
 
 export const DEFAULT_TAIL_BYTES = 1536 * 1024;
 export const INSPECT_TAIL_BYTES = 384 * 1024;
@@ -97,6 +97,7 @@ export function findTranscriptForConversation(convId = "", { exactOnly = false, 
 
   let best = null;
   for (const root of resolveAntigravityRoots(env)) {
+    if (isSummariesDbBusyForRoot(root)) continue;
     const brainDir = path.join(root, "brain");
     if (!fs.existsSync(brainDir)) continue;
     try {
