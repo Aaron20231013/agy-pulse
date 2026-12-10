@@ -182,7 +182,7 @@ export async function executeRunChecks(args = {}, opts = {}) {
     if (r.timedOut || r.exitCode !== 0) failedCount += 1;
     const badge = r.timedOut ? "TIMEOUT" : r.exitCode === 0 ? "PASS" : `FAIL(${r.exitCode})`;
     const header = `### [${badge}] ${r.name}\n`;
-    const displayOutput = outputMode === "compact" ? stripAnsi(r.output) || "(no output)" : r.output;
+    const displayOutput = outputMode === "compact" ? stripAnsi(r.output).trim() || "(no output)" : r.output;
     return {
       ...r,
       output: displayOutput,

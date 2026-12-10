@@ -82,7 +82,9 @@ export function shouldFilterCommand(cmd) {
 }
 
 export function stripAnsi(text) {
-  return String(text || "").replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "");
+  // CSI (colors/cursor) plus OSC (e.g. OSC 8 hyperlinks, window titles) terminated by BEL or ST.
+  // OSC body excludes ESC/BEL, so an unterminated sequence fails in linear time (no ReDoS).
+  return String(text || "").replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[ -/]*[@-~]/g, "");
 }
 
 function clipCliUtf8(str, maxBytes) {

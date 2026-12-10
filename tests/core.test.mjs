@@ -3,15 +3,16 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 
-import { compactCliOutput, detectUnboundedFileDump, shouldFilterCommand } from "../src/core/cli-rules.mjs";
+import { compactCliOutput, detectUnboundedFileDump, shouldFilterCommand, stripAnsi } from "../src/core/cli-rules.mjs";
 import { getEffectiveConfig, resolveEffectiveLocale, updateConfigFile } from "../src/core/config.mjs";
 import { logDiag } from "../src/core/diag-log.mjs";
 import { createLruCache, isPathInsideDir, resolveRealPathWithAncestors, writeFileAtomicSync } from "../src/core/fs-utils.mjs";
 import { buildOutline, getOrBuildCachedOutline } from "../src/core/outline.mjs";
 import { clipUtf8, detectSensitiveFile, isSafeConversationId, redactSecrets } from "../src/core/security.mjs";
-import { normalizePathKey } from "../src/core/state-db.mjs";
+import { getDatabaseSync, normalizePathKey } from "../src/core/state-db.mjs";
 import {
   detectSubagentFromTranscriptHead,
+  getSummariesDbStamp,
   listRecentActiveConversationIds,
   listRecentMainConversations,
   parseRawSummaryForkMeta,
@@ -552,6 +553,10 @@ test("outline extractor, sensitive outline cache skip, and compact unified diff"
 });
 
 test("cli-rules identifies filterable commands, compacts diffs/45-line tail, and expands tilde in cat guard", () => {
+  // CSI + OSC (hyperlink via BEL, title via ST) are stripped; unterminated OSC is left intact in linear time
+  assert.equal(stripAnsi("\x1b]8;;https://example.com\x07link\x1b]8;;\x07 \x1b[1mbold\x1b[0m \x1b]0;title\x1b\\done"), "link bold done");
+  const unterminated = `a\x1b]${"\x1b]x".repeat(20000)}`;
+  assert.equal(stripAnsi(unterminated), unterminated);
   assert.equal(shouldFilterCommand("git diff").match, true);
   assert.equal(shouldFilterCommand("git diff -- src/app.js").match, false);
   assert.equal(shouldFilterCommand("git status -s").match, false);
@@ -775,6 +780,47 @@ test("summary-meta parses pbtxt octal UTF-8, Emoji pairs, JSON workspace_uris, a
     const activeIds = listRecentActiveConversationIds({ limit: 5, env: sb.env });
     assert.equal(activeIds[0], "conv-sub-running");
     assert.ok(activeIds.includes("conv-newer-input"));
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("summary-meta: locked summaries DB is never cached, schema cols are not poisoned, and failures back off per dbStamp", async () => {
+  const sb = makeSandbox();
+  try {
+    const nowIso = new Date().toISOString();
+    seedSummariesDb(sb.agyDir, [{ id: "conv-locked", title: "Locked Task", lastModifiedTime: nowIso, lastUserInputTime: nowIso }]);
+    const dbPath = path.join(sb.agyDir, "conversation_summaries.db");
+    const stampBefore = getSummariesDbStamp(sb.agyDir);
+
+    const DatabaseSync = getDatabaseSync();
+    const locker = new DatabaseSync(dbPath);
+    let lockedMeta;
+    let lockedRecent;
+    let backoffElapsed = 0;
+    locker.exec("BEGIN EXCLUSIVE");
+    try {
+      // First read hits SQLITE_BUSY (schema PRAGMA included) after the busy timeout
+      lockedMeta = readConversationMeta("conv-locked", { env: sb.env, dataDir: sb.dataDir });
+      // Same dbStamp inside the backoff window: root is skipped without waiting on the busy timeout again
+      const t0 = Date.now();
+      lockedRecent = listRecentActiveConversationIds({ limit: 5, env: sb.env });
+      backoffElapsed = Date.now() - t0;
+    } finally {
+      locker.exec("ROLLBACK");
+      locker.close();
+    }
+    assert.equal(lockedMeta.foundInSummaries, false);
+    assert.deepEqual(lockedRecent, []);
+    assert.ok(backoffElapsed < 200, `backoff should skip busy wait, took ${backoffElapsed}ms`);
+
+    // No write happened, so dbStamp is unchanged: only the missing cache entry lets fresh data through
+    assert.equal(getSummariesDbStamp(sb.agyDir), stampBefore);
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    const meta = readConversationMeta("conv-locked", { env: sb.env, dataDir: sb.dataDir });
+    assert.equal(meta.foundInSummaries, true);
+    assert.equal(meta.title, "Locked Task", "schema column cache must not be poisoned by a busy PRAGMA");
+    assert.deepEqual(listRecentActiveConversationIds({ limit: 5, env: sb.env }), ["conv-locked"]);
   } finally {
     sb.cleanup();
   }

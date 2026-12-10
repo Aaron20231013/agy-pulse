@@ -184,7 +184,10 @@ function matchTruncatedJsonField(raw, fieldName, expected, { minPrefixLen = 8, m
   const field = extractFirstJsonStringField(raw, fieldName);
   if (!field.found) return { state: "missing", strong: false };
 
-  const actualVal = isPath ? normalizeComparePath(field.value) : field.value;
+  // Byte-truncated transcripts may end mid UTF-8 char (U+FFFD or a lone high surrogate);
+  // drop that tail before normalizing so paths and text both compare as clean prefixes.
+  const rawVal = field.complete ? field.value : field.value.replace(/[\uFFFD\uD800-\uDBFF]+$/, "");
+  const actualVal = isPath ? normalizeComparePath(rawVal) : rawVal;
   const expectedVal = isPath ? normalizeComparePath(expected) : expected;
 
   if (field.complete) {
@@ -192,10 +195,9 @@ function matchTruncatedJsonField(raw, fieldName, expected, { minPrefixLen = 8, m
     if (!actualVal) return { state: "skip", strong: false };
     return { state: "match", strong: isPath ? true : actualVal.length >= minCompleteStrongLen };
   }
-  const prefixVal = isPath ? actualVal : actualVal.replace(/[\uFFFD\uD800-\uDBFF]+$/, "");
-  if (!prefixVal) return { state: "missing", strong: false };
-  if (!expectedVal.startsWith(prefixVal)) return { state: "mismatch", strong: false };
-  return { state: "match", strong: prefixVal.length >= minPrefixLen };
+  if (!actualVal) return { state: "missing", strong: false };
+  if (!expectedVal.startsWith(actualVal)) return { state: "mismatch", strong: false };
+  return { state: "match", strong: actualVal.length >= minPrefixLen };
 }
 
 function matchesTruncatedPrimarySignature(toolName, toolArgs, tcArgs) {
