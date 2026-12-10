@@ -814,68 +814,83 @@ function collectRecentMainFromRoot(root, poolLimit, { env, dataDir }) {
 
   const items = [];
   const seen = new Set();
-  const db = dbStamp ? openSummariesDb(root) : null;
-  if (db) {
-    try {
-      const cols = getSummariesCols(db, root, dbStamp);
-      const sel = [
-        "conversation_id",
-        cols.has("title") ? "title" : "'' AS title",
-        cols.has("workspace_uris") ? "workspace_uris" : "'' AS workspace_uris",
-        cols.has("status") ? "status" : "'' AS status",
-        cols.has("last_modified_time") ? "last_modified_time" : "'' AS last_modified_time",
-        cols.has("last_user_input_time") ? "last_user_input_time" : "'' AS last_user_input_time"
-      ].join(", ");
-      const whereParts = ["1=1"];
-      if (cols.has("parent_conversation_id")) whereParts.push("(parent_conversation_id IS NULL OR parent_conversation_id = '')");
-      if (cols.has("agent_name")) whereParts.push("(agent_name IS NULL OR agent_name = '')");
-      if (cols.has("nesting_depth")) whereParts.push("COALESCE(nesting_depth, 0) = 0");
-      if (cols.has("killed")) whereParts.push("COALESCE(killed, 0) = 0");
-      const orderParts = [];
-      if (cols.has("last_user_input_time")) orderParts.push("last_user_input_time DESC");
-      if (cols.has("last_modified_time")) orderParts.push("last_modified_time DESC");
-      const orderSql = orderParts.length > 0 ? `ORDER BY ${orderParts.join(", ")}` : "";
-      const rows = db
-        .prepare(`SELECT ${sel} FROM conversation_summaries WHERE ${whereParts.join(" AND ")} ${orderSql} LIMIT ?`)
-        .all(poolLimit * 2);
-      for (const row of rows) {
-        const id = String(row.conversation_id || "").trim();
-        if (!isSafeConversationId(id) || seen.has(id)) continue;
-        const tPath = path.join(brainDir, id, ".system_generated", "logs", "transcript.jsonl");
-        if (!fs.existsSync(tPath) || !isPathInsideDir(brainDir, tPath)) continue;
-        const head = detectSubagentFromTranscriptHead(tPath, { env, dataDir });
-        if (head.isSubagent) continue;
-        seen.add(id);
-        const wsPath = decodeWorkspaceUri(String(row.workspace_uris || ""));
-        const title = String(row.title || "").trim();
-        items.push({
-          _root: root,
-          conversationId: id,
-          title,
-          workspacePath: wsPath,
-          workspaceName: wsPath ? path.basename(wsPath) : "",
-          status: String(row.status || ""),
-          lastUserInputAtMs: parseSqlDateMs(String(row.last_user_input_time || "")),
-          lastUserViewAtMs: 0,
-          lastModifiedAtMs: parseSqlDateMs(String(row.last_modified_time || "")),
-          transcriptPath: tPath
-        });
-        if (items.length >= poolLimit) break;
+  let hadDbError = false;
+  if (dbStamp) {
+    if (isSummariesDbBackedOff(root, dbStamp)) {
+      hadDbError = true;
+    } else {
+      const db = openSummariesDb(root);
+      if (!db) {
+        hadDbError = true;
+        noteSummariesDbResult(root, dbStamp, false);
+      } else {
+        let rootOk = true;
+        try {
+          const cols = getSummariesCols(db, root, dbStamp);
+          const sel = [
+            "conversation_id",
+            cols.has("title") ? "title" : "'' AS title",
+            cols.has("workspace_uris") ? "workspace_uris" : "'' AS workspace_uris",
+            cols.has("status") ? "status" : "'' AS status",
+            cols.has("last_modified_time") ? "last_modified_time" : "'' AS last_modified_time",
+            cols.has("last_user_input_time") ? "last_user_input_time" : "'' AS last_user_input_time"
+          ].join(", ");
+          const whereParts = ["1=1"];
+          if (cols.has("parent_conversation_id")) whereParts.push("(parent_conversation_id IS NULL OR parent_conversation_id = '')");
+          if (cols.has("agent_name")) whereParts.push("(agent_name IS NULL OR agent_name = '')");
+          if (cols.has("nesting_depth")) whereParts.push("COALESCE(nesting_depth, 0) = 0");
+          if (cols.has("killed")) whereParts.push("COALESCE(killed, 0) = 0");
+          const orderParts = [];
+          if (cols.has("last_user_input_time")) orderParts.push("last_user_input_time DESC");
+          if (cols.has("last_modified_time")) orderParts.push("last_modified_time DESC");
+          const orderSql = orderParts.length > 0 ? `ORDER BY ${orderParts.join(", ")}` : "";
+          const rows = db
+            .prepare(`SELECT ${sel} FROM conversation_summaries WHERE ${whereParts.join(" AND ")} ${orderSql} LIMIT ?`)
+            .all(poolLimit * 2);
+          for (const row of rows) {
+            const id = String(row.conversation_id || "").trim();
+            if (!isSafeConversationId(id) || seen.has(id)) continue;
+            const tPath = path.join(brainDir, id, ".system_generated", "logs", "transcript.jsonl");
+            if (!fs.existsSync(tPath) || !isPathInsideDir(brainDir, tPath)) continue;
+            const head = detectSubagentFromTranscriptHead(tPath, { env, dataDir });
+            if (head.isSubagent) continue;
+            seen.add(id);
+            const wsPath = decodeWorkspaceUri(String(row.workspace_uris || ""));
+            const title = String(row.title || "").trim();
+            items.push({
+              _root: root,
+              conversationId: id,
+              title,
+              workspacePath: wsPath,
+              workspaceName: wsPath ? path.basename(wsPath) : "",
+              status: String(row.status || ""),
+              lastUserInputAtMs: parseSqlDateMs(String(row.last_user_input_time || "")),
+              lastUserViewAtMs: 0,
+              lastModifiedAtMs: parseSqlDateMs(String(row.last_modified_time || "")),
+              transcriptPath: tPath
+            });
+            if (items.length >= poolLimit) break;
+          }
+        } catch {
+          hadDbError = true;
+          rootOk = false;
+        } finally {
+          try {
+            db.close();
+          } catch {}
+        }
+        noteSummariesDbResult(root, dbStamp, rootOk);
       }
-    } catch {
-    } finally {
-      try {
-        db.close();
-      } catch {}
     }
   }
 
   if (items.length > 0) {
-    if (dbStamp) {
+    if (dbStamp && !hadDbError) {
       recentMainCache.set(`${root}|${poolLimit}|${dbStamp}|${brainStamp}`, items);
     }
     return items;
   }
+  if (hadDbError) return [];
 
   // Fallback when conversation_summaries.db is absent (e.g., isolated sandboxes)
   if (!fs.existsSync(brainDir)) return [];

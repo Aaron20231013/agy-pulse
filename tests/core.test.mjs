@@ -789,6 +789,9 @@ test("summary-meta: locked summaries DB is never cached, schema cols are not poi
   const sb = makeSandbox();
   try {
     const nowIso = new Date().toISOString();
+    writeFakeTranscript(sb.agyDir, "conv-locked", [
+      { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: nowIso, content: "locked" }
+    ]);
     seedSummariesDb(sb.agyDir, [{ id: "conv-locked", title: "Locked Task", lastModifiedTime: nowIso, lastUserInputTime: nowIso }]);
     const dbPath = path.join(sb.agyDir, "conversation_summaries.db");
     const stampBefore = getSummariesDbStamp(sb.agyDir);
@@ -797,6 +800,7 @@ test("summary-meta: locked summaries DB is never cached, schema cols are not poi
     const locker = new DatabaseSync(dbPath);
     let lockedMeta;
     let lockedRecent;
+    let lockedMain;
     let backoffElapsed = 0;
     locker.exec("BEGIN EXCLUSIVE");
     try {
@@ -805,6 +809,7 @@ test("summary-meta: locked summaries DB is never cached, schema cols are not poi
       // Same dbStamp inside the backoff window: root is skipped without waiting on the busy timeout again
       const t0 = Date.now();
       lockedRecent = listRecentActiveConversationIds({ limit: 5, env: sb.env });
+      lockedMain = listRecentMainConversations({ limit: 5, env: sb.env, dataDir: sb.dataDir });
       backoffElapsed = Date.now() - t0;
     } finally {
       locker.exec("ROLLBACK");
@@ -812,6 +817,7 @@ test("summary-meta: locked summaries DB is never cached, schema cols are not poi
     }
     assert.equal(lockedMeta.foundInSummaries, false);
     assert.deepEqual(lockedRecent, []);
+    assert.deepEqual(lockedMain, []);
     assert.ok(backoffElapsed < 200, `backoff should skip busy wait, took ${backoffElapsed}ms`);
 
     // No write happened, so dbStamp is unchanged: only the missing cache entry lets fresh data through
@@ -821,6 +827,10 @@ test("summary-meta: locked summaries DB is never cached, schema cols are not poi
     assert.equal(meta.foundInSummaries, true);
     assert.equal(meta.title, "Locked Task", "schema column cache must not be poisoned by a busy PRAGMA");
     assert.deepEqual(listRecentActiveConversationIds({ limit: 5, env: sb.env }), ["conv-locked"]);
+    const mainAfter = listRecentMainConversations({ limit: 5, env: sb.env, dataDir: sb.dataDir });
+    assert.equal(mainAfter.length, 1);
+    assert.equal(mainAfter[0].conversationId, "conv-locked");
+    assert.equal(mainAfter[0].title, "Locked Task");
   } finally {
     sb.cleanup();
   }
