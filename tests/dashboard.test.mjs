@@ -301,6 +301,23 @@ test("dashboard sidecar: subagent isolation, brand-new conv no bleed, selfDismis
     ctrl.getStatus({ conversationId: "conv-sub-pin", focused: true, visible: true, signalAtMs: baseMs + 9000 });
     assert.equal(ctrl.store.getMeta("island_panel_conv"), "conv-main-pin");
 
+    // Repeated focused polling without explicit signalAtMs must not bump island_panel_signal_ms or rewrite meta
+    ctrl.getStatus({ conversationId: "conv-main-pin", focused: true, visible: true });
+    ctrl.getStatus({ conversationId: "conv-main-pin", focused: true, visible: true, signalAtMs: 0 });
+    assert.equal(ctrl.store.getMeta("island_panel_signal_ms"), baseMs + 5000);
+
+    // Switching to another main conversation without explicit signalAtMs still pins it once
+    writeFakeTranscript(sb.agyDir, "conv-main-pin-2", [
+      { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(baseMs + 3000).toISOString(), content: "main 2" },
+      { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(baseMs + 4000).toISOString(), model: "gemini-4-neon", input_tokens: 9000, cache_read_tokens: 0, output_tokens: 80 }
+    ]);
+    ctrl.getStatus({ conversationId: "conv-main-pin-2", focused: true, visible: true });
+    assert.equal(ctrl.store.getMeta("island_panel_conv"), "conv-main-pin-2");
+    const switchedSignalMs = ctrl.store.getMeta("island_panel_signal_ms");
+    assert.ok(switchedSignalMs > baseMs + 5000);
+    ctrl.store.setMeta("island_panel_conv", "conv-main-pin");
+    ctrl.store.setMeta("island_panel_signal_ms", baseMs + 5000);
+
     ctrl.store.setMeta("last_active_conv", "conv-sub-pin");
     ctrl.store.setMeta("last_active_user_at_ms", baseMs + 20000);
     assert.equal(ctrl.getStatus({}).conversationId, "conv-main-pin");
@@ -375,6 +392,9 @@ test("dashboard UI bundle & native macOS/Windows islands static integrity checks
   assert.match(macIslandSrc, /st\.dotTone/);
   assert.match(macIslandSrc, /\.toFixed\(2\) \+ "M"/);
   assert.match(macIslandSrc, /wsCounts\[s\.workspaceName\] > 1/);
+  assert.match(macIslandSrc, /if \(isDragging \|\| isMenuOpen\) return;/);
+  assert.match(macIslandSrc, /typeof timeoutSec === "number" && timeoutSec > 0 \? timeoutSec : 0\.5/);
+  assert.match(macIslandSrc, /action:\s*"dismiss",\s*selfDismiss:\s*true\s*\},\s*0\.25\)/);
 
   // Windows WPF island checks
   const winIslandSrc = fs.readFileSync(path.join(REPO_ROOT, "sidecars/dashboard/island-win.ps1"), "utf8");

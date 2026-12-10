@@ -116,6 +116,176 @@ function extractPrimarySignature(toolName, rawArgs, { unwrap = false } = {}) {
   return { value: "", truncated: false };
 }
 
+function stripTranscriptTruncationMarker(raw) {
+  if (typeof raw !== "string") return "";
+  return raw.replace(/\r?\n?<truncated\b[^>]*>\s*$/, "");
+}
+
+function extractFirstJsonStringField(raw, fieldName) {
+  if (typeof raw !== "string" || !raw) return { found: false, complete: false, value: "" };
+  const keyRe = new RegExp(`(?:^|[{,]\\s*)"${fieldName}"\\s*:\\s*"`);
+  const match = keyRe.exec(raw);
+  if (!match) return { found: false, complete: false, value: "" };
+
+  let i = match.index + match[0].length;
+  let out = "";
+  while (i < raw.length) {
+    const ch = raw[i];
+    if (ch === '"') {
+      return { found: true, complete: true, value: out };
+    }
+    if (ch === "\\") {
+      if (i + 1 >= raw.length) {
+        return { found: true, complete: false, value: out };
+      }
+      const esc = raw[i + 1];
+      if (esc === '"' || esc === "\\" || esc === "/") {
+        out += esc;
+        i += 2;
+      } else if (esc === "b") {
+        out += "\b";
+        i += 2;
+      } else if (esc === "f") {
+        out += "\f";
+        i += 2;
+      } else if (esc === "n") {
+        out += "\n";
+        i += 2;
+      } else if (esc === "r") {
+        out += "\r";
+        i += 2;
+      } else if (esc === "t") {
+        out += "\t";
+        i += 2;
+      } else if (esc === "u") {
+        if (i + 6 > raw.length) {
+          return { found: true, complete: false, value: out };
+        }
+        const hex = raw.slice(i + 2, i + 6);
+        if (!/^[0-9a-fA-F]{4}$/.test(hex)) {
+          return { found: true, complete: false, value: out };
+        }
+        out += String.fromCharCode(parseInt(hex, 16));
+        i += 6;
+      } else {
+        out += esc;
+        i += 2;
+      }
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return { found: true, complete: false, value: out };
+}
+
+function matchTruncatedJsonField(raw, fieldName, expected, { minPrefixLen = 8, minCompleteStrongLen = 6, isPath = false } = {}) {
+  if (typeof expected !== "string") return { state: "skip", strong: false };
+  const field = extractFirstJsonStringField(raw, fieldName);
+  if (!field.found) return { state: "missing", strong: false };
+
+  const actualVal = isPath ? normalizeComparePath(field.value) : field.value;
+  const expectedVal = isPath ? normalizeComparePath(expected) : expected;
+
+  if (field.complete) {
+    if (actualVal !== expectedVal) return { state: "mismatch", strong: false };
+    return { state: "match", strong: isPath ? Boolean(actualVal) : actualVal.length >= minCompleteStrongLen };
+  }
+  if (!actualVal) return { state: "missing", strong: false };
+  if (!expectedVal.startsWith(actualVal)) return { state: "mismatch", strong: false };
+  return { state: "match", strong: actualVal.length >= minPrefixLen };
+}
+
+function matchesTruncatedPrimarySignature(toolName, toolArgs, tcArgs) {
+  if (!toolArgs || typeof toolArgs !== "object" || !tcArgs || typeof tcArgs !== "object") return "unknown";
+
+  if (toolName === "apply_edits") {
+    const rawEdits = stripTranscriptTruncationMarker(tcArgs.edits);
+    const firstEdit = Array.isArray(toolArgs.edits) && toolArgs.edits.length > 0 ? toolArgs.edits[0] : null;
+    if (!rawEdits || !firstEdit || typeof firstEdit !== "object") return "unknown";
+
+    let matchedFields = 0;
+    let strongHit = false;
+
+    if (typeof firstEdit.path === "string" && firstEdit.path.trim()) {
+      const r = matchTruncatedJsonField(rawEdits, "path", firstEdit.path, { minPrefixLen: 6, isPath: true });
+      if (r.state === "mismatch") return "mismatch";
+      if (r.state === "match") {
+        matchedFields += 1;
+        if (r.strong) strongHit = true;
+      }
+    }
+
+    const firstHunk = Array.isArray(firstEdit.hunks) && firstEdit.hunks.length > 0 ? firstEdit.hunks[0] : null;
+    if (typeof firstEdit.create === "string") {
+      const r = matchTruncatedJsonField(rawEdits, "create", firstEdit.create, { minPrefixLen: 8, minCompleteStrongLen: 6 });
+      if (r.state === "mismatch") return "mismatch";
+      if (r.state === "match") {
+        matchedFields += 1;
+        if (r.strong) strongHit = true;
+      }
+    } else if (firstHunk && typeof firstHunk === "object") {
+      if (typeof firstHunk.replacement === "string") {
+        const r = matchTruncatedJsonField(rawEdits, "replacement", firstHunk.replacement, { minPrefixLen: 8, minCompleteStrongLen: 6 });
+        if (r.state === "mismatch") return "mismatch";
+        if (r.state === "match") {
+          matchedFields += 1;
+          if (r.strong) strongHit = true;
+        }
+      }
+      if (typeof firstHunk.target === "string") {
+        const r = matchTruncatedJsonField(rawEdits, "target", firstHunk.target, { minPrefixLen: 8, minCompleteStrongLen: 6 });
+        if (r.state === "mismatch") return "mismatch";
+        if (r.state === "match") {
+          matchedFields += 1;
+          if (r.strong) strongHit = true;
+        }
+      }
+    }
+
+    return strongHit || matchedFields >= 2 ? "match" : "unknown";
+  }
+
+  if (toolName === "run_checks") {
+    const rawCmds = stripTranscriptTruncationMarker(tcArgs.commands);
+    const firstCmd = Array.isArray(toolArgs.commands) && toolArgs.commands.length > 0 ? toolArgs.commands[0]?.command : "";
+    if (!rawCmds || typeof firstCmd !== "string" || !firstCmd) return "unknown";
+    const r = matchTruncatedJsonField(rawCmds, "command", firstCmd, { minPrefixLen: 6, minCompleteStrongLen: 4 });
+    if (r.state === "mismatch") return "mismatch";
+    return r.state === "match" && r.strong ? "match" : "unknown";
+  }
+
+  if (toolName === "batch_search") {
+    const rawQueries = stripTranscriptTruncationMarker(tcArgs.queries);
+    const firstQ = Array.isArray(toolArgs.queries) && toolArgs.queries.length > 0 ? toolArgs.queries[0] : null;
+    if (!rawQueries || !firstQ || typeof firstQ !== "object") return "unknown";
+    let strongHit = false;
+    if (typeof firstQ.pattern === "string" && firstQ.pattern) {
+      const r = matchTruncatedJsonField(rawQueries, "pattern", firstQ.pattern, { minPrefixLen: 4, minCompleteStrongLen: 2 });
+      if (r.state === "mismatch") return "mismatch";
+      if (r.state === "match" && r.strong) strongHit = true;
+    }
+    if (typeof firstQ.path === "string" && firstQ.path) {
+      const r = matchTruncatedJsonField(rawQueries, "path", firstQ.path, { minPrefixLen: 6, isPath: true });
+      if (r.state === "mismatch") return "mismatch";
+      if (r.state === "match" && r.strong) strongHit = true;
+    }
+    return strongHit ? "match" : "unknown";
+  }
+
+  if (toolName === "read_slices") {
+    const rawSlices = stripTranscriptTruncationMarker(tcArgs.slices);
+    const firstSlice = Array.isArray(toolArgs.slices) && toolArgs.slices.length > 0 ? toolArgs.slices[0] : null;
+    if (rawSlices && firstSlice && typeof firstSlice.path === "string" && firstSlice.path) {
+      const r = matchTruncatedJsonField(rawSlices, "path", firstSlice.path, { minPrefixLen: 6, isPath: true });
+      if (r.state === "mismatch") return "mismatch";
+      return r.state === "match" && r.strong ? "match" : "unknown";
+    }
+  }
+
+  return "unknown";
+}
+
 function scoreToolCallMatch(tc, toolName, toolArgs) {
   if (!matchesToolName(tc?.name, toolName)) return 0;
   const tcArgs = tc?.args && typeof tc.args === "object" ? tc.args : {};
@@ -140,6 +310,10 @@ function scoreToolCallMatch(tc, toolName, toolArgs) {
   if (reqSig.value && !tcSig.truncated && tcSig.value) {
     if (reqSig.value !== tcSig.value) return 0;
     score += 8;
+  } else if (tcSig.truncated) {
+    const truncMatch = matchesTruncatedPrimarySignature(toolName, toolArgs, tcArgs);
+    if (truncMatch === "mismatch") return 0;
+    if (truncMatch === "match") score += 8;
   }
 
   return score >= MIN_MATCH_SCORE ? score : 0;

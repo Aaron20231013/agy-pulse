@@ -757,3 +757,139 @@ test("MCP water-filling budgets prevent trailing starvation and realistic saving
     sb.cleanup();
   }
 });
+
+test("MCP attribution: truncated apply_edits matches concurrent callers without toolSummary and rejects mismatches", () => {
+  const sb = makeSandbox("agy-mcp-trunc-attr-");
+  try {
+    const sharedRepo = path.join(sb.root, "shared-repo");
+    fs.mkdirSync(sharedRepo, { recursive: true });
+    const nowIso = new Date().toISOString();
+
+    const longReplacementA = 'def add_comment_to_paragraph(\n    doc_root, c_root, "anchor\\u4e2d文"\n):\n    return doc_root\n' + "x".repeat(2000);
+    const serializedA = JSON.stringify([
+      {
+        hunks: [{ replacement: longReplacementA, target: "def add_comment_to_paragraph(): pass" }],
+        path: "scripts/edit_docx.py"
+      }
+    ]);
+    // Truncate right inside the escaped \u4e2d sequence (no "path" survives in prefix)
+    const cutIdxA = serializedA.indexOf("4e2d") + 2;
+    const truncatedEditsA = `${serializedA.slice(0, cutIdxA)}\n<truncated 4180 bytes>`;
+
+    const deleteTargetB = "LEGACY_BLOCK_START\nline_one = 1\nline_two = 2\n" + "y".repeat(2000);
+    const serializedB = JSON.stringify([
+      {
+        hunks: [{ replacement: "", target: deleteTargetB }],
+        path: "scripts/cleanup.py"
+      }
+    ]);
+    const truncatedEditsB = `${serializedB.slice(0, 96)}\n<truncated 1950 bytes>`;
+
+    const createBodyC = "# Release Notes 2026-12-10\n\n- Added fair water-filling budgets\n" + "z".repeat(1500);
+    const serializedC = JSON.stringify([{ create: createBodyC, overwrite: true, path: "docs/release.md" }]);
+    const truncatedEditsC = `${serializedC.slice(0, 72)}\n<truncated 1500 bytes>`;
+
+    writeFakeTranscript(sb.agyDir, "conv-edit-a", [
+      { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: nowIso, content: "edit docx" },
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: nowIso,
+        model: "gemini-4-neon-high",
+        tool_calls: [
+          {
+            name: "mcp_agy-pulse_pulse_apply_edits",
+            args: { cwd: JSON.stringify(sharedRepo), edits: truncatedEditsA, toolSummary: JSON.stringify("Edit docx script") }
+          }
+        ]
+      }
+    ]);
+    writeFakeTranscript(sb.agyDir, "conv-edit-b", [
+      { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: nowIso, content: "remove legacy" },
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: nowIso,
+        model: "gemini-4-neon-high",
+        tool_calls: [
+          {
+            name: "mcp_agy-pulse_pulse_apply_edits",
+            args: { cwd: JSON.stringify(sharedRepo), edits: truncatedEditsB, toolSummary: JSON.stringify("Delete legacy block") }
+          }
+        ]
+      }
+    ]);
+    writeFakeTranscript(sb.agyDir, "conv-edit-c", [
+      { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: nowIso, content: "create release notes" },
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: nowIso,
+        model: "gemini-4-hydrogen-high",
+        tool_calls: [
+          {
+            name: "mcp_agy-pulse_pulse_apply_edits",
+            args: { cwd: JSON.stringify(sharedRepo), edits: truncatedEditsC, toolSummary: JSON.stringify("Create release notes") }
+          }
+        ]
+      }
+    ]);
+    seedSummariesDb(sb.agyDir, [
+      { id: "conv-edit-a", status: "CASCADE_RUN_STATUS_RUNNING", lastModifiedTime: nowIso },
+      { id: "conv-edit-b", status: "CASCADE_RUN_STATUS_RUNNING", lastModifiedTime: nowIso },
+      { id: "conv-edit-c", status: "CASCADE_RUN_STATUS_RUNNING", lastModifiedTime: nowIso }
+    ]);
+
+    // Real Antigravity MCP tools/call strips toolSummary; matching must rely on cwd + truncated edits content
+    const hitA = matchTranscriptCallerForMcpCall(
+      "apply_edits",
+      {
+        cwd: sharedRepo,
+        edits: [{ path: "scripts/edit_docx.py", hunks: [{ target: "def add_comment_to_paragraph(): pass", replacement: longReplacementA }] }]
+      },
+      { preferredSessionId: "conv-edit-b", env: sb.env }
+    );
+    assert.equal(hitA?.sessionId, "conv-edit-a");
+
+    const hitB = matchTranscriptCallerForMcpCall(
+      "apply_edits",
+      {
+        cwd: sharedRepo,
+        edits: [{ path: "scripts/cleanup.py", hunks: [{ target: deleteTargetB, replacement: "" }] }]
+      },
+      { preferredSessionId: "conv-edit-a", env: sb.env }
+    );
+    assert.equal(hitB?.sessionId, "conv-edit-b");
+
+    const hitC = matchTranscriptCallerForMcpCall(
+      "apply_edits",
+      {
+        cwd: sharedRepo,
+        edits: [{ path: "docs/release.md", create: createBodyC, overwrite: true }]
+      },
+      { preferredSessionId: "conv-edit-a", env: sb.env }
+    );
+    assert.equal(hitC?.sessionId, "conv-edit-c");
+    assert.equal(hitC?.model, "gemini-4-hydrogen-high");
+
+    // Unrelated edit in the same repo must NOT cross-attribute to A/B/C
+    const miss = matchTranscriptCallerForMcpCall(
+      "apply_edits",
+      {
+        cwd: sharedRepo,
+        edits: [{ path: "scripts/other.py", hunks: [{ target: "foo = 1", replacement: "bar = 2" }] }]
+      },
+      { preferredSessionId: "conv-edit-a", env: sb.env }
+    );
+    assert.equal(miss, null);
+  } finally {
+    sb.cleanup();
+  }
+});
+
