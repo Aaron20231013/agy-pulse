@@ -5,10 +5,15 @@ import { promisify } from "node:util";
 import { getEffectiveConfig } from "../core/config.mjs";
 import { logDiag } from "../core/diag-log.mjs";
 import { clipUtf8, detectSensitiveFile, redactSecrets, RG_SENSITIVE_IGLOBS } from "../core/security.mjs";
+import {
+  allocateSectionBudgets,
+  clipSectionText,
+  MAX_CMD_SAVINGS_BASELINE,
+  resolveBatchMaxChars
+} from "./budget.mjs";
 import { runReadOnlyGitQuery } from "./git-query.mjs";
 
 const execFileAsync = promisify(execFile);
-const HARD_MAX_CHARS = 8800;
 const MAX_QUERIES = 12;
 const SKIP_DIRS = new Set([".git", "node_modules", "dist", "build", "target", ".next", ".nuxt", ".venv", "__pycache__"]);
 
@@ -395,30 +400,52 @@ export async function executeBatchSearch(args = {}, opts = {}) {
   if (queries.length === 0) {
     return { text: "Error: queries must be a non-empty array.", rawBytes: 0, returnedBytes: 0, isError: true };
   }
-  const maxChars = Math.min(HARD_MAX_CHARS, Math.max(512, Number(args.maxChars || HARD_MAX_CHARS)));
+  const maxChars = resolveBatchMaxChars(args.maxChars, queries.length);
   const rgBin = opts.rgBin !== undefined ? opts.rgBin : resolveRgBinary();
   const cfg = getEffectiveConfig(env);
 
   const results = await Promise.all(queries.map((q) => runSingleQuery(q, cwd, rgBin, cfg, { env, dataDir })));
   let totalRawBytes = 0;
-  const sections = [];
-  for (const r of results) {
+  let savingsRawBytes = 0;
+  const noteBlock =
+    rawQueries.length > MAX_QUERIES
+      ? `Note: ${rawQueries.length - MAX_QUERIES} additional query(ies) omitted (max ${MAX_QUERIES} per batch_search call).`
+      : "";
+  const noteReserve = noteBlock ? Buffer.byteLength(noteBlock, "utf8") + 2 : 0;
+
+  const prepared = results.map((r) => {
     totalRawBytes += r.rawBytes;
-    sections.push(`### [${r.label}]\n${r.output}`);
-  }
-  if (rawQueries.length > MAX_QUERIES) {
-    sections.push(`Note: ${rawQueries.length - MAX_QUERIES} additional query(ies) omitted (max ${MAX_QUERIES} per batch_search call).`);
-  }
+    savingsRawBytes += Math.min(r.rawBytes, MAX_CMD_SAVINGS_BASELINE);
+    const header = `### [${r.label}]\n`;
+    return {
+      ...r,
+      header,
+      headerBytes: Buffer.byteLength(header, "utf8"),
+      bodyBytes: Buffer.byteLength(r.output, "utf8")
+    };
+  });
+  const budgets = allocateSectionBudgets(prepared, maxChars, { separatorBytes: 2, reserveBytes: noteReserve });
+  let anyTruncated = false;
+  const sections = prepared.map((r, idx) => {
+    const clipped = clipSectionText(r.output, budgets[idx], `\n...[truncated ${r.bodyBytes}B -> ${budgets[idx]}B]`);
+    if (clipped.truncated) anyTruncated = true;
+    return `${r.header}${clipped.text}`;
+  });
+  if (noteBlock) sections.push(noteBlock);
 
   let text = sections.join("\n\n");
   if (cfg.secretRedaction !== false) {
     text = redactSecrets(text).text;
   }
+  const beforeFinalClip = Buffer.byteLength(text, "utf8");
   text = clipUtf8(text, maxChars, "\n...[truncated by agy-pulse batch_search]");
   const returnedBytes = Buffer.byteLength(text, "utf8");
+  if (returnedBytes < beforeFinalClip) anyTruncated = true;
   return {
     text,
     rawBytes: Math.max(totalRawBytes, returnedBytes),
-    returnedBytes
+    savingsRawBytes: Math.max(savingsRawBytes, returnedBytes),
+    returnedBytes,
+    truncated: anyTruncated
   };
 }

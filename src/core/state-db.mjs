@@ -590,13 +590,31 @@ export class StateStore {
    * never double-count whole-file size as repeated savings; instead each follow-up
    * slice deducts from the file's remaining unread budget down to 0.
    */
-  recordFileReadSaving({ sessionId = "default", worktree = "", kind, tool = "", filePath = "", fileSize = 0, returnedBytes = 0, model = "" }) {
+  recordFileReadSaving({
+    sessionId = "default",
+    worktree = "",
+    kind,
+    tool = "",
+    filePath = "",
+    fileSize = 0,
+    returnedBytes = 0,
+    model = "",
+    deductOnly = false,
+    sliceRawBytes = 0
+  }) {
     this.open();
     const sid = String(sessionId || "default");
     const normPath = normalizePathKey(filePath);
     const raw = safeInt(fileSize);
     const ret = safeInt(returnedBytes);
+    const sliceRaw = safeInt(sliceRawBytes);
     if (!normPath || raw <= 0) {
+      if (deductOnly) {
+        if (sliceRaw > ret) {
+          this.recordSaving({ sessionId: sid, worktree, kind, tool, filePath, rawBytes: sliceRaw, returnedBytes: ret, model });
+        }
+        return;
+      }
       this.recordSaving({ sessionId: sid, worktree, kind, tool, filePath, rawBytes: raw, returnedBytes: ret, model });
       return;
     }
@@ -610,13 +628,21 @@ export class StateStore {
           windowId = safeInt(JSON.parse(windowRow.value_json), 0);
         } catch {}
       }
-      const existing = this._stmt(
-        `SELECT id, raw_bytes, returned_bytes, saved_bytes
-         FROM savings_events
-         WHERE session_id = ? AND path = ? AND raw_bytes = ? AND id > ?
-           AND kind IN ('read_head_cap', 'mcp_read_slices', 'read_guard_large', 'read_guard_noise', 'shell_dump_guard')
-         ORDER BY id DESC LIMIT 1`
-      ).get(sid, normPath, raw, windowId);
+      const existing = deductOnly
+        ? this._stmt(
+            `SELECT id, raw_bytes, returned_bytes, saved_bytes
+             FROM savings_events
+             WHERE session_id = ? AND path = ? AND id > ?
+               AND kind IN ('read_head_cap', 'mcp_read_slices', 'read_guard_large', 'read_guard_noise', 'shell_dump_guard')
+             ORDER BY id DESC LIMIT 1`
+          ).get(sid, normPath, windowId)
+        : this._stmt(
+            `SELECT id, raw_bytes, returned_bytes, saved_bytes
+             FROM savings_events
+             WHERE session_id = ? AND path = ? AND raw_bytes = ? AND id > ?
+               AND kind IN ('read_head_cap', 'mcp_read_slices', 'read_guard_large', 'read_guard_noise', 'shell_dump_guard')
+             ORDER BY id DESC LIMIT 1`
+          ).get(sid, normPath, raw, windowId);
 
       if (existing) {
         // Clamp returned_bytes to raw_bytes so saved_bytes == raw_bytes - returned_bytes always holds
@@ -626,6 +652,28 @@ export class StateStore {
           nextRet,
           nextSaved,
           existing.id
+        );
+        return;
+      }
+
+      if (deductOnly) {
+        // Explicit line-range slice with no prior blind-read guard in this window:
+        // only count savings if the requested slice itself was truncated/clipped.
+        if (sliceRaw <= ret) return;
+        this._stmt(
+          `INSERT INTO savings_events (ts_ms, session_id, worktree, kind, tool, path, raw_bytes, returned_bytes, saved_bytes, model)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          Date.now(),
+          sid,
+          normalizeWorktree(worktree),
+          String(kind || "mcp_read_slices"),
+          String(tool || ""),
+          normPath,
+          sliceRaw,
+          ret,
+          sliceRaw - ret,
+          effModel
         );
         return;
       }

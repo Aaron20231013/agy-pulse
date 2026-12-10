@@ -166,6 +166,7 @@ function recordToolSavings(toolName, res, cwd, activeConv = "", model = "") {
     }
     if (toolName === "read_slices" && Array.isArray(res.fileItems) && res.fileItems.length > 0) {
       for (const item of res.fileItems) {
+        const isSlice = item.mode === "slice";
         s.recordFileReadSaving({
           sessionId: sid,
           worktree: cwd || "",
@@ -174,18 +175,21 @@ function recordToolSavings(toolName, res, cwd, activeConv = "", model = "") {
           filePath: item.path,
           fileSize: item.fileSize,
           returnedBytes: item.returnedBytes,
-          model: effModel
+          model: effModel,
+          deductOnly: isSlice,
+          sliceRawBytes: isSlice ? Number(item.chunkBytes || 0) : 0
         });
       }
       return;
     }
-    if (!(res.rawBytes > res.returnedBytes)) return;
+    const effectiveRaw = Number(res.savingsRawBytes ?? res.rawBytes ?? 0);
+    if (!(effectiveRaw > res.returnedBytes)) return;
     s.recordSaving({
       sessionId: sid,
       worktree: cwd || "",
       kind: `mcp_${toolName}`,
       tool: toolName,
-      rawBytes: res.rawBytes,
+      rawBytes: effectiveRaw,
       returnedBytes: res.returnedBytes,
       model: effModel
     });
@@ -275,7 +279,8 @@ async function handleRequest(msg, emit = writeMessage) {
           durationMs: Date.now() - t0,
           isError: isErr,
           rawBytes: Number(res?.rawBytes || 0),
-          returnedBytes: Number(res?.returnedBytes || Buffer.byteLength(String(res?.text || ""), "utf8"))
+          returnedBytes: Number(res?.returnedBytes || Buffer.byteLength(String(res?.text || ""), "utf8")),
+          ...(res?.truncated ? { truncated: true } : {})
         },
         { config: cfg }
       );

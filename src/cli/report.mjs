@@ -21,6 +21,7 @@ export function readDiagEntries({ dataDir = null, env = process.env, tail = 40, 
     levelCounts: { info: 0, warn: 0, error: 0 },
     eventCounts: {},
     guardrailCounts: {},
+    mcpTruncated: {},
     recentIssues: [],
     entries: []
   };
@@ -63,6 +64,11 @@ export function readDiagEntries({ dataDir = null, env = process.env, tail = 40, 
           const gk = `idle_wakeup_${rec.decision.trim()}`;
           res.guardrailCounts[gk] = (res.guardrailCounts[gk] || 0) + 1;
         }
+      } else if (rec.comp === "mcp" && rec.event === "tool_call" && typeof rec.tool === "string" && rec.tool.trim()) {
+        const tk = rec.tool.trim();
+        if (!res.mcpTruncated[tk]) res.mcpTruncated[tk] = { total: 0, truncated: 0 };
+        res.mcpTruncated[tk].total += 1;
+        if (rec.truncated === true) res.mcpTruncated[tk].truncated += 1;
       }
       if (lv === "warn" || lv === "error") {
         res.recentIssues.push(rec);
@@ -213,6 +219,10 @@ export function buildStatsReport({
   const guardrailActions = Object.entries(diag.guardrailCounts || {})
     .sort((a, b) => b[1] - a[1])
     .map(([kind, count]) => ({ kind, count }));
+  const mcpTruncated = Object.entries(diag.mcpTruncated || {})
+    .filter(([, v]) => v.truncated > 0)
+    .sort((a, b) => b[1].truncated - a[1].truncated)
+    .map(([tool, v]) => ({ tool, truncated: v.truncated, total: v.total }));
 
   return {
     version: APP_VERSION,
@@ -248,6 +258,7 @@ export function buildStatsReport({
       levelCounts: diag.levelCounts,
       topEvents,
       guardrailActions,
+      mcpTruncated,
       recentIssues: diag.recentIssues
     }
   };
@@ -306,6 +317,9 @@ export function formatStatsReport(rep) {
     }
     if (Array.isArray(rep.diagnostics.guardrailActions) && rep.diagnostics.guardrailActions.length > 0) {
       lines.push(`  guardrails (log): ${rep.diagnostics.guardrailActions.map((g) => `${g.kind}=${g.count}`).join(", ")}`);
+    }
+    if (Array.isArray(rep.diagnostics.mcpTruncated) && rep.diagnostics.mcpTruncated.length > 0) {
+      lines.push(`  mcp truncated: ${rep.diagnostics.mcpTruncated.map((m) => `${m.tool}=${m.truncated}/${m.total}`).join(", ")}`);
     }
     if (rep.diagnostics.recentIssues.length > 0) {
       lines.push("  recent warnings/errors:");

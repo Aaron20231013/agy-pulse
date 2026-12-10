@@ -9,6 +9,8 @@ import { detectSensitiveFile } from "../../core/security.mjs";
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const CLI_FILTER_SCRIPT = path.resolve(THIS_DIR, "..", "cli-filter.mjs");
 
+const MAX_SHELL_DUMP_SAVINGS_BASELINE = 65536;
+
 const BINARY_MEDIA_EXTS = new Set([
   ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp",
   ".pdf", ".mp4", ".mov", ".mp3", ".wav", ".zip", ".gz", ".tar", ".wasm"
@@ -74,7 +76,7 @@ export function handleRunCommand(ctx, cfg, store, { deny, allowWithUpdate }) {
             kind: "shell_dump_guard",
             tool: "run_command",
             filePath: dump.resolvedPath,
-            fileSize: st.size,
+            fileSize: Math.min(st.size, MAX_SHELL_DUMP_SAVINGS_BASELINE),
             returnedBytes: outBytes
           });
           logDiag(

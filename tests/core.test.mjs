@@ -396,6 +396,31 @@ test("state-db: reads, snapshots, per-file savings budget, WAL/user_version, nes
       });
       assert.equal(store.getSavingsSummary("conv-budget").session.savedBytes, 26000);
 
+      // deductOnly skips whole-file phantom inserts when no prior guard exists, only counting real slice clipping
+      const directFile = path.join(sb.workDir, "direct-slice.sql");
+      store.recordFileReadSaving({
+        sessionId: "conv-deduct-only",
+        kind: "mcp_read_slices",
+        tool: "read_slices",
+        filePath: directFile,
+        fileSize: 46080,
+        returnedBytes: 1200,
+        deductOnly: true,
+        sliceRawBytes: 1200
+      });
+      assert.equal(store.getSavingsSummary("conv-deduct-only").session.savedBytes, 0);
+      store.recordFileReadSaving({
+        sessionId: "conv-deduct-only",
+        kind: "mcp_read_slices",
+        tool: "read_slices",
+        filePath: directFile,
+        fileSize: 46080,
+        returnedBytes: 1200,
+        deductOnly: true,
+        sliceRawBytes: 5000
+      });
+      assert.equal(store.getSavingsSummary("conv-deduct-only").session.savedBytes, 3800);
+
       // Nested workspace attribution prefers more specific child workspace; root "/" ignored
       const monoRoot = path.join(sb.root, "mono");
       const monoPkg = path.join(monoRoot, "pkg-a");
