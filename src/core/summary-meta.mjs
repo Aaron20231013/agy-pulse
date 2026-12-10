@@ -6,45 +6,92 @@ import { createLruCache, getFileStamp, isPathInsideDir, resolveHomeDir } from ".
 import { isSafeConversationId, isUncPath } from "./security.mjs";
 import { getDatabaseSync } from "./state-db.mjs";
 
-export function resolveAntigravityRoot(env = process.env) {
-  const candidates = [
-    env.ANTIGRAVITY_APP_DATA_DIR,
-    env.AGY_APP_DATA_DIR,
+function getRootActivityMtime(dir) {
+  let best = 0;
+  for (const rel of ["conversation_summaries.db", "conversation_summaries.db-wal", "brain", "annotations"]) {
+    try {
+      const st = fs.statSync(path.join(dir, rel));
+      if (st.mtimeMs > best) best = st.mtimeMs;
+    } catch {}
+  }
+  return best;
+}
+
+export function resolveAntigravityRoots(env = process.env) {
+  const collectExisting = (rawList) => {
+    const out = [];
+    const seen = new Set();
+    for (const raw of rawList) {
+      if (!raw || isUncPath(raw)) continue;
+      const resolved = path.resolve(raw);
+      if (isUncPath(resolved) || seen.has(resolved) || !fs.existsSync(resolved)) continue;
+      seen.add(resolved);
+      out.push(resolved);
+    }
+    if (out.length > 1) {
+      out.sort((a, b) => getRootActivityMtime(b) - getRootActivityMtime(a));
+    }
+    return out;
+  };
+
+  for (const direct of [env.ANTIGRAVITY_APP_DATA_DIR, env.AGY_APP_DATA_DIR]) {
+    if (!direct || isUncPath(direct)) continue;
+    const resolved = path.resolve(direct);
+    if (!isUncPath(resolved) && fs.existsSync(resolved)) return [resolved];
+  }
+
+  const scopedCandidates = [
     env.ANTIGRAVITY_GEMINI_DIR ? path.join(env.ANTIGRAVITY_GEMINI_DIR, "antigravity") : "",
     env.ANTIGRAVITY_GEMINI_DIR ? path.join(env.ANTIGRAVITY_GEMINI_DIR, "antigravity-cli") : "",
     env.GEMINI_HOME ? path.join(env.GEMINI_HOME, ".gemini", "antigravity") : "",
     env.GEMINI_HOME ? path.join(env.GEMINI_HOME, ".gemini", "antigravity-cli") : "",
     env.GEMINI_HOME ? path.join(env.GEMINI_HOME, "antigravity") : "",
     env.GEMINI_HOME ? path.join(env.GEMINI_HOME, "antigravity-cli") : ""
-  ].filter((c) => c && !isUncPath(c));
-
-  for (const c of candidates) {
-    const resolved = path.resolve(c);
-    if (!isUncPath(resolved) && fs.existsSync(resolved)) return resolved;
-  }
+  ];
+  const scoped = collectExisting(scopedCandidates);
+  if (scoped.length > 0) return scoped;
 
   const home = resolveHomeDir(env);
   const ideDir = path.join(home, ".gemini", "antigravity");
   const cliDir = path.join(home, ".gemini", "antigravity-cli");
   const ideExists = fs.existsSync(ideDir);
   const cliExists = fs.existsSync(cliDir);
-  if (ideExists && !cliExists) return ideDir;
-  if (cliExists && !ideExists) return cliDir;
+  if (ideExists && !cliExists) return [ideDir];
+  if (cliExists && !ideExists) return [cliDir];
   if (ideExists && cliExists) {
-    const activityMtime = (dir) => {
-      let best = 0;
-      for (const rel of ["conversation_summaries.db", "brain"]) {
-        try {
-          const st = fs.statSync(path.join(dir, rel));
-          if (st.mtimeMs > best) best = st.mtimeMs;
-        } catch {}
-      }
-      return best;
-    };
-    return activityMtime(cliDir) > activityMtime(ideDir) ? cliDir : ideDir;
+    return getRootActivityMtime(cliDir) > getRootActivityMtime(ideDir) ? [cliDir, ideDir] : [ideDir, cliDir];
   }
 
-  return ideDir;
+  return [ideDir];
+}
+
+export function resolveAntigravityRoot(env = process.env) {
+  return resolveAntigravityRoots(env)[0];
+}
+
+export function resolveRootForConversation(convId, { env = process.env, transcriptPath = "" } = {}) {
+  const roots = resolveAntigravityRoots(env);
+  if (roots.length <= 1) return roots[0];
+  if (transcriptPath && typeof transcriptPath === "string") {
+    const resolvedTx = path.resolve(transcriptPath);
+    for (const r of roots) {
+      if (isPathInsideDir(r, resolvedTx)) return r;
+    }
+  }
+  const id = String(convId || "").trim();
+  if (!isSafeConversationId(id)) return roots[0];
+  for (const r of roots) {
+    const tx = path.join(r, "brain", id, ".system_generated", "logs", "transcript.jsonl");
+    if (isPathInsideDir(r, tx) && fs.existsSync(tx)) return r;
+  }
+  for (const r of roots) {
+    const brainSub = path.join(r, "brain", id);
+    const ann = path.join(r, "annotations", `${id}.pbtxt`);
+    if ((isPathInsideDir(r, brainSub) && fs.existsSync(brainSub)) || (isPathInsideDir(r, ann) && fs.existsSync(ann))) {
+      return r;
+    }
+  }
+  return roots[0];
 }
 
 function decodeWorkspaceUri(raw) {
@@ -291,7 +338,7 @@ function readPbtxtTitle(root, convId) {
 export function getAnnotationStampForEnv(convId, env = process.env) {
   const id = String(convId || "").trim();
   if (!isSafeConversationId(id)) return "";
-  const root = resolveAntigravityRoot(env);
+  const root = resolveRootForConversation(id, { env });
   return getFileStamp(path.join(root, "annotations", `${id}.pbtxt`));
 }
 
@@ -305,7 +352,12 @@ export function getSummariesDbStamp(root) {
 }
 
 export function getSummariesDbStampForEnv(env = process.env) {
-  return getSummariesDbStamp(resolveAntigravityRoot(env));
+  const roots = resolveAntigravityRoots(env);
+  if (roots.length === 1) return getSummariesDbStamp(roots[0]);
+  return roots
+    .map((r) => getSummariesDbStamp(r))
+    .filter(Boolean)
+    .join("||");
 }
 
 export function detectSubagentFromTranscriptHead(transcriptPath, { env = process.env, dataDir = null } = {}) {
@@ -449,20 +501,31 @@ export function readConversationMeta(convId, { env = process.env, dataDir = null
   };
   if (!isSafeConversationId(id)) return empty;
 
-  const root = resolveAntigravityRoot(env);
-  const dbStamp = getSummariesDbStamp(root);
-  const pbStamp = getFileStamp(path.join(root, "annotations", `${id}.pbtxt`));
+  const roots = resolveAntigravityRoots(env);
+  const primaryRoot = resolveRootForConversation(id, { env, transcriptPath });
+  const txBoundToPrimary = Boolean(transcriptPath && isPathInsideDir(primaryRoot, path.resolve(transcriptPath)));
+  const searchRoots =
+    roots.length <= 1 || txBoundToPrimary ? [primaryRoot] : [primaryRoot, ...roots.filter((r) => r !== primaryRoot)];
+
+  const rootMeta = searchRoots.map((r) => ({
+    root: r,
+    dbStamp: getSummariesDbStamp(r),
+    pbStamp: getFileStamp(path.join(r, "annotations", `${id}.pbtxt`))
+  }));
   const tStamp = transcriptPath ? getFileStamp(transcriptPath) : "";
-  const cacheKey = `${root}|${id}|${dbStamp}|${pbStamp}|${tStamp}`;
+  const cacheKey = `${rootMeta.map((m) => `${m.root}:${m.dbStamp}:${m.pbStamp}`).join("||")}|${id}|${tStamp}`;
   const cached = convMetaCache.get(cacheKey);
   if (cached) return { ...cached };
 
   const out = { ...empty };
+  let matchedRoot = "";
 
-  const db = dbStamp ? openSummariesDb(root) : null;
-  if (db) {
+  for (const rm of rootMeta) {
+    if (!rm.dbStamp) continue;
+    const db = openSummariesDb(rm.root);
+    if (!db) continue;
     try {
-      const cols = getSummariesCols(db, root, dbStamp);
+      const cols = getSummariesCols(db, rm.root, rm.dbStamp);
       const sel = [
         cols.has("title") ? "title" : "'' AS title",
         cols.has("workspace_uris") ? "workspace_uris" : "'' AS workspace_uris",
@@ -475,6 +538,7 @@ export function readConversationMeta(convId, { env = process.env, dataDir = null
       ].join(", ");
       const row = db.prepare(`SELECT ${sel} FROM conversation_summaries WHERE conversation_id = ? LIMIT 1`).get(id);
       if (row) {
+        matchedRoot = rm.root;
         out.foundInSummaries = true;
         out.title = String(row.title || "").trim();
         out.workspacePath = decodeWorkspaceUri(String(row.workspace_uris || ""));
@@ -501,6 +565,7 @@ export function readConversationMeta(convId, { env = process.env, dataDir = null
             .prepare("SELECT parent_id FROM conversation_parents WHERE conversation_id = ? LIMIT 1")
             .get(id);
           if (pRow?.parent_id) {
+            matchedRoot = matchedRoot || rm.root;
             out.parentConversationId = String(pRow.parent_id).trim();
             out.isSubagent = true;
           }
@@ -512,10 +577,12 @@ export function readConversationMeta(convId, { env = process.env, dataDir = null
         db.close();
       } catch {}
     }
+    if (out.foundInSummaries || out.parentConversationId) break;
   }
 
-  if (pbStamp) {
-    const ann = readPbtxtAnnotation(root, id);
+  const pbTarget = (matchedRoot ? rootMeta.find((m) => m.root === matchedRoot && m.pbStamp) : null) || rootMeta.find((m) => m.pbStamp);
+  if (pbTarget) {
+    const ann = readPbtxtAnnotation(pbTarget.root, id);
     if (!out.title && ann.title) {
       out.title = ann.title;
     }
@@ -547,37 +614,39 @@ export function readConversationMeta(convId, { env = process.env, dataDir = null
 export function listChildConversationIds(parentConvId, { env = process.env } = {}) {
   const id = String(parentConvId || "").trim();
   if (!isSafeConversationId(id)) return [];
-  const root = resolveAntigravityRoot(env);
-  const dbStamp = getSummariesDbStamp(root);
-  if (!dbStamp) return [];
-  const cacheKey = `${root}|${id}|${dbStamp}`;
+  const roots = resolveAntigravityRoots(env);
+  const rootEntries = roots.map((r) => ({ root: r, dbStamp: getSummariesDbStamp(r) })).filter((x) => x.dbStamp);
+  if (rootEntries.length === 0) return [];
+  const cacheKey = `${rootEntries.map((x) => `${x.root}:${x.dbStamp}`).join("||")}|${id}`;
   const cached = childIdsCache.get(cacheKey);
   if (cached) return [...cached];
 
-  const db = openSummariesDb(root);
-  if (!db) return [];
   const children = new Set();
-  try {
+  for (const { root } of rootEntries) {
+    const db = openSummariesDb(root);
+    if (!db) continue;
     try {
-      const rows = db
-        .prepare("SELECT conversation_id FROM conversation_summaries WHERE parent_conversation_id = ?")
-        .all(id);
-      for (const r of rows) {
-        if (r?.conversation_id) children.add(String(r.conversation_id));
-      }
-    } catch {}
-    try {
-      const rows = db
-        .prepare("SELECT conversation_id FROM conversation_parents WHERE parent_id = ?")
-        .all(id);
-      for (const r of rows) {
-        if (r?.conversation_id) children.add(String(r.conversation_id));
-      }
-    } catch {}
-  } finally {
-    try {
-      db.close();
-    } catch {}
+      try {
+        const rows = db
+          .prepare("SELECT conversation_id FROM conversation_summaries WHERE parent_conversation_id = ?")
+          .all(id);
+        for (const r of rows) {
+          if (r?.conversation_id) children.add(String(r.conversation_id));
+        }
+      } catch {}
+      try {
+        const rows = db
+          .prepare("SELECT conversation_id FROM conversation_parents WHERE parent_id = ?")
+          .all(id);
+        for (const r of rows) {
+          if (r?.conversation_id) children.add(String(r.conversation_id));
+        }
+      } catch {}
+    } finally {
+      try {
+        db.close();
+      } catch {}
+    }
   }
   const list = [...children];
   childIdsCache.set(cacheKey, list);
@@ -589,48 +658,74 @@ export function listChildConversationIds(parentConvId, { env = process.env } = {
  * prioritizing currently running / non-idle conversations followed by latest modified time.
  */
 export function listRecentActiveConversationIds({ limit = 20, env = process.env } = {}) {
-  const root = resolveAntigravityRoot(env);
+  const roots = resolveAntigravityRoots(env);
   const maxItems = Math.max(1, Math.min(40, Number(limit) || 20));
-  const dbStamp = getSummariesDbStamp(root);
-  if (!dbStamp) return [];
-  const cacheKey = `${root}|${maxItems}|${dbStamp}`;
+  const rootEntries = roots.map((r) => ({ root: r, dbStamp: getSummariesDbStamp(r) })).filter((x) => x.dbStamp);
+  if (rootEntries.length === 0) return [];
+  const cacheKey = `${rootEntries.map((x) => `${x.root}:${x.dbStamp}`).join("||")}|${maxItems}`;
   const cached = recentActiveCache.get(cacheKey);
   if (cached) return [...cached];
 
-  const db = openSummariesDb(root);
-  if (!db) return [];
-  const out = [];
-  const seen = new Set();
-  try {
-    const cols = getSummariesCols(db, root, dbStamp);
-    const whereParts = [];
-    if (cols.has("killed")) whereParts.push("COALESCE(killed, 0) = 0");
-    const whereSql = whereParts.length > 0 ? `WHERE ${whereParts.join(" AND ")}` : "";
-
-    const activeExprs = [];
-    if (cols.has("status")) activeExprs.push("status = 'CASCADE_RUN_STATUS_RUNNING'");
-    if (cols.has("not_fully_idle")) activeExprs.push("COALESCE(not_fully_idle, 0) != 0");
-    const orderParts = [];
-    if (activeExprs.length > 0) orderParts.push(`CASE WHEN ${activeExprs.join(" OR ")} THEN 1 ELSE 0 END DESC`);
-    if (cols.has("last_modified_time")) orderParts.push("last_modified_time DESC");
-    if (cols.has("last_user_input_time")) orderParts.push("last_user_input_time DESC");
-    const orderSql = orderParts.length > 0 ? `ORDER BY ${orderParts.join(", ")}` : "";
-
-    const rows = db
-      .prepare(`SELECT conversation_id FROM conversation_summaries ${whereSql} ${orderSql} LIMIT ?`)
-      .all(maxItems);
-    for (const row of rows) {
-      const id = String(row?.conversation_id || "").trim();
-      if (!isSafeConversationId(id) || seen.has(id)) continue;
-      seen.add(id);
-      out.push(id);
-    }
-  } catch {
-  } finally {
+  const merged = new Map();
+  for (const { root, dbStamp } of rootEntries) {
+    const db = openSummariesDb(root);
+    if (!db) continue;
     try {
-      db.close();
-    } catch {}
+      const cols = getSummariesCols(db, root, dbStamp);
+      const whereParts = [];
+      if (cols.has("killed")) whereParts.push("COALESCE(killed, 0) = 0");
+      const whereSql = whereParts.length > 0 ? `WHERE ${whereParts.join(" AND ")}` : "";
+
+      const activeExprs = [];
+      if (cols.has("status")) activeExprs.push("status = 'CASCADE_RUN_STATUS_RUNNING'");
+      if (cols.has("not_fully_idle")) activeExprs.push("COALESCE(not_fully_idle, 0) != 0");
+      const activeSel = activeExprs.length > 0 ? `CASE WHEN ${activeExprs.join(" OR ")} THEN 1 ELSE 0 END AS is_active` : "0 AS is_active";
+      const modSel = cols.has("last_modified_time") ? "last_modified_time" : "'' AS last_modified_time";
+      const inputSel = cols.has("last_user_input_time") ? "last_user_input_time" : "'' AS last_user_input_time";
+
+      const orderParts = [];
+      if (activeExprs.length > 0) orderParts.push(`CASE WHEN ${activeExprs.join(" OR ")} THEN 1 ELSE 0 END DESC`);
+      if (cols.has("last_modified_time")) orderParts.push("last_modified_time DESC");
+      if (cols.has("last_user_input_time")) orderParts.push("last_user_input_time DESC");
+      const orderSql = orderParts.length > 0 ? `ORDER BY ${orderParts.join(", ")}` : "";
+
+      const rows = db
+        .prepare(`SELECT conversation_id, ${activeSel}, ${modSel}, ${inputSel} FROM conversation_summaries ${whereSql} ${orderSql} LIMIT ?`)
+        .all(maxItems);
+      for (const row of rows) {
+        const id = String(row?.conversation_id || "").trim();
+        if (!isSafeConversationId(id)) continue;
+        const cand = {
+          id,
+          isActive: Number(row.is_active || 0),
+          lastModifiedAtMs: parseSqlDateMs(String(row.last_modified_time || "")),
+          lastUserInputAtMs: parseSqlDateMs(String(row.last_user_input_time || ""))
+        };
+        const prev = merged.get(id);
+        if (
+          !prev ||
+          cand.isActive > prev.isActive ||
+          (cand.isActive === prev.isActive && cand.lastModifiedAtMs > prev.lastModifiedAtMs)
+        ) {
+          merged.set(id, cand);
+        }
+      }
+    } catch {
+    } finally {
+      try {
+        db.close();
+      } catch {}
+    }
   }
+
+  const out = [...merged.values()]
+    .sort((a, b) => {
+      if (b.isActive !== a.isActive) return b.isActive - a.isActive;
+      if (b.lastModifiedAtMs !== a.lastModifiedAtMs) return b.lastModifiedAtMs - a.lastModifiedAtMs;
+      return b.lastUserInputAtMs - a.lastUserInputAtMs;
+    })
+    .slice(0, maxItems)
+    .map((x) => x.id);
   recentActiveCache.set(cacheKey, out);
   return [...out];
 }
@@ -644,47 +739,19 @@ function parseSqlDateMs(raw) {
   return Number.isFinite(ms) && ms > 0 ? ms : 0;
 }
 
-/**
- * Lists recent main (non-subagent) conversations that have a local transcript.jsonl,
- * ordered by latest genuine user input time (falling back to last modified time).
- */
-export function listRecentMainConversations({ limit = 6, env = process.env, dataDir = null } = {}) {
-  const root = resolveAntigravityRoot(env);
+function collectRecentMainFromRoot(root, poolLimit, { env, dataDir }) {
   const brainDir = path.join(root, "brain");
-  const maxItems = Math.max(1, Math.min(20, Number(limit) || 6));
-  const poolLimit = Math.min(24, Math.max(maxItems * 3, 12));
   const dbStamp = getSummariesDbStamp(root);
   const brainStamp = getFileStamp(brainDir);
-
-  const enrichAndRank = (pool) => {
-    const enriched = pool.map((item) => {
-      const ann = readPbtxtAnnotation(root, item.conversationId);
-      const title = item.title || ann.title || "";
-      const lastUserViewAtMs = Math.max(Number(item.lastUserViewAtMs || 0), ann.lastUserViewAtMs || 0);
-      return {
-        ...item,
-        title,
-        lastUserViewAtMs
-      };
-    });
-    enriched.sort((a, b) => {
-      const aActivity = Math.max(a.lastUserInputAtMs || 0, a.lastUserViewAtMs || 0);
-      const bActivity = Math.max(b.lastUserInputAtMs || 0, b.lastUserViewAtMs || 0);
-      if (bActivity !== aActivity) return bActivity - aActivity;
-      return (b.lastModifiedAtMs || 0) - (a.lastModifiedAtMs || 0);
-    });
-    return enriched.slice(0, maxItems);
-  };
 
   if (dbStamp) {
     const cacheKey = `${root}|${poolLimit}|${dbStamp}|${brainStamp}`;
     const cached = recentMainCache.get(cacheKey);
-    if (cached) return enrichAndRank(cached);
+    if (cached) return cached;
   }
 
   const items = [];
   const seen = new Set();
-
   const db = dbStamp ? openSummariesDb(root) : null;
   if (db) {
     try {
@@ -720,6 +787,7 @@ export function listRecentMainConversations({ limit = 6, env = process.env, data
         const wsPath = decodeWorkspaceUri(String(row.workspace_uris || ""));
         const title = String(row.title || "").trim();
         items.push({
+          _root: root,
           conversationId: id,
           title,
           workspacePath: wsPath,
@@ -744,7 +812,7 @@ export function listRecentMainConversations({ limit = 6, env = process.env, data
     if (dbStamp) {
       recentMainCache.set(`${root}|${poolLimit}|${dbStamp}|${brainStamp}`, items);
     }
-    return enrichAndRank(items);
+    return items;
   }
 
   // Fallback when conversation_summaries.db is absent (e.g., isolated sandboxes)
@@ -760,26 +828,59 @@ export function listRecentMainConversations({ limit = 6, env = process.env, data
         const st = fs.statSync(tPath);
         const head = detectSubagentFromTranscriptHead(tPath, { env, dataDir });
         if (head.isSubagent) continue;
-        const ann = readPbtxtAnnotation(root, ent.name);
         scanned.push({
+          _root: root,
           conversationId: ent.name,
-          title: ann.title,
+          title: "",
           workspacePath: "",
           workspaceName: "",
           status: "",
           lastUserInputAtMs: 0,
-          lastUserViewAtMs: ann.lastUserViewAtMs,
+          lastUserViewAtMs: 0,
           lastModifiedAtMs: st.mtimeMs,
           transcriptPath: tPath
         });
       } catch {}
     }
   } catch {}
-  scanned.sort((a, b) => {
+  return scanned;
+}
+
+/**
+ * Lists recent main (non-subagent) conversations that have a local transcript.jsonl,
+ * ordered by latest genuine user input time (falling back to last modified time).
+ */
+export function listRecentMainConversations({ limit = 6, env = process.env, dataDir = null } = {}) {
+  const roots = resolveAntigravityRoots(env);
+  const maxItems = Math.max(1, Math.min(20, Number(limit) || 6));
+  const poolLimit = Math.min(24, Math.max(maxItems * 3, 12));
+
+  const byId = new Map();
+  for (const root of roots) {
+    for (const item of collectRecentMainFromRoot(root, poolLimit, { env, dataDir })) {
+      const prev = byId.get(item.conversationId);
+      if (!prev || (item.lastModifiedAtMs || 0) > (prev.lastModifiedAtMs || 0)) {
+        byId.set(item.conversationId, item);
+      }
+    }
+  }
+
+  const enriched = [...byId.values()].map((item) => {
+    const { _root, ...pub } = item;
+    const ann = readPbtxtAnnotation(_root, pub.conversationId);
+    const title = pub.title || ann.title || "";
+    const lastUserViewAtMs = Math.max(Number(pub.lastUserViewAtMs || 0), ann.lastUserViewAtMs || 0);
+    return {
+      ...pub,
+      title,
+      lastUserViewAtMs
+    };
+  });
+  enriched.sort((a, b) => {
     const aActivity = Math.max(a.lastUserInputAtMs || 0, a.lastUserViewAtMs || 0);
     const bActivity = Math.max(b.lastUserInputAtMs || 0, b.lastUserViewAtMs || 0);
     if (bActivity !== aActivity) return bActivity - aActivity;
-    return b.lastModifiedAtMs - a.lastModifiedAtMs;
+    return (b.lastModifiedAtMs || 0) - (a.lastModifiedAtMs || 0);
   });
-  return scanned.slice(0, maxItems);
+  return enriched.slice(0, maxItems);
 }

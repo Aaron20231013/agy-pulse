@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { isPathInsideDir } from "../core/fs-utils.mjs";
 import { isSafeConversationId } from "../core/security.mjs";
-import { listRecentActiveConversationIds, resolveAntigravityRoot } from "../core/summary-meta.mjs";
+import { listRecentActiveConversationIds, resolveAntigravityRoots } from "../core/summary-meta.mjs";
 import { getTranscriptPathForConv, readTranscriptTail } from "../core/transcript-io.mjs";
 
 const TRANSCRIPT_MATCH_WINDOW_MS = 120 * 1000;
@@ -244,24 +244,28 @@ export function matchTranscriptCallerForMcpCall(
 
   // Tier 2 fallback: catch brand-new subagents not yet flushed to conversation_summaries.db
   // and isolated environments where conversation_summaries.db is absent.
-  const brainDir = path.join(resolveAntigravityRoot(env), "brain");
-  try {
-    if (!fs.existsSync(brainDir)) return null;
-    const entries = fs.readdirSync(brainDir, { withFileTypes: true });
-    let scanned = 0;
-    for (const ent of entries) {
-      if (scanned >= MAX_FALLBACK_SCAN_DIRS) break;
-      if (!ent.isDirectory() || checked.has(ent.name) || !isSafeConversationId(ent.name)) continue;
-      scanned += 1;
-      const tPath = path.join(brainDir, ent.name, ".system_generated", "logs", "transcript.jsonl");
-      if (!isPathInsideDir(brainDir, tPath)) continue;
-      const hit = inspectTranscriptForCall(ent.name, tPath, toolName, toolArgs, {
-        nowMs,
-        maxAgeMs: FALLBACK_SCAN_WINDOW_MS
-      });
-      best = pickBetterMatch(best, hit, preferredSessionId);
-    }
-  } catch {}
+  let scanned = 0;
+  for (const root of resolveAntigravityRoots(env)) {
+    if (scanned >= MAX_FALLBACK_SCAN_DIRS) break;
+    const brainDir = path.join(root, "brain");
+    try {
+      if (!fs.existsSync(brainDir)) continue;
+      const entries = fs.readdirSync(brainDir, { withFileTypes: true });
+      for (const ent of entries) {
+        if (scanned >= MAX_FALLBACK_SCAN_DIRS) break;
+        if (!ent.isDirectory() || checked.has(ent.name) || !isSafeConversationId(ent.name)) continue;
+        checked.add(ent.name);
+        scanned += 1;
+        const tPath = path.join(brainDir, ent.name, ".system_generated", "logs", "transcript.jsonl");
+        if (!isPathInsideDir(brainDir, tPath)) continue;
+        const hit = inspectTranscriptForCall(ent.name, tPath, toolName, toolArgs, {
+          nowMs,
+          maxAgeMs: FALLBACK_SCAN_WINDOW_MS
+        });
+        best = pickBetterMatch(best, hit, preferredSessionId);
+      }
+    } catch {}
+  }
 
   return best;
 }

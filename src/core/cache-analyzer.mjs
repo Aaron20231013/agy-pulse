@@ -771,7 +771,11 @@ export function analyzeTranscriptCache(
           if (matchesTurnPrefix(later.cachedTokens, allTurns[j - 1].totalInput)) continue;
           for (let m = segStart; m < i; m++) {
             const pre = allTurns[m];
-            if (pre.totalInput < t.totalInput - 32 && matchesTurnPrefix(later.cachedTokens, pre.totalInput)) {
+            if (
+              pre.totalInput < t.totalInput - 32 &&
+              pre.totalInput > t.cachedTokens + 32 &&
+              matchesTurnPrefix(later.cachedTokens, pre.totalInput)
+            ) {
               provenUpstream = true;
               break;
             }

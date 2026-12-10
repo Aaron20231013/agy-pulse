@@ -557,6 +557,46 @@ test("MCP attribution: transcript_match resolves cross-repo & subagent callers, 
       assert.equal(st.getSessionSavingEvents("conv-active-other").length, 0);
       assert.equal(st.getSessionModel("conv-sub-research"), "gemini-4-hydrogen-high");
     });
+
+    // Dual-root attribution: when antigravity-cli is fresher than antigravity IDE, an IDE caller still matches via transcript_match
+    const dualHome = path.join(sb.root, "dual-home");
+    const ideRoot = path.join(dualHome, ".gemini", "antigravity");
+    const cliRoot = path.join(dualHome, ".gemini", "antigravity-cli");
+    const dualEnv = { HOME: dualHome, USERPROFILE: dualHome };
+    writeFakeTranscript(ideRoot, "conv-ide-caller", [
+      { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: nowIso, content: "search dual" },
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: nowIso,
+        model: "gemini-4-neon-high",
+        tool_calls: [
+          {
+            name: "mcp_agy-pulse_pulse_batch_search",
+            args: {
+              cwd: JSON.stringify(siblingRepo),
+              toolSummary: JSON.stringify("Dual root IDE search")
+            }
+          }
+        ]
+      }
+    ]);
+    writeFakeTranscript(cliRoot, "conv-cli-idle", [
+      { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: nowIso, content: "cli task" }
+    ]);
+    seedSummariesDb(ideRoot, [{ id: "conv-ide-caller", status: "CASCADE_RUN_STATUS_RUNNING", lastModifiedTime: nowIso }]);
+    seedSummariesDb(cliRoot, [{ id: "conv-cli-idle", status: "CASCADE_RUN_STATUS_IDLE", lastModifiedTime: nowIso }]);
+    const futureTs = new Date(Date.now() + 20000);
+    fs.utimesSync(path.join(cliRoot, "conversation_summaries.db"), futureTs, futureTs);
+
+    const dualMatch = matchTranscriptCallerForMcpCall(
+      "batch_search",
+      { cwd: siblingRepo, toolSummary: "Dual root IDE search" },
+      { env: dualEnv }
+    );
+    assert.equal(dualMatch?.sessionId, "conv-ide-caller");
   } finally {
     sb.cleanup();
   }

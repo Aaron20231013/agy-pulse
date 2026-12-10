@@ -211,6 +211,18 @@ test("cache-analyzer: post-compact continuity, full-prefix large-delta non-bust,
     assert.equal(staleHit.recentTurns[2].isBust, true);
     assert.equal(staleHit.recentTurns[2].bustCause, "upstream_miss");
 
+    // Partial-hit bust followed by rollback to an even shallower turn (pre.totalInput <= t.cachedTokens) must NOT reclassify as upstream_miss
+    const shallowRollbackPath = writeFakeTranscript(sb.agyDir, "conv-shallow-rollback", [
+      { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(base).toISOString(), content: "go" },
+      { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(base + 1_000).toISOString(), model: "gemini-4-neon-high", input_tokens: 50000, cache_read_tokens: 0, output_tokens: 400 },
+      { step_index: 3, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(base + 15_000).toISOString(), model: "gemini-4-neon-high", input_tokens: 50000, cache_read_tokens: 50000, output_tokens: 400 },
+      { step_index: 4, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(base + 30_000).toISOString(), model: "gemini-4-neon-high", input_tokens: 60000, cache_read_tokens: 60000, output_tokens: 400 },
+      { step_index: 5, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(base + 45_000).toISOString(), model: "gemini-4-neon-high", input_tokens: 80000, cache_read_tokens: 50000, output_tokens: 400 }
+    ]);
+    const shallowRollback = analyzeTranscriptCache(shallowRollbackPath, { conversationId: "conv-shallow-rollback", dataDir: sb.dataDir, env: sb.env });
+    assert.equal(shallowRollback.recentTurns[2].isBust, true);
+    assert.equal(shallowRollback.recentTurns[2].bustCause, "prefix_change");
+
     // 4. Anthropic token normalization + ERROR failed-edit detection
     const editTarget = path.join(sb.workDir, "target.mjs");
     fs.writeFileSync(editTarget, "export const a = 1;\n", "utf8");

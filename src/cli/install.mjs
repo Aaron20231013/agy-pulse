@@ -8,7 +8,7 @@ import { getConfigPath, getDataDir } from "../core/config.mjs";
 import { getDiagLogPath, logDiag } from "../core/diag-log.mjs";
 import { isMainModule, isPathInsideDir, normalizePathKey, resolveHomeDir } from "../core/fs-utils.mjs";
 import { getDatabaseSync } from "../core/state-db.mjs";
-import { resolveAntigravityRoot } from "../core/summary-meta.mjs";
+import { resolveAntigravityRoots } from "../core/summary-meta.mjs";
 import { APP_VERSION, APP_VERSION_LABEL } from "../core/version.mjs";
 import { resolveRgBinary } from "../mcp/batch-search.mjs";
 import { buildStatsReport, formatLogLines, formatStatsReport, readDiagEntries } from "./report.mjs";
@@ -308,14 +308,16 @@ export function runDoctor({ env = process.env, platform = process.platform } = {
         : "not installed (headless mode)"
   });
 
-  const agyRoot = resolveAntigravityRoot(env);
-  const brainExists = fs.existsSync(path.join(agyRoot, "brain"));
-  const summariesExists = fs.existsSync(path.join(agyRoot, "conversation_summaries.db"));
+  const agyRoots = resolveAntigravityRoots(env);
+  const agyRoot = agyRoots[0];
+  const brainExists = agyRoots.some((r) => fs.existsSync(path.join(r, "brain")));
+  const summariesExists = agyRoots.some((r) => fs.existsSync(path.join(r, "conversation_summaries.db")));
+  const extraRoots = agyRoots.length > 1 ? `, also=${agyRoots.slice(1).join(",")}` : "";
   checks.push({
     name: "antigravity_root",
     ok: brainExists || summariesExists,
     required: false,
-    detail: `${agyRoot} (brain=${brainExists ? "yes" : "no"}, summaries=${summariesExists ? "yes" : "no"})`
+    detail: `${agyRoot} (brain=${brainExists ? "yes" : "no"}, summaries=${summariesExists ? "yes" : "no"}${extraRoots})`
   });
 
   const dataDir = getDataDir(env);
