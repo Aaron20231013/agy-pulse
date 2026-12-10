@@ -6,7 +6,7 @@ import { getDiagLogPath } from "../core/diag-log.mjs";
 import { isPathInsideDir } from "../core/fs-utils.mjs";
 import { isSafeConversationId } from "../core/security.mjs";
 import { StateStore } from "../core/state-db.mjs";
-import { readConversationMeta, resolveAntigravityRoot } from "../core/summary-meta.mjs";
+import { readConversationMeta, resolveAntigravityRoots } from "../core/summary-meta.mjs";
 import { APP_VERSION, APP_VERSION_LABEL } from "../core/version.mjs";
 
 const LEVEL_RANK = Object.freeze({ info: 0, warn: 1, error: 2 });
@@ -92,10 +92,11 @@ export function buildStatsReport({
   const effDataDir = dataDir ? path.resolve(dataDir) : getDataDir(env);
   const cfg = getEffectiveConfig(env);
   const cfgPath = getConfigPath(env);
-  const agyRoot = resolveAntigravityRoot(env);
-  const brainDir = path.join(agyRoot, "brain");
-  const brainExists = fs.existsSync(brainDir);
-  const summariesDbExists = fs.existsSync(path.join(agyRoot, "conversation_summaries.db"));
+  const agyRoots = resolveAntigravityRoots(env);
+  const agyRoot = agyRoots[0];
+  const brainDirs = agyRoots.map((r) => path.join(r, "brain")).filter((d) => fs.existsSync(d));
+  const brainExists = brainDirs.length > 0;
+  const summariesDbExists = agyRoots.some((r) => fs.existsSync(path.join(r, "conversation_summaries.db")));
   const sidecarInstalled = pluginDir ? fs.existsSync(path.join(pluginDir, "sidecars", "dashboard", "sidecar.json")) : false;
 
   let savings = {
@@ -142,20 +143,26 @@ export function buildStatsReport({
 
   if (brainExists) {
     const cutoffMs = Number(days) > 0 ? Date.now() - Number(days) * 86400000 : 0;
-    const candidates = [];
-    try {
-      for (const ent of fs.readdirSync(brainDir, { withFileTypes: true })) {
-        if (!ent.isDirectory() || !isSafeConversationId(ent.name)) continue;
-        const tPath = path.join(brainDir, ent.name, ".system_generated", "logs", "transcript.jsonl");
-        if (!isPathInsideDir(brainDir, tPath)) continue;
-        try {
-          const st = fs.statSync(tPath);
-          if (st.size <= 0) continue;
-          if (cutoffMs > 0 && st.mtimeMs < cutoffMs) continue;
-          candidates.push({ id: ent.name, transcriptPath: tPath, mtimeMs: st.mtimeMs });
-        } catch {}
-      }
-    } catch {}
+    const byId = new Map();
+    for (const brainDir of brainDirs) {
+      try {
+        for (const ent of fs.readdirSync(brainDir, { withFileTypes: true })) {
+          if (!ent.isDirectory() || !isSafeConversationId(ent.name)) continue;
+          const tPath = path.join(brainDir, ent.name, ".system_generated", "logs", "transcript.jsonl");
+          if (!isPathInsideDir(brainDir, tPath)) continue;
+          try {
+            const st = fs.statSync(tPath);
+            if (st.size <= 0) continue;
+            if (cutoffMs > 0 && st.mtimeMs < cutoffMs) continue;
+            const prev = byId.get(ent.name);
+            if (!prev || st.mtimeMs > prev.mtimeMs) {
+              byId.set(ent.name, { id: ent.name, transcriptPath: tPath, mtimeMs: st.mtimeMs });
+            }
+          } catch {}
+        }
+      } catch {}
+    }
+    const candidates = [...byId.values()];
 
     candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
     const maxSessions = Number.isFinite(Number(recent)) && Number(recent) > 0 ? Math.floor(Number(recent)) : 30;
@@ -213,6 +220,7 @@ export function buildStatsReport({
     platform: process.platform,
     arch: process.arch,
     antigravityRoot: agyRoot,
+    antigravityRoots: agyRoots,
     brainExists,
     summariesDbExists,
     pluginDir,

@@ -16,8 +16,10 @@ import {
   listRecentMainConversations,
   parseRawSummaryForkMeta,
   readConversationMeta,
-  resolveAntigravityRoot
+  resolveAntigravityRoot,
+  resolveAntigravityRoots
 } from "../src/core/summary-meta.mjs";
+import { findTranscriptForConversation } from "../src/core/transcript-io.mjs";
 import { buildCompactUnifiedDiff } from "../src/core/text-diff.mjs";
 import { APP_VERSION_LABEL } from "../src/core/version.mjs";
 import { makeSandbox, readDiagLogs, seedSummariesDb, withStore, writeFakeTranscript } from "./helpers.mjs";
@@ -99,8 +101,52 @@ test("resolveAntigravityRoot: auto-detects antigravity-cli on headless Linux and
     fs.utimesSync(path.join(cliDir, "conversation_summaries.db"), newTs, newTs);
     assert.equal(resolveAntigravityRoot(cleanEnv), cliDir);
 
-    // Explicit env override always wins
+    // Explicit env override always wins and strictly isolates to the pinned root
     assert.equal(resolveAntigravityRoot({ ...cleanEnv, ANTIGRAVITY_APP_DATA_DIR: ideDir }), ideDir);
+    assert.deepEqual(resolveAntigravityRoots({ ...cleanEnv, ANTIGRAVITY_APP_DATA_DIR: ideDir }), [ideDir]);
+
+    // WAL activity on ideDir must beat an older main .db on cliDir
+    const walTs = new Date(Date.now() + 15000);
+    fs.writeFileSync(path.join(ideDir, "conversation_summaries.db-wal"), "wal", "utf8");
+    fs.utimesSync(path.join(ideDir, "conversation_summaries.db-wal"), walTs, walTs);
+    assert.deepEqual(resolveAntigravityRoots(cleanEnv), [ideDir, cliDir]);
+
+    // Dual-root routing: when cliDir is fresher, IDE conversations still resolve accurately across roots
+    const nowIso = new Date().toISOString();
+    const ideTx = writeFakeTranscript(ideDir, "conv-ide-dual", [
+      { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: nowIso, content: "from ide" }
+    ]);
+    const cliTx = writeFakeTranscript(cliDir, "conv-cli-dual", [
+      { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: nowIso, content: "from cli" }
+    ]);
+    // Replace dummy files with real SQLite summaries DBs in both roots
+    fs.rmSync(path.join(ideDir, "conversation_summaries.db"), { force: true });
+    fs.rmSync(path.join(ideDir, "conversation_summaries.db-wal"), { force: true });
+    fs.rmSync(path.join(cliDir, "conversation_summaries.db"), { force: true });
+    seedSummariesDb(ideDir, [
+      { id: "conv-ide-dual", title: "IDE Task", lastUserInputTime: new Date(Date.now() - 2000).toISOString(), lastModifiedTime: new Date(Date.now() - 2000).toISOString() }
+    ]);
+    seedSummariesDb(cliDir, [
+      { id: "conv-cli-dual", title: "CLI Task", lastUserInputTime: new Date(Date.now() - 1000).toISOString(), lastModifiedTime: new Date(Date.now() - 1000).toISOString() }
+    ]);
+    const newerCliTs = new Date(Date.now() + 25000);
+    fs.utimesSync(path.join(cliDir, "conversation_summaries.db"), newerCliTs, newerCliTs);
+    assert.equal(resolveAntigravityRoot(cleanEnv), cliDir);
+    assert.deepEqual(resolveAntigravityRoots(cleanEnv), [cliDir, ideDir]);
+
+    assert.equal(findTranscriptForConversation("conv-ide-dual", { exactOnly: true, env: cleanEnv })?.transcriptPath, ideTx);
+    assert.equal(findTranscriptForConversation("conv-cli-dual", { exactOnly: true, env: cleanEnv })?.transcriptPath, cliTx);
+    assert.equal(readConversationMeta("conv-ide-dual", { env: cleanEnv }).title, "IDE Task");
+    assert.equal(readConversationMeta("conv-cli-dual", { env: cleanEnv }).title, "CLI Task");
+
+    const activeDual = listRecentActiveConversationIds({ limit: 10, env: cleanEnv });
+    assert.ok(activeDual.includes("conv-ide-dual"));
+    assert.ok(activeDual.includes("conv-cli-dual"));
+    const mainDual = listRecentMainConversations({ limit: 10, env: cleanEnv });
+    assert.deepEqual(
+      mainDual.map((m) => m.conversationId),
+      ["conv-cli-dual", "conv-ide-dual"]
+    );
   } finally {
     sb.cleanup();
   }

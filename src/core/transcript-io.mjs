@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { isPathInsideDir } from "./fs-utils.mjs";
 import { isSafeConversationId } from "./security.mjs";
-import { resolveAntigravityRoot } from "./summary-meta.mjs";
+import { resolveAntigravityRoots } from "./summary-meta.mjs";
 
 export const DEFAULT_TAIL_BYTES = 1536 * 1024;
 export const INSPECT_TAIL_BYTES = 384 * 1024;
@@ -70,17 +70,19 @@ export function resolveModelProfile(modelName = "") {
 export function getTranscriptPathForConv(convId, env = process.env) {
   const id = String(convId || "").trim();
   if (!isSafeConversationId(id)) return "";
-  const root = resolveAntigravityRoot(env);
-  const brainDir = path.join(root, "brain");
-  const candidate = path.join(brainDir, id, ".system_generated", "logs", "transcript.jsonl");
-  if (!isPathInsideDir(brainDir, candidate)) return "";
-  return candidate;
+  const roots = resolveAntigravityRoots(env);
+  let fallback = "";
+  for (const root of roots) {
+    const brainDir = path.join(root, "brain");
+    const candidate = path.join(brainDir, id, ".system_generated", "logs", "transcript.jsonl");
+    if (!isPathInsideDir(brainDir, candidate)) continue;
+    if (!fallback) fallback = candidate;
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return fallback;
 }
 
 export function findTranscriptForConversation(convId = "", { exactOnly = false, env = process.env } = {}) {
-  const root = resolveAntigravityRoot(env);
-  const brainDir = path.join(root, "brain");
-
   if (convId && typeof convId === "string" && convId.trim()) {
     const trimmed = convId.trim();
     if (!isSafeConversationId(trimmed)) return null;
@@ -93,22 +95,25 @@ export function findTranscriptForConversation(convId = "", { exactOnly = false, 
     return null;
   }
 
-  if (!fs.existsSync(brainDir)) return null;
   let best = null;
-  try {
-    const entries = fs.readdirSync(brainDir, { withFileTypes: true });
-    for (const ent of entries) {
-      if (!ent.isDirectory() || !isSafeConversationId(ent.name)) continue;
-      const tPath = path.join(brainDir, ent.name, ".system_generated", "logs", "transcript.jsonl");
-      try {
-        if (!isPathInsideDir(brainDir, tPath)) continue;
-        const st = fs.statSync(tPath);
-        if (!best || st.mtimeMs > best.mtimeMs) {
-          best = { conversationId: ent.name, transcriptPath: tPath, mtimeMs: st.mtimeMs };
-        }
-      } catch {}
-    }
-  } catch {}
+  for (const root of resolveAntigravityRoots(env)) {
+    const brainDir = path.join(root, "brain");
+    if (!fs.existsSync(brainDir)) continue;
+    try {
+      const entries = fs.readdirSync(brainDir, { withFileTypes: true });
+      for (const ent of entries) {
+        if (!ent.isDirectory() || !isSafeConversationId(ent.name)) continue;
+        const tPath = path.join(brainDir, ent.name, ".system_generated", "logs", "transcript.jsonl");
+        try {
+          if (!isPathInsideDir(brainDir, tPath)) continue;
+          const st = fs.statSync(tPath);
+          if (!best || st.mtimeMs > best.mtimeMs) {
+            best = { conversationId: ent.name, transcriptPath: tPath, mtimeMs: st.mtimeMs };
+          }
+        } catch {}
+      }
+    } catch {}
+  }
   return best ? { conversationId: best.conversationId, transcriptPath: best.transcriptPath } : null;
 }
 
