@@ -623,6 +623,31 @@ test("MCP water-filling budgets prevent trailing starvation and realistic saving
       { separatorBytes: 2 }
     );
     assert.deepEqual(wf, [200, 300, 3436]);
+    // Empty sections must not dilute tiny remaining budgets
+    const wfEmpty = allocateSectionBudgets(
+      [
+        { headerBytes: 10, bodyBytes: 0 },
+        { headerBytes: 10, bodyBytes: 0 },
+        { headerBytes: 10, bodyBytes: 100 }
+      ],
+      36,
+      { separatorBytes: 2 }
+    );
+    assert.deepEqual(wfEmpty, [0, 0, 2]);
+
+    // 1b. run_checks compact mode strips ANSI escape codes even on short unclipped output
+    const ansiCmd = "node -e \"console.log('\\x1b[32mANSI_OK\\x1b[0m')\"";
+    const ansiCompact = await executeRunChecks(
+      { cwd: sb.workDir, outputMode: "compact", commands: [{ name: "ansi", command: ansiCmd }] },
+      { env: sb.env }
+    );
+    assert.match(ansiCompact.text, /ANSI_OK/);
+    assert.ok(!ansiCompact.text.includes("\x1b["), "compact mode must strip ANSI codes on short outputs");
+    const ansiFull = await executeRunChecks(
+      { cwd: sb.workDir, outputMode: "full", commands: [{ name: "ansi", command: ansiCmd }] },
+      { env: sb.env }
+    );
+    assert.ok(ansiFull.text.includes("\x1b[32m"), "full mode must preserve raw ANSI codes");
 
     // 2. run_checks outputMode=full and compact must NOT starve trailing commands when cmd1 floods output
     const bigFloodCmd = "node -e \"console.log('A'.repeat(24000))\"";
@@ -752,6 +777,22 @@ test("MCP water-filling budgets prevent trailing starvation and realistic saving
       const rows = st.db.prepare("SELECT raw_bytes, returned_bytes, saved_bytes FROM savings_events WHERE session_id = 'conv-sql-check'").all();
       assert.equal(rows.length, 1);
       assert.ok(rows[0].saved_bytes < savedAfterOutline, "follow-up slice must deduct from prior outline saving");
+    });
+
+    // Step D: explicit huge clipped slice on a fresh session still caps raw_bytes at 46080 (45 KiB)
+    withStore(sb.dataDir, (st) => st.setMeta("last_active_conv", "conv-sql-clipped-slice"));
+    const rHugeSlice = runMcp({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: { name: "read_slices", arguments: { cwd: sb.workDir, maxChars: 2000, lineRanges: ["big-schema.sql:1-1800"] } }
+    });
+    assert.equal(rHugeSlice.status, 0, rHugeSlice.stderr);
+    withStore(sb.dataDir, (st) => {
+      const row = st.db.prepare("SELECT raw_bytes, returned_bytes, saved_bytes FROM savings_events WHERE session_id = 'conv-sql-clipped-slice'").get();
+      assert.ok(row, "clipped explicit slice should record a saving row");
+      assert.equal(row.raw_bytes, 46080, "clipped explicit slice baseline must cap at 45 KiB");
+      assert.ok(row.saved_bytes > 0 && row.saved_bytes < 46080);
     });
   } finally {
     sb.cleanup();
@@ -888,6 +929,63 @@ test("MCP attribution: truncated apply_edits matches concurrent callers without 
       { preferredSessionId: "conv-edit-a", env: sb.env }
     );
     assert.equal(miss, null);
+
+    // Byte-truncated UTF-8 trailing replacement char (\uFFFD) must still match,
+    // while empty replacement ("") + tiny common target prefix (<8 chars) must NOT cross-attribute.
+    const zhContent = "说明：支持中文截断匹配和边界保护功能" + "甲".repeat(400);
+    const zhEditsRaw = `${JSON.stringify([{ hunks: [{ replacement: zhContent, target: "old" }], path: "docs/zh.md" }]).slice(0, 44)}\uFFFD\n<truncated 1200 bytes>`;
+    const shortDelRaw = `${JSON.stringify([{ hunks: [{ replacement: "", target: "import foo_from_session_d" }], path: "src/d.mjs" }]).slice(0, 46)}\n<truncated 300 bytes>`;
+    writeFakeTranscript(sb.agyDir, "conv-edit-zh", [
+      { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: nowIso, content: "edit zh doc" },
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: nowIso,
+        model: "gemini-4-neon-high",
+        tool_calls: [{ name: "mcp_agy-pulse_pulse_apply_edits", args: { cwd: JSON.stringify(sharedRepo), edits: zhEditsRaw } }]
+      }
+    ]);
+    writeFakeTranscript(sb.agyDir, "conv-edit-short-del", [
+      { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: nowIso, content: "delete import" },
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: nowIso,
+        model: "gemini-4-neon-high",
+        tool_calls: [{ name: "mcp_agy-pulse_pulse_apply_edits", args: { cwd: JSON.stringify(sharedRepo), edits: shortDelRaw } }]
+      }
+    ]);
+    seedSummariesDb(sb.agyDir, [
+      { id: "conv-edit-a", status: "CASCADE_RUN_STATUS_RUNNING", lastModifiedTime: nowIso },
+      { id: "conv-edit-b", status: "CASCADE_RUN_STATUS_RUNNING", lastModifiedTime: nowIso },
+      { id: "conv-edit-c", status: "CASCADE_RUN_STATUS_RUNNING", lastModifiedTime: nowIso },
+      { id: "conv-edit-zh", status: "CASCADE_RUN_STATUS_RUNNING", lastModifiedTime: nowIso },
+      { id: "conv-edit-short-del", status: "CASCADE_RUN_STATUS_RUNNING", lastModifiedTime: nowIso }
+    ]);
+
+    const hitZh = matchTranscriptCallerForMcpCall(
+      "apply_edits",
+      {
+        cwd: sharedRepo,
+        edits: [{ path: "docs/zh.md", hunks: [{ target: "old", replacement: zhContent }] }]
+      },
+      { preferredSessionId: "conv-edit-a", env: sb.env }
+    );
+    assert.equal(hitZh?.sessionId, "conv-edit-zh");
+
+    const missShortDel = matchTranscriptCallerForMcpCall(
+      "apply_edits",
+      {
+        cwd: sharedRepo,
+        edits: [{ path: "src/unrelated.mjs", hunks: [{ target: "import something_else", replacement: "" }] }]
+      },
+      { preferredSessionId: "conv-edit-a", env: sb.env }
+    );
+    assert.equal(missShortDel, null);
   } finally {
     sb.cleanup();
   }

@@ -133,6 +133,13 @@ test("resolveAntigravityRoot: auto-detects antigravity-cli on headless Linux and
     fs.utimesSync(path.join(cliDir, "conversation_summaries.db"), newerCliTs, newerCliTs);
     assert.equal(resolveAntigravityRoot(cleanEnv), cliDir);
     assert.deepEqual(resolveAntigravityRoots(cleanEnv), [cliDir, ideDir]);
+    // Duplicate env paths (including case differences on Windows) must deduplicate cleanly
+    const dupEnv = {
+      ...cleanEnv,
+      ANTIGRAVITY_GEMINI_DIR: path.join(sb.root, ".gemini"),
+      GEMINI_HOME: process.platform === "win32" ? sb.root.toUpperCase() : sb.root
+    };
+    assert.deepEqual(resolveAntigravityRoots(dupEnv), [cliDir, ideDir]);
 
     assert.equal(findTranscriptForConversation("conv-ide-dual", { exactOnly: true, env: cleanEnv })?.transcriptPath, ideTx);
     assert.equal(findTranscriptForConversation("conv-cli-dual", { exactOnly: true, env: cleanEnv })?.transcriptPath, cliTx);

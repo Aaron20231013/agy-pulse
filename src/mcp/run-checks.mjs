@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { compactCliOutput } from "../core/cli-rules.mjs";
+import { compactCliOutput, stripAnsi } from "../core/cli-rules.mjs";
 import { getEffectiveConfig } from "../core/config.mjs";
 import { clipUtf8, redactSecrets } from "../core/security.mjs";
 import { buildShellCommand, terminateChildTree } from "../core/shell-exec.mjs";
@@ -182,11 +182,13 @@ export async function executeRunChecks(args = {}, opts = {}) {
     if (r.timedOut || r.exitCode !== 0) failedCount += 1;
     const badge = r.timedOut ? "TIMEOUT" : r.exitCode === 0 ? "PASS" : `FAIL(${r.exitCode})`;
     const header = `### [${badge}] ${r.name}\n`;
+    const displayOutput = outputMode === "compact" ? stripAnsi(r.output) || "(no output)" : r.output;
     return {
       ...r,
+      output: displayOutput,
       header,
       headerBytes: Buffer.byteLength(header, "utf8"),
-      bodyBytes: Buffer.byteLength(r.output, "utf8")
+      bodyBytes: Buffer.byteLength(displayOutput, "utf8")
     };
   });
 

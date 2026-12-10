@@ -37,7 +37,9 @@ export function allocateSectionBudgets(sections, totalMaxBytes, { separatorBytes
   let remaining = Math.max(0, Math.floor(Number(totalMaxBytes || 0)) - sepTotal - headerTotal - Math.max(0, reserveBytes));
 
   const budgets = new Array(count).fill(0);
-  let active = sections.map((s, idx) => ({ idx, need: Math.max(0, Number(s?.bodyBytes || 0)) }));
+  let active = sections
+    .map((s, idx) => ({ idx, need: Math.max(0, Number(s?.bodyBytes || 0)) }))
+    .filter((item) => item.need > 0);
 
   while (active.length > 0 && remaining > 0) {
     const fair = Math.floor(remaining / active.length);

@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { logDiag } from "./diag-log.mjs";
-import { createLruCache, getFileStamp, isPathInsideDir, resolveHomeDir } from "./fs-utils.mjs";
+import { createLruCache, getFileStamp, isPathInsideDir, normalizePathKey, resolveHomeDir } from "./fs-utils.mjs";
 import { isSafeConversationId, isUncPath } from "./security.mjs";
 import { getDatabaseSync } from "./state-db.mjs";
 
@@ -24,12 +24,15 @@ export function resolveAntigravityRoots(env = process.env) {
     for (const raw of rawList) {
       if (!raw || isUncPath(raw)) continue;
       const resolved = path.resolve(raw);
-      if (isUncPath(resolved) || seen.has(resolved) || !fs.existsSync(resolved)) continue;
-      seen.add(resolved);
+      const key = normalizePathKey(resolved);
+      if (isUncPath(resolved) || seen.has(key) || !fs.existsSync(resolved)) continue;
+      seen.add(key);
       out.push(resolved);
     }
     if (out.length > 1) {
-      out.sort((a, b) => getRootActivityMtime(b) - getRootActivityMtime(a));
+      const ranked = out.map((dir) => ({ dir, mtime: getRootActivityMtime(dir) }));
+      ranked.sort((a, b) => b.mtime - a.mtime);
+      return ranked.map((x) => x.dir);
     }
     return out;
   };
@@ -519,11 +522,15 @@ export function readConversationMeta(convId, { env = process.env, dataDir = null
 
   const out = { ...empty };
   let matchedRoot = "";
+  let hadDbError = false;
 
   for (const rm of rootMeta) {
     if (!rm.dbStamp) continue;
     const db = openSummariesDb(rm.root);
-    if (!db) continue;
+    if (!db) {
+      hadDbError = true;
+      continue;
+    }
     try {
       const cols = getSummariesCols(db, rm.root, rm.dbStamp);
       const sel = [
@@ -572,6 +579,7 @@ export function readConversationMeta(convId, { env = process.env, dataDir = null
         } catch {}
       }
     } catch {
+      hadDbError = true;
     } finally {
       try {
         db.close();
@@ -607,7 +615,7 @@ export function readConversationMeta(convId, { env = process.env, dataDir = null
     out.verifiedMain = true;
   }
 
-  convMetaCache.set(cacheKey, out);
+  if (!hadDbError) convMetaCache.set(cacheKey, out);
   return { ...out };
 }
 
@@ -622,9 +630,13 @@ export function listChildConversationIds(parentConvId, { env = process.env } = {
   if (cached) return [...cached];
 
   const children = new Set();
+  let hadDbError = false;
   for (const { root } of rootEntries) {
     const db = openSummariesDb(root);
-    if (!db) continue;
+    if (!db) {
+      hadDbError = true;
+      continue;
+    }
     try {
       try {
         const rows = db
@@ -633,7 +645,9 @@ export function listChildConversationIds(parentConvId, { env = process.env } = {
         for (const r of rows) {
           if (r?.conversation_id) children.add(String(r.conversation_id));
         }
-      } catch {}
+      } catch {
+        hadDbError = true;
+      }
       try {
         const rows = db
           .prepare("SELECT conversation_id FROM conversation_parents WHERE parent_id = ?")
@@ -649,7 +663,7 @@ export function listChildConversationIds(parentConvId, { env = process.env } = {
     }
   }
   const list = [...children];
-  childIdsCache.set(cacheKey, list);
+  if (!hadDbError) childIdsCache.set(cacheKey, list);
   return [...list];
 }
 
@@ -667,9 +681,13 @@ export function listRecentActiveConversationIds({ limit = 20, env = process.env 
   if (cached) return [...cached];
 
   const merged = new Map();
+  let hadDbError = false;
   for (const { root, dbStamp } of rootEntries) {
     const db = openSummariesDb(root);
-    if (!db) continue;
+    if (!db) {
+      hadDbError = true;
+      continue;
+    }
     try {
       const cols = getSummariesCols(db, root, dbStamp);
       const whereParts = [];
@@ -711,6 +729,7 @@ export function listRecentActiveConversationIds({ limit = 20, env = process.env 
         }
       }
     } catch {
+      hadDbError = true;
     } finally {
       try {
         db.close();
@@ -726,7 +745,7 @@ export function listRecentActiveConversationIds({ limit = 20, env = process.env 
     })
     .slice(0, maxItems)
     .map((x) => x.id);
-  recentActiveCache.set(cacheKey, out);
+  if (!hadDbError) recentActiveCache.set(cacheKey, out);
   return [...out];
 }
 
