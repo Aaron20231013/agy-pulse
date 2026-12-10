@@ -347,14 +347,15 @@ function fmtSec(sec) {
   return m > 0 ? m + "m" + (r < 10 ? "0" : "") + r + "s" : r + "s";
 }
 
-function httpRequestJson(method, pathSuffix, bodyObj) {
+function httpRequestJson(method, pathSuffix, bodyObj, timeoutSec) {
   if (!BRIDGE_URL) return null;
   try {
+    var timeout = typeof timeoutSec === "number" && timeoutSec > 0 ? timeoutSec : 0.5;
     var url = $.NSURL.URLWithString($(BRIDGE_URL + pathSuffix));
     var req = $.NSMutableURLRequest.requestWithURLCachePolicyTimeoutInterval(
       url,
       $.NSURLRequestReloadIgnoringLocalCacheData,
-      1.2
+      timeout
     );
     req.setHTTPMethod($(method));
     req.setValueForHTTPHeaderField($(BRIDGE_TOKEN), $("X-Pulse-Token"));
@@ -1072,6 +1073,7 @@ function pollNow() {
     app.terminate($());
     return;
   }
+  if (isDragging || isMenuOpen) return;
   if (isHiddenByHost) syncConfigHostOnlyIfChanged();
   var didFetch = syncHostVisibility();
   if (isHiddenByHost || didFetch) return;
@@ -1225,7 +1227,7 @@ ObjC.registerSubclass({
           var payload = JSON.parse(raw);
           if (!payload || !payload.action) return;
           if (payload.action === "close") {
-            httpRequestJson("POST", "/api/island", { action: "dismiss", selfDismiss: true });
+            httpRequestJson("POST", "/api/island", { action: "dismiss", selfDismiss: true }, 0.25);
             removeLock();
             app.terminate($());
             return;

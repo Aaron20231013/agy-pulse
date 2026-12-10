@@ -58,7 +58,11 @@ export function createSessionSelector({ store, env = process.env, dataDir = "" }
       if (exact && (isFocused || isVisible)) {
         if (isMainTranscriptHit(exact)) {
           const cur = getPinnedPanelState();
-          const effectiveSignal = hasExplicitSignal ? rawSignal : isFocused ? Date.now() : 0;
+          const effectiveSignal = hasExplicitSignal
+            ? rawSignal
+            : isFocused && (reqConv !== cur.convId || cur.signalAtMs <= 0)
+              ? Date.now()
+              : 0;
           if (!cur.convId || reqConv === cur.convId) {
             if (effectiveSignal > cur.signalAtMs || !cur.convId) {
               setPinnedPanelState(reqConv, Math.max(cur.signalAtMs, effectiveSignal));
