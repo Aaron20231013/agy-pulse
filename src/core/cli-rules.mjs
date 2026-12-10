@@ -81,7 +81,7 @@ export function shouldFilterCommand(cmd) {
   return { match: false, rule: "" };
 }
 
-function stripAnsi(text) {
+export function stripAnsi(text) {
   return String(text || "").replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "");
 }
 

@@ -658,8 +658,10 @@ export class StateStore {
 
       if (deductOnly) {
         // Explicit line-range slice with no prior blind-read guard in this window:
-        // only count savings if the requested slice itself was truncated/clipped.
-        if (sliceRaw <= ret) return;
+        // only count savings if the requested slice itself was truncated/clipped,
+        // capped at the file baseline (45 KiB) to avoid inflated slice savings.
+        const cappedSliceRaw = raw > 0 ? Math.min(sliceRaw, raw) : sliceRaw;
+        if (cappedSliceRaw <= ret) return;
         this._stmt(
           `INSERT INTO savings_events (ts_ms, session_id, worktree, kind, tool, path, raw_bytes, returned_bytes, saved_bytes, model)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -670,9 +672,9 @@ export class StateStore {
           String(kind || "mcp_read_slices"),
           String(tool || ""),
           normPath,
-          sliceRaw,
+          cappedSliceRaw,
           ret,
-          sliceRaw - ret,
+          cappedSliceRaw - ret,
           effModel
         );
         return;

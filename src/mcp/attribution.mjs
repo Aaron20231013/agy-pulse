@@ -189,11 +189,13 @@ function matchTruncatedJsonField(raw, fieldName, expected, { minPrefixLen = 8, m
 
   if (field.complete) {
     if (actualVal !== expectedVal) return { state: "mismatch", strong: false };
-    return { state: "match", strong: isPath ? Boolean(actualVal) : actualVal.length >= minCompleteStrongLen };
+    if (!actualVal) return { state: "skip", strong: false };
+    return { state: "match", strong: isPath ? true : actualVal.length >= minCompleteStrongLen };
   }
-  if (!actualVal) return { state: "missing", strong: false };
-  if (!expectedVal.startsWith(actualVal)) return { state: "mismatch", strong: false };
-  return { state: "match", strong: actualVal.length >= minPrefixLen };
+  const prefixVal = isPath ? actualVal : actualVal.replace(/[\uFFFD\uD800-\uDBFF]+$/, "");
+  if (!prefixVal) return { state: "missing", strong: false };
+  if (!expectedVal.startsWith(prefixVal)) return { state: "mismatch", strong: false };
+  return { state: "match", strong: prefixVal.length >= minPrefixLen };
 }
 
 function matchesTruncatedPrimarySignature(toolName, toolArgs, tcArgs) {
