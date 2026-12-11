@@ -1,0 +1,43 @@
+# TODO
+
+> 面向后续版本的已知问题与改进待办（通用技术记录，不含本机环境信息）。
+
+## Fork 会话体验与边界修复（2026-12-11）
+
+### P1 · 待修复
+
+- [ ] **修复 fork 首轮冷启动被误判为缓存失效（`prefix_change`）且拉低命中率**
+  - **位置**：`src/core/cache-analyzer.mjs:652-656`、`L724-739`、`L818-831`
+  - **现象**：实机验证新 fork 会话的首条 post-fork 回复通常为冷启动或仅系统前缀低命中；当前逻辑假定 fork 首轮已热命中，导致 `isColdStart = false`、`classifyBusts` 将其误记为 `isBust: true (prefix_change)`，`hasCacheSample` 强置 `true` 且 `rateTurns` 未排除首轮，面板与灵动岛显示 `0.0%` 与「失效 1 次」，并持续拉低整段加权命中率。
+  - **修复方向**：
+    - 将 fork 后首轮（`!isInherited && prev?.isInherited`）低命中（如 `cachedTokens === 0 || hitRate < 0.7`）归类为冷启动（参考 `afterCompaction` 语义），不计为 bust；
+    - 仅当 fork 首轮实际热命中时才纳入 `rateTurns`，否则沿用普通会话首轮排除规则（仅 1 轮冷启动时 `hasCacheSample = false`，展示 `--`）。
+
+- [ ] **灵动岛芯片、右键菜单与面板补充 fork 区分标识**
+  - **位置**：`src/core/summary-meta.mjs:868-909`、`src/core/transcript-state.mjs:175-219`、`sidecars/dashboard/island-mac.js:841-861, 1162-1176`、`sidecars/dashboard/island-win.ps1`、`sidecars/dashboard/ui/app.js:298-303`
+  - **现象**：fork 会话默认继承父会话标题和工作区，`listRecentMainConversations` 未读取 `raw_summary`，`recentSessions` 不含 fork 标记；灵动岛芯片仅做了同 workspace 回退显示 `title`，未对同 `title` 去重，导致父/子会话在芯片和右键菜单中完全重名。
+  - **修复方向**：
+    - `listRecentMainConversations` 对候选记录补充解析 `raw_summary`（或透出 `isFork` / `forkedFromConversationId`）；
+    - `summarizeConversationBrief` 透传 fork 标识，双端灵动岛芯片/菜单在同工作区且同标题时展示 fork 标记（或短会话 ID），侧边栏与灵动岛标题同步体现 fork 身份。
+
+- [ ] **修复灵动岛手动切换会话后，在 IDE 切回原会话 tab 的死锁问题**
+  - **位置**：`sidecars/dashboard/session-selector.mjs:156-173`、`L249-278`
+  - **现象**：在会话 P 上手动点击灵动岛芯片切换到会话 F 时，`selectConversation` 会将 `manual.baseViewConv` 记录为 P；随后用户在 IDE 中真实切回 P tab 刷新 `last_user_view_time` 时，因命中 `isSameTabManualHeartbeatFor(P)` 被过滤，灵动岛无法自动跟回 P（除非发新消息或切到第三个会话）。
+  - **修复方向**：重构同 tab 心跳抑制条件，区分「停留原 tab 的周期心跳」与「切走后再切回原 tab 的真实切换」，消除双向切换死锁。
+
+### P2 · 顺手优化
+
+- [ ] **`analysisCache` 阻止写入 `hadDbError` 脏结果**
+  - **位置**：`src/core/cache-analyzer.mjs:986-988`
+  - **现象**：`readConversationMeta` 遇到 `SQLITE_BUSY` 会返回 `hadDbError: true` 且 `forkCreatedAtMs = 0`，但 `analyzeTranscriptCache` 未检查该标志就直接写入 `analysisCache`，锁释放后若 `summariesStamp` 未变会持续命中未切分 fork 的脏缓存。
+  - **修复方向**：在 `analysisCache.set` 前增加 `!meta?.hadDbError` 判断。
+
+- [ ] **统一刚 fork 且尚无 post-fork 回复（0 轮）时的统计口径**
+  - **位置**：`src/core/cache-analyzer.mjs:798-822`、`L943-945`、`src/cli/report.mjs`
+  - **现象**：post-fork 轮次为 0 时，`turnCount`、检视谱与命中率回退展示父会话历史轮次，但费用显示 `$0.00`、压缩 `0 次`，待首轮回复后轮数突变为 `1`；同时 `stats` 汇总可能重复计入继承轮次。
+  - **修复方向**：明确 fork 后 0 轮的空态口径（`turnCount = 0`、跳过 `report.mjs` 重复累计），与成本/压缩口径保持一致。
+
+### 暂不处理 / 观察项
+
+- **fork 继承父会话 `file_reads` / `file_snapshots`**：跨分支共享读缓存容易在文件改动或压缩边界下误拦合理重读（`src/hooks/guards/read-guard.mjs:173-203`），当前保持按 `session_id` 隔离，不主动拷贝。
+- **父/子会话同目录并发时的 MCP 归因串话**：`src/mcp/attribution.mjs:377-385` 在同分时按 `mtimeMs` 决胜，根治依赖宿主向 MCP 透传 `conversation_id`；日常并发命中率低，暂不做复杂启发式改造（后续可顺手补全 `read_slices` 对 `lineRanges` / `outlines` 的截断参数匹配）。
