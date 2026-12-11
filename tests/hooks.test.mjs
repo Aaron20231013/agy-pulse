@@ -178,6 +178,35 @@ test("hooks: session-start, dedup, failed-edit unlock, diff-read redaction, pagi
       assert.ok(evs[0].savedBytes > 0 && evs[0].savedBytes < 4000, `expected realistic 50-line savings (<4KB), got ${evs[0].savedBytes}`);
     });
 
+    // 3c3. Soft-range slice measurement must not early-break after a >23 KiB mid-file line
+    const midLongFile = path.join(sb.workDir, "mid-long-fixture.js");
+    const midLongLines = [];
+    for (let i = 1; i <= 100; i++) midLongLines.push(`const line_${String(i).padStart(3, "0")} = "${"x".repeat(40)}";`);
+    midLongLines.push(`const fixture = "${"a".repeat(24000)}";`);
+    for (let i = 102; i <= 500; i++) midLongLines.push(`const line_${String(i).padStart(3, "0")} = "${"y".repeat(22)}";`);
+    fs.writeFileSync(midLongFile, `${midLongLines.join("\n")}\n`, "utf8");
+    const midLongSoft = runHookScript(
+      "src/hooks/pre-tool-use.mjs",
+      { common: { conversationId: "conv-mid-long", cwd: sb.workDir }, toolCall: { name: "read_file", args: { Path: midLongFile, StartLine: 1, EndLine: 450 } } },
+      sb.env
+    );
+    assert.equal(midLongSoft.decision, "allow");
+    assert.equal(midLongSoft.overwrite?.EndLine, 400);
+    withStore(sb.dataDir, (st) => {
+      const rec = st.getFileRead("conv-mid-long", midLongFile);
+      assert.equal(rec.end_line, 400, "L1-L400 fits under 45 KiB and must not break at L101");
+      assert.ok(rec.read_bytes > 42000, `expected full L1-L400 byte count (>42KB), got ${rec.read_bytes}`);
+      const evs = st.getSessionSavingEvents("conv-mid-long").filter((e) => e.kind === "read_guard_large");
+      assert.equal(evs.length, 1);
+      assert.ok(evs[0].savedBytes > 1500 && evs[0].savedBytes < 3000, `expected ~2.1KB delta savings, got ${evs[0].savedBytes}`);
+    });
+    const midLongDedup = runHookScript(
+      "src/hooks/pre-tool-use.mjs",
+      { common: { conversationId: "conv-mid-long", cwd: sb.workDir }, toolCall: { name: "read_file", args: { Path: midLongFile, StartLine: 150, EndLine: 350 } } },
+      sb.env
+    );
+    assert.equal(midLongDedup.decision, "deny", "sub-range after long line must still hit read_dedup");
+
     // 3d. IsDaemon: true skips cli-filter rewrite
     const daemonRes = runHookScript(
       "src/hooks/pre-tool-use.mjs",

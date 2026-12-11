@@ -116,16 +116,26 @@ function measureRangeSlice(absPath, reqStart, reqEnd, fileSize, rawEnd = reqEnd)
     let accBytes = 0;
     let rawAccBytes = 0;
     let lastFitLine = reqStart;
+    let capFull = false;
+    let rawFull = false;
     for (let i = startIdx; i <= maxEndIdx; i++) {
       const lb = Buffer.byteLength(lines[i], "utf8") + 1;
-      if (rawAccBytes + lb <= READ_FILE_MAX_BYTES) {
-        rawAccBytes += lb;
+      if (!rawFull) {
+        if (rawAccBytes + lb <= READ_FILE_MAX_BYTES) {
+          rawAccBytes += lb;
+        } else {
+          rawFull = true;
+        }
       }
-      if (i <= capEndIdx && accBytes + lb <= READ_FILE_MAX_BYTES) {
-        accBytes += lb;
-        lastFitLine = i + 1;
+      if (i <= capEndIdx && !capFull) {
+        if (accBytes + lb <= READ_FILE_MAX_BYTES) {
+          accBytes += lb;
+          lastFitLine = i + 1;
+        } else {
+          capFull = true;
+        }
       }
-      if (rawAccBytes + lb > READ_FILE_MAX_BYTES && (i > capEndIdx || accBytes + lb > READ_FILE_MAX_BYTES)) {
+      if (rawFull && (i >= capEndIdx || capFull)) {
         break;
       }
     }
