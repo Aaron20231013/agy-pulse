@@ -8,6 +8,7 @@ import {
   readConversationMeta
 } from "./summary-meta.mjs";
 import {
+  computeContextUsage,
   DEFAULT_TAIL_BYTES,
   extractTokenCounts,
   findTranscriptForConversation,
@@ -47,6 +48,12 @@ function roundUsd(n) {
 function getCustomPricingKey(config) {
   return config?.modelPricing && Object.keys(config.modelPricing).length > 0
     ? JSON.stringify(config.modelPricing)
+    : "";
+}
+
+function getCustomWindowsKey(config) {
+  return config?.modelWindows && Object.keys(config.modelWindows).length > 0
+    ? JSON.stringify(config.modelWindows)
     : "";
 }
 
@@ -93,7 +100,7 @@ export function createEmptyAnalysis(cfg = {}) {
     forkedFromConversationId: "",
     forkCreatedAtMs: 0,
     model: "waiting",
-    modelProfile: { windowTokens: 200000, warnTokens: 120000, criticalTokens: 160000, defaultTtlSec: 900 },
+    modelProfile: { windowTokens: 512000, warnTokens: 256000, criticalTokens: 409600, defaultTtlSec: 900, source: "fallback", estimated: true },
     turnCount: 0,
     compactionCount: 0,
     sessionStartMs: 0,
@@ -102,6 +109,8 @@ export function createEmptyAnalysis(cfg = {}) {
     currentContextTokens: 0,
     peakContextTokens: 0,
     usagePct: 0,
+    windowExceeded: false,
+    windowEstimated: true,
     watermark: "normal",
     hasCacheSample: false,
     weightedHitRate: 0,
@@ -503,6 +512,7 @@ export function analyzeTranscriptCache(
       : null;
   const pricingStamp = getPricingCacheStamp(dataDir, env);
   const customPricingKey = getCustomPricingKey(config);
+  const customWindowsKey = getCustomWindowsKey(config);
   const summariesStamp = conversationId ? getSummariesDbStampForEnv(env) : "";
   const annStamp = conversationId ? getAnnotationStampForEnv(conversationId, env) : "";
   const childIds = includeSubagents && conversationId ? listChildConversationIds(conversationId, { env }) : [];
@@ -518,7 +528,7 @@ export function analyzeTranscriptCache(
   }
 
   const analysisKey = fileStamp
-    ? `${transcriptPath}|${fileStamp}|${conversationId}|${includeSubagents ? 1 : 0}|${allowRemoteFetch ? 1 : 0}|${configuredTtl ?? ""}|${pricingStamp}|${customPricingKey}|${summariesStamp}|${annStamp}|${childStampKey}`
+    ? `${transcriptPath}|${fileStamp}|${conversationId}|${includeSubagents ? 1 : 0}|${allowRemoteFetch ? 1 : 0}|${configuredTtl ?? ""}|${pricingStamp}|${customPricingKey}|${customWindowsKey}|${summariesStamp}|${annStamp}|${childStampKey}`
     : "";
   if (analysisKey) {
     const cached = analysisCache.get(analysisKey);
@@ -708,7 +718,7 @@ export function analyzeTranscriptCache(
     }
   }
 
-  const profile = resolveModelProfile(latestModel);
+  const profile = resolveModelProfile(latestModel, { config, env });
   const initialTtl = configuredTtl || profile.defaultTtlSec;
   const matchesTurnPrefix = (cached, targetTotal) =>
     targetTotal >= 4000 &&
@@ -810,7 +820,7 @@ export function analyzeTranscriptCache(
 
   const lastTurn = activeTurns[activeTurns.length - 1] || null;
   const currentContextTokens = lastTurn ? lastTurn.totalInput : 0;
-  const usagePct = profile.windowTokens > 0 ? Math.min(100, Number(((currentContextTokens / profile.windowTokens) * 100).toFixed(1))) : 0;
+  const { usagePct, windowExceeded, windowEstimated } = computeContextUsage(currentContextTokens, profile);
 
   let watermark = "normal";
   if (currentContextTokens >= profile.criticalTokens) watermark = "critical";
@@ -958,6 +968,8 @@ export function analyzeTranscriptCache(
     currentContextTokens,
     peakContextTokens,
     usagePct,
+    windowExceeded,
+    windowEstimated,
     watermark,
     hasCacheSample,
     weightedHitRate,

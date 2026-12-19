@@ -316,8 +316,13 @@
     setTone(dom.ctxBar, st.watermark === "critical" ? "critical" : st.watermark === "warn" ? "warn" : "");
     const wmLabel =
       st.watermark === "critical" ? dict.wmCritical : st.watermark === "warn" ? dict.wmWarn : dict.wmNormal;
-    const winLabel = fmtTok(st.modelProfile?.windowTokens || 200000);
-    dom.ctxSub.textContent = `${Math.round(st.usagePct || 0)}% / ${winLabel} ${wmLabel}`;
+    const winLabel = fmtTok(st.modelProfile?.windowTokens || 512000);
+    const estMark = st.windowEstimated ? "~" : "";
+    const pctVal = Math.round(Number(st.usagePct || 0));
+    const winExceeded = Boolean(st.windowExceeded || Number(st.usagePct || 0) > 100);
+    const pctMark = winExceeded && st.windowEstimated ? "~" : "";
+    const ctxStatus = winExceeded && st.windowEstimated ? dict.wmUncalibrated : wmLabel;
+    dom.ctxSub.textContent = `${pctMark}${pctVal}% / ${estMark}${winLabel} ${ctxStatus}`;
 
     // Cache hit + TTL cell
     const showHit = st.turnCount > 0 && st.hasCacheSample !== false;
@@ -438,7 +443,8 @@
         : dict.islandUnsupported;
 
     if (window.sidecar?.ui?.setTabTitle && !st.empty) {
-      const nextTitle = `Pulse ${Math.round(st.usagePct || 0)}%`;
+      const pctMark = st.windowExceeded && st.windowEstimated ? "~" : "";
+      const nextTitle = `Pulse ${pctMark}${Math.round(st.usagePct || 0)}%`;
       if (nextTitle !== lastTabTitle) {
         lastTabTitle = nextTitle;
         window.sidecar.ui.setTabTitle(nextTitle);

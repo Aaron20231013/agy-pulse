@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
+import { getEffectiveConfig } from "./config.mjs";
 import { isPathInsideDir } from "./fs-utils.mjs";
+import { buildModelCandidates } from "./pricing.mjs";
 import { isSafeConversationId } from "./security.mjs";
 import { isSummariesDbBusyForRoot, resolveAntigravityRoots } from "./summary-meta.mjs";
 
@@ -9,61 +11,135 @@ export const INSPECT_TAIL_BYTES = 384 * 1024;
 export const MAX_FULL_SCAN_BYTES = 64 * 1024 * 1024;
 export const STREAM_CHUNK_BYTES = 256 * 1024;
 
-export function resolveModelProfile(modelName = "") {
-  const m = String(modelName || "").trim().toLowerCase();
-  if (!m) {
+const DEFAULT_WINDOW_TOKENS = 512000;
+const DEFAULT_WARN_TOKENS = 256000;
+const DEFAULT_CRITICAL_TOKENS = 409600;
+const DEFAULT_TTL_SEC = 900;
+
+function parseModelWindowOverride(raw) {
+  if (typeof raw === "number" || typeof raw === "string") {
+    const win = Number(raw);
+    if (!Number.isFinite(win) || win <= 0) return null;
+    const windowTokens = Math.floor(win);
     return {
-      model: "unknown",
-      windowTokens: 200000,
-      warnTokens: 120000,
-      criticalTokens: 160000,
-      defaultTtlSec: 900
+      windowTokens,
+      warnTokens: Math.round(windowTokens * 0.6),
+      criticalTokens: Math.round(windowTokens * 0.8),
+      defaultTtlSec: DEFAULT_TTL_SEC
     };
   }
-  if (/gemini-4|neon|argon|carbon|hydrogen/.test(m)) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const win = Number(raw.windowTokens ?? raw.window);
+  if (!Number.isFinite(win) || win <= 0) return null;
+  const windowTokens = Math.floor(win);
+  const warnRaw = Number(raw.warnTokens ?? raw.warn);
+  const critRaw = Number(raw.criticalTokens ?? raw.critical);
+  const ttlRaw = Number(raw.defaultTtlSec ?? raw.ttlSec);
+  const warnTokens =
+    Number.isFinite(warnRaw) && warnRaw > 0 && warnRaw <= windowTokens
+      ? Math.floor(warnRaw)
+      : Math.round(windowTokens * 0.6);
+  const criticalTokens =
+    Number.isFinite(critRaw) && critRaw > 0 && critRaw <= windowTokens
+      ? Math.floor(critRaw)
+      : Math.round(windowTokens * 0.8);
+  const defaultTtlSec =
+    Number.isFinite(ttlRaw) && ttlRaw >= 30
+      ? Math.floor(ttlRaw)
+      : DEFAULT_TTL_SEC;
+  return {
+    windowTokens,
+    warnTokens: Math.min(warnTokens, criticalTokens),
+    criticalTokens,
+    defaultTtlSec
+  };
+}
+
+function lookupModelWindowOverride(modelName, modelWindows) {
+  if (!modelWindows || typeof modelWindows !== "object" || Array.isArray(modelWindows)) return null;
+  const keys = Object.keys(modelWindows);
+  if (keys.length === 0) return null;
+  const normalized = {};
+  for (const k of keys) {
+    normalized[String(k || "").trim().toLowerCase()] = modelWindows[k];
+  }
+  for (const cand of buildModelCandidates(modelName)) {
+    if (Object.prototype.hasOwnProperty.call(normalized, cand)) {
+      const parsed = parseModelWindowOverride(normalized[cand]);
+      if (parsed) return parsed;
+    }
+  }
+  return null;
+}
+
+export function resolveModelProfile(modelName = "", { config = null, env = process.env } = {}) {
+  const effectiveCfg = config !== null ? config : getEffectiveConfig(env);
+  const rawName = String(modelName || "").trim();
+  const m = rawName.toLowerCase();
+  if (!m || m === "unknown" || m === "waiting") {
     return {
-      model: modelName,
-      windowTokens: 512000,
-      warnTokens: 256000,
-      criticalTokens: 409600,
-      defaultTtlSec: 900
+      model: rawName || "unknown",
+      windowTokens: DEFAULT_WINDOW_TOKENS,
+      warnTokens: DEFAULT_WARN_TOKENS,
+      criticalTokens: DEFAULT_CRITICAL_TOKENS,
+      defaultTtlSec: DEFAULT_TTL_SEC,
+      source: "fallback",
+      estimated: true
     };
   }
-  if (/gpt-5/.test(m)) {
+  const override = lookupModelWindowOverride(rawName, effectiveCfg?.modelWindows);
+  if (override) {
     return {
-      model: modelName,
-      windowTokens: 400000,
-      warnTokens: 240000,
-      criticalTokens: 320000,
-      defaultTtlSec: 900
-    };
-  }
-  if (/gemini-2\.5|gemini-3/.test(m)) {
-    return {
-      model: modelName,
-      windowTokens: 1000000,
-      warnTokens: 250000,
-      criticalTokens: 500000,
-      defaultTtlSec: 900
+      model: rawName,
+      ...override,
+      source: "config",
+      estimated: false
     };
   }
   if (/claude/.test(m)) {
     const is1m = /1m/.test(m);
     const win = is1m ? 1000000 : 200000;
     return {
-      model: modelName,
+      model: rawName,
       windowTokens: win,
       warnTokens: Math.round(win * 0.6),
       criticalTokens: Math.round(win * 0.8),
-      defaultTtlSec: 900
+      defaultTtlSec: DEFAULT_TTL_SEC,
+      source: "builtin",
+      estimated: false
+    };
+  }
+  if (/gemini-4|neon|argon|carbon|hydrogen|helium/.test(m)) {
+    return {
+      model: rawName,
+      windowTokens: DEFAULT_WINDOW_TOKENS,
+      warnTokens: DEFAULT_WARN_TOKENS,
+      criticalTokens: DEFAULT_CRITICAL_TOKENS,
+      defaultTtlSec: DEFAULT_TTL_SEC,
+      source: "builtin",
+      estimated: false
     };
   }
   return {
-    model: modelName,
-    windowTokens: 200000,
-    warnTokens: 120000,
-    criticalTokens: 160000,
-    defaultTtlSec: 900
+    model: rawName,
+    windowTokens: DEFAULT_WINDOW_TOKENS,
+    warnTokens: DEFAULT_WARN_TOKENS,
+    criticalTokens: DEFAULT_CRITICAL_TOKENS,
+    defaultTtlSec: DEFAULT_TTL_SEC,
+    source: "fallback",
+    estimated: true
+  };
+}
+
+export function computeContextUsage(contextTokens, profile) {
+  const tokens = Math.max(0, Number(contextTokens || 0));
+  const win = Number(profile?.windowTokens || 0);
+  const windowExceeded = win > 0 && tokens > win;
+  const rawPct = win > 0 ? Number(((tokens / win) * 100).toFixed(1)) : 0;
+  return {
+    usagePct: windowExceeded ? rawPct : Math.min(100, rawPct),
+    windowExceeded,
+    windowEstimated: Boolean(profile?.estimated)
   };
 }
 

@@ -26,6 +26,8 @@ export const BUILTIN_PRICING = Object.freeze({
   "gemini-4-argon": Object.freeze({ in: 4.0, out: 20.0, cacheRead: 0.2 }),
   "gemini-4-carbon": Object.freeze({ in: 4.0, out: 20.0, cacheRead: 0.2 }),
   "gemini-4-hydrogen": Object.freeze({ in: 1.5, out: 7.5, cacheRead: 0.075 }),
+  "gemini-helium": Object.freeze({ in: 1.5, out: 7.5, cacheRead: 0.075 }),
+  "gemini-4-helium-eap": Object.freeze({ in: 1.5, out: 7.5, cacheRead: 0.075 }),
   "gemini-4-live": Object.freeze({ in: 0.75, out: 4.5, cacheRead: 0.075 }),
 
   // Google Gemini 3.x
@@ -445,7 +447,7 @@ function resolveFamilyFallback(rawModel = "") {
   if (/haiku/.test(m)) return { in: 1.0, out: 5.0, cacheRead: 0.1 };
   if (/claude|sonnet/.test(m)) return { in: 3.0, out: 15.0, cacheRead: 0.3 };
   if (/flash-lite/.test(m)) return { in: 0.25, out: 1.5, cacheRead: 0.025 };
-  if (/flash|hydrogen/.test(m)) return { in: 1.0, out: 5.0, cacheRead: 0.1 };
+  if (/flash|hydrogen|helium/.test(m)) return { in: 1.0, out: 5.0, cacheRead: 0.1 };
   if (/argon|carbon/.test(m)) return { in: 4.0, out: 20.0, cacheRead: 0.2 };
   if (/gemini-4|neon/.test(m)) return { in: 3.0, out: 15.0, cacheRead: 0.15 };
   if (/gemini/.test(m)) return { in: 2.0, out: 12.0, cacheRead: 0.2 };

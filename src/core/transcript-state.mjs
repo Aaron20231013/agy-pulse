@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createLruCache } from "./fs-utils.mjs";
 import {
+  computeContextUsage,
   decodeArgPath,
   extractTokenCounts,
   getTranscriptPathForConv,
@@ -172,7 +173,7 @@ export function inspectTranscriptReadState(transcriptPath, { maxBytes = INSPECT_
   };
 }
 
-export function summarizeConversationBrief(convItem, { env = process.env } = {}) {
+export function summarizeConversationBrief(convItem, { env = process.env, config = null } = {}) {
   const tPath = convItem?.transcriptPath || getTranscriptPathForConv(convItem?.conversationId || "", env);
   let fileStat = null;
   if (tPath) {
@@ -187,6 +188,8 @@ export function summarizeConversationBrief(convItem, { env = process.env } = {})
       workspaceName: convItem?.workspaceName || "",
       currentContextTokens: 0,
       usagePct: 0,
+      windowExceeded: false,
+      windowEstimated: false,
       lastUserInputAtMs: Number(convItem?.lastUserInputAtMs || 0),
       status: convItem?.status || ""
     };
@@ -195,18 +198,15 @@ export function summarizeConversationBrief(convItem, { env = process.env } = {})
   let brief = briefCache.get(cacheKey);
   if (!brief) {
     const st = inspectTranscriptReadState(tPath, { maxBytes: 96 * 1024 });
-    const profile = resolveModelProfile(st.lastModel);
-    const usagePct =
-      profile.windowTokens > 0
-        ? Math.min(100, Number(((st.latestContextTokens / profile.windowTokens) * 100).toFixed(1)))
-        : 0;
     brief = {
       currentContextTokens: st.latestContextTokens,
-      usagePct,
+      lastModel: st.lastModel,
       latestUserInputAtMs: Number(st.latestUserInputAtMs || 0)
     };
     briefCache.set(cacheKey, brief);
   }
+  const profile = resolveModelProfile(brief.lastModel, { config, env });
+  const { usagePct, windowExceeded, windowEstimated } = computeContextUsage(brief.currentContextTokens, profile);
   return {
     conversationId: convItem?.conversationId || "",
     title: convItem?.title || "",
@@ -214,7 +214,9 @@ export function summarizeConversationBrief(convItem, { env = process.env } = {})
     isFork: Boolean(convItem?.isFork || convItem?.forkedFromConversationId),
     forkedFromConversationId: convItem?.forkedFromConversationId || "",
     currentContextTokens: brief.currentContextTokens,
-    usagePct: brief.usagePct,
+    usagePct,
+    windowExceeded,
+    windowEstimated,
     lastUserInputAtMs: Math.max(Number(convItem?.lastUserInputAtMs || 0), brief.latestUserInputAtMs),
     status: convItem?.status || ""
   };

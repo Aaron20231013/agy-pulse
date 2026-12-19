@@ -37,6 +37,7 @@ export const CONFIG_DEFAULTS = Object.freeze({
   pricingAutoFetch: true,
   pricingUrl: "",
   modelPricing: Object.freeze({}),
+  modelWindows: Object.freeze({}),
   diagLog: true,
   diagLogMaxBytes: 2 * 1024 * 1024,
   exemptExtensions: Object.freeze([]),
@@ -187,7 +188,8 @@ export function getEffectiveConfig(env = process.env) {
     ...CONFIG_DEFAULTS,
     exemptExtensions: [],
     exemptPaths: [],
-    modelPricing: {}
+    modelPricing: {},
+    modelWindows: {}
   };
 
   for (const [key, spec] of Object.entries(FIELD_SPECS)) {
@@ -212,6 +214,10 @@ export function getEffectiveConfig(env = process.env) {
 
   if (fileData.modelPricing && typeof fileData.modelPricing === "object" && !Array.isArray(fileData.modelPricing)) {
     cfg.modelPricing = { ...fileData.modelPricing };
+  }
+
+  if (fileData.modelWindows && typeof fileData.modelWindows === "object" && !Array.isArray(fileData.modelWindows)) {
+    cfg.modelWindows = { ...fileData.modelWindows };
   }
 
   return cfg;

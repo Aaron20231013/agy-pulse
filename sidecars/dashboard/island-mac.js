@@ -881,7 +881,8 @@ function layoutSessionChips(st, pal) {
       var shortId = String(s.conversationId || "").slice(0, 4);
       if (shortId) label = label + " #" + shortId;
     }
-    var pctStr = Math.round(s.usagePct || 0) + "%";
+    var pctPrefix = s.windowExceeded && s.windowEstimated ? "~" : "";
+    var pctStr = pctPrefix + Math.round(s.usagePct || 0) + "%";
     var x = 12 + j * (chipW + gap);
     var y = 70;
     chip.box.setFrame($.NSMakeRect(x, y, chipW, 22));
@@ -944,7 +945,8 @@ function applyStatus(st) {
 
   var ctxText = fmtTok(st.currentContextTokens);
   var pctVal = Math.round(Number(st.usagePct || 0));
-  var pctText = pctVal + "%";
+  var pctPrefix = st.windowExceeded && st.windowEstimated ? "~" : "";
+  var pctText = pctPrefix + pctVal + "%";
   var hitText = Number(st.turnCount || 0) > 0 && hasSample ? Math.round(weightedHit * 100) + "%" : "--";
   var ttlText = Number(st.turnCount || 0) > 0 ? fmtSec(st.ttlRemainingSec) : d.idle;
   var isForkTitle = Boolean(st.forkedFromConversationId);
@@ -989,7 +991,7 @@ function applyStatus(st) {
         : "jade";
 
   var sessKey = visibleSessions.map(function (s) {
-    return (s.conversationId || "") + ":" + Math.round(s.usagePct || 0) + ":" + (s.workspaceName || "") + ":" + (s.title || "") + ":" + (s.isFork ? 1 : 0);
+    return (s.conversationId || "") + ":" + Math.round(s.usagePct || 0) + ":" + (s.windowExceeded && s.windowEstimated ? 1 : 0) + ":" + (s.workspaceName || "") + ":" + (s.title || "") + ":" + (s.isFork ? 1 : 0);
   }).join("|");
   var baseRenderKey = [
     activeTheme, LOCALE, st.conversationId || "", st.watermark || "", st.ttlStatus || "",
@@ -1204,9 +1206,10 @@ function buildContextMenu() {
         var cidShort = String(s.conversationId || "").slice(0, 6);
         if (cidShort) label = label + " [" + cidShort + "]";
       }
+      var itemPctPrefix = s.windowExceeded && s.windowEstimated ? "~" : "";
       addMenuItem(
         menu,
-        label + " (" + Math.round(s.usagePct || 0) + "%)",
+        label + " (" + itemPctPrefix + Math.round(s.usagePct || 0) + "%)",
         { action: "selectConversation", conversationId: s.conversationId },
         isCur
       );

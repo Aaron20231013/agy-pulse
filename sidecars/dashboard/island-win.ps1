@@ -453,7 +453,8 @@ function Apply-Status($st) {
 
   $ctxText = Format-Tok ([double]$st.currentContextTokens)
   $pct = [math]::Round([double]$st.usagePct)
-  $pctText = "$pct%"
+  $pctPrefix = if ([bool]$st.windowExceeded -and [bool]$st.windowEstimated) { "~" } else { "" }
+  $pctText = "$pctPrefix$pct%"
   $hasSample = if ($null -ne $st.hasCacheSample) { [bool]$st.hasCacheSample } else { [int]$st.turnCount -gt 0 }
   $hitPct = [math]::Round([double]$st.weightedHitRate * 100)
   $hitText = if ([int]$st.turnCount -gt 0 -and $hasSample) { "$hitPct%" } else { "--" }
@@ -481,7 +482,7 @@ function Apply-Status($st) {
 
   $sessList = if ($st.recentSessions -and $st.recentSessions.Count -ge 2) { @($st.recentSessions | Select-Object -First 3) } else { @() }
   $sigParts = @($zh, [string]$st.conversationId)
-  foreach ($rs in $sessList) { $sigParts += "$([string]$rs.conversationId):$([math]::Round([double]$rs.usagePct)):$([string]$rs.title):$([string]$rs.workspaceName):$(if ($rs.isFork) { 1 } else { 0 })" }
+  foreach ($rs in $sessList) { $sigParts += "$([string]$rs.conversationId):$([math]::Round([double]$rs.usagePct)):$(if ([bool]$rs.windowExceeded -and [bool]$rs.windowEstimated) { 1 } else { 0 }):$([string]$rs.title):$([string]$rs.workspaceName):$(if ($rs.isFork) { 1 } else { 0 })" }
   $sig = $sigParts -join "|"
 
   $renderKey = (@(
@@ -536,7 +537,8 @@ function Apply-Status($st) {
             $rShort = if ($rCid.Length -ge 6) { $rCid.Substring(0, 6) } else { $rCid }
             if ($rShort) { $rLabel = "$rLabel [$rShort]" }
           }
-          $subItem.Header = Escape-MenuHeader "$(if ($isCur) { '✓ ' } else { '' })$rLabel ($([math]::Round([double]$rs.usagePct))%)"
+          $rPctPrefix = if ([bool]$rs.windowExceeded -and [bool]$rs.windowEstimated) { "~" } else { "" }
+          $subItem.Header = Escape-MenuHeader "$(if ($isCur) { '✓ ' } else { '' })$rLabel ($rPctPrefix$([math]::Round([double]$rs.usagePct))%)"
           $subItem.Tag = [string]$rs.conversationId
           $subItem.Add_Click({
             param($sender, $e)
@@ -637,7 +639,8 @@ function Apply-Status($st) {
       }
       $fTitle = if ($rs.title) { if ([bool]$rs.isFork) { "[fork] $($rs.title)" } else { [string]$rs.title } } else { "" }
       $fullName = if ($rs.workspaceName -and $fTitle) { "$($rs.workspaceName) / $fTitle" } elseif ($fTitle) { $fTitle } elseif ($rs.workspaceName) { if ([bool]$rs.isFork) { "$($rs.workspaceName) / [fork]" } else { [string]$rs.workspaceName } } else { $cid }
-      $cPctStr = "$([math]::Round([double]$rs.usagePct))%"
+      $cPctPrefix = if ([bool]$rs.windowExceeded -and [bool]$rs.windowEstimated) { "~" } else { "" }
+      $cPctStr = "$cPctPrefix$([math]::Round([double]$rs.usagePct))%"
       $chip.Border.Tag = $cid
       $chip.Border.ToolTip = "$fullName ($cPctStr)"
       $chip.Border.Visibility = "Visible"

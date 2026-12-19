@@ -11,8 +11,10 @@ import {
   computeTranscriptCost,
   createEmptyAnalysis,
   inspectTranscriptReadState,
+  resolveModelProfile,
   summarizeConversationBrief
 } from "../src/core/cache-analyzer.mjs";
+import { computeContextUsage } from "../src/core/transcript-io.mjs";
 import { buildStatsReport } from "../src/cli/report.mjs";
 import { getDatabaseSync } from "../src/core/state-db.mjs";
 import { listRecentMainConversations } from "../src/core/summary-meta.mjs";
@@ -701,6 +703,122 @@ test("hybrid pricing: builtin zero-network, remote cache, SSRF IPv4/IPv6 guard, 
     assert.equal(afterLock.turnCount, 1);
   } finally {
     await new Promise((r) => mockServer.close(() => r()));
+    sb.cleanup();
+  }
+});
+
+test("resolveModelProfile defaults unknown/legacy models to 512k, supports helium & modelWindows overrides, and exposes overflow without clamping", () => {
+  const sb = makeSandbox("agy-model-win-");
+  try {
+    // Empty analysis default matches 512k
+    const empty = createEmptyAnalysis();
+    assert.equal(empty.modelProfile.windowTokens, 512000);
+    assert.equal(empty.windowEstimated, true);
+    assert.equal(empty.windowExceeded, false);
+
+    // Built-in Gemini Helium window & pricing
+    const helium = resolveModelProfile("gemini-helium-xhigh", { config: {} });
+    assert.equal(helium.windowTokens, 512000);
+    assert.equal(helium.source, "builtin");
+    assert.equal(helium.estimated, false);
+    const heliumPrice = resolveModelPricing("gemini-helium-xhigh", { dataDir: sb.dataDir, env: sb.env });
+    assert.equal(heliumPrice.source, "builtin");
+    assert.equal(heliumPrice.pricing.in, 1.5);
+    assert.equal(heliumPrice.pricing.out, 7.5);
+    assert.equal(heliumPrice.pricing.cacheRead, 0.075);
+
+    // Claude retains 200k / 1m rules
+    const claude = resolveModelProfile("claude-sonnet-5-5-high", { config: {} });
+    assert.equal(claude.windowTokens, 200000);
+    assert.equal(claude.source, "builtin");
+    assert.equal(claude.estimated, false);
+    const claude1m = resolveModelProfile("claude-opus-5-5-1m", { config: {} });
+    assert.equal(claude1m.windowTokens, 1000000);
+
+    // Future codenames & removed legacy branches fall back to estimated 512k
+    for (const model of ["gemini-lithium-high", "gemini-2.5-pro", "gemini-3.8-flash", "gpt-5", "mystery-model", ""]) {
+      const p = resolveModelProfile(model, { config: {} });
+      assert.equal(p.windowTokens, 512000, `expected 512k fallback for ${model || "<empty>"}`);
+      assert.equal(p.source, "fallback", `expected fallback source for ${model || "<empty>"}`);
+      assert.equal(p.estimated, true, `expected estimated=true for ${model || "<empty>"}`);
+    }
+
+    // Config override accepts numeric shorthand & detailed object via candidate normalization
+    const numOverride = resolveModelProfile("gemini-helium-xhigh", {
+      config: { modelWindows: { "gemini-helium": 1000000 } }
+    });
+    assert.equal(numOverride.windowTokens, 1000000);
+    assert.equal(numOverride.warnTokens, 600000);
+    assert.equal(numOverride.criticalTokens, 800000);
+    assert.equal(numOverride.source, "config");
+    assert.equal(numOverride.estimated, false);
+
+    const objOverride = resolveModelProfile("gemini-lithium-xhigh", {
+      config: {
+        modelWindows: {
+          "gemini-lithium": { windowTokens: 256000, warnTokens: 150000, criticalTokens: 200000, defaultTtlSec: 600 }
+        }
+      }
+    });
+    assert.equal(objOverride.windowTokens, 256000);
+    assert.equal(objOverride.warnTokens, 150000);
+    assert.equal(objOverride.criticalTokens, 200000);
+    assert.equal(objOverride.defaultTtlSec, 600);
+    assert.equal(objOverride.source, "config");
+
+    // Overflow on estimated fallback must NOT clamp usagePct to 100
+    const overflowUsage = computeContextUsage(600000, resolveModelProfile("gemini-lithium-high", { config: {} }));
+    assert.equal(overflowUsage.windowExceeded, true);
+    assert.equal(overflowUsage.windowEstimated, true);
+    assert.equal(overflowUsage.usagePct, 117.2);
+
+    // analyzeTranscriptCache & summarizeConversationBrief honor config.modelWindows & invalidate cache
+    const base = Date.now() - 30_000;
+    const tPath = writeFakeTranscript(sb.agyDir, "conv-helium", [
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: new Date(base).toISOString(),
+        model: "gemini-lithium-xhigh",
+        input_tokens: 600000,
+        cache_read_tokens: 0,
+        output_tokens: 500
+      }
+    ]);
+    const fallbackAnalysis = analyzeTranscriptCache(tPath, { conversationId: "conv-helium", dataDir: sb.dataDir, env: sb.env });
+    assert.equal(fallbackAnalysis.modelProfile.windowTokens, 512000);
+    assert.equal(fallbackAnalysis.windowExceeded, true);
+    assert.equal(fallbackAnalysis.windowEstimated, true);
+    assert.equal(fallbackAnalysis.usagePct, 117.2);
+
+    const overrideCfg = { modelWindows: { "gemini-lithium": 1000000 } };
+    const overrideAnalysis = analyzeTranscriptCache(tPath, {
+      conversationId: "conv-helium",
+      dataDir: sb.dataDir,
+      env: sb.env,
+      config: overrideCfg
+    });
+    assert.equal(overrideAnalysis.modelProfile.windowTokens, 1000000);
+    assert.equal(overrideAnalysis.windowExceeded, false);
+    assert.equal(overrideAnalysis.windowEstimated, false);
+    assert.equal(overrideAnalysis.usagePct, 60);
+
+    const briefFallback = summarizeConversationBrief(
+      { conversationId: "conv-helium", transcriptPath: tPath },
+      { env: sb.env, config: {} }
+    );
+    assert.equal(briefFallback.usagePct, 117.2);
+    assert.equal(briefFallback.windowExceeded, true);
+    assert.equal(briefFallback.windowEstimated, true);
+    const briefOverride = summarizeConversationBrief(
+      { conversationId: "conv-helium", transcriptPath: tPath },
+      { env: sb.env, config: overrideCfg }
+    );
+    assert.equal(briefOverride.usagePct, 60);
+    assert.equal(briefOverride.windowExceeded, false);
+    assert.equal(briefOverride.windowEstimated, false);
+  } finally {
     sb.cleanup();
   }
 });

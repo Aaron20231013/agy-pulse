@@ -125,7 +125,7 @@ export function createDashboardController({ dataDir = null, env = process.env, i
     };
 
     const recentSessions = includeRecent
-      ? recentMain.slice(0, 4).map((item) => summarizeConversationBrief(item, { env: effectiveEnv }))
+      ? recentMain.slice(0, 4).map((item) => summarizeConversationBrief(item, { env: effectiveEnv, config: cfg }))
       : [];
 
     if (!found) {
