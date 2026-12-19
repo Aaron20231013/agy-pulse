@@ -258,7 +258,27 @@ test("hooks: session-start, dedup, failed-edit unlock, diff-read redaction, pagi
     assert.match(imgDeny.hookSpecificOutput.permissionDecisionReason, /"inherit"/);
     const imgLog = readDiagLogs(sb.dataDir).find((l) => l.event === "pre_tool_action" && l.kind === "image_guard");
     assert.ok(imgLog, "expected image_guard log entry");
+    assert.equal(imgLog.level, "info", "image_guard normal guardrail hit should log at info level");
     assert.equal(imgLog.contextTokens, 165000);
+
+    // Ephemeral/.system_generated and out-of-workspace SKILL.md reads must skip file_snapshots storage
+    const sysGenDir = path.join(sb.agyDir, "brain", "conv-snap-skip", ".system_generated", "steps", "1");
+    fs.mkdirSync(sysGenDir, { recursive: true });
+    const sysGenOut = path.join(sysGenDir, "output.txt");
+    fs.writeFileSync(sysGenOut, "output line\n".repeat(450), "utf8");
+    const extSkillDir = path.join(sb.root, "external-skills", "demo");
+    fs.mkdirSync(extSkillDir, { recursive: true });
+    const extSkillPath = path.join(extSkillDir, "SKILL.md");
+    fs.writeFileSync(extSkillPath, "# Skill doc\n" + "rule line\n".repeat(450), "utf8");
+    writeFakeTranscript(sb.agyDir, "conv-snap-skip", [
+      { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date().toISOString(), content: "read docs" }
+    ]);
+    runHookScript("src/hooks/pre-tool-use.mjs", { conversation_id: "conv-snap-skip", cwd: sb.workDir, tool_name: "read_file", tool_input: { Path: sysGenOut } }, sb.env);
+    runHookScript("src/hooks/pre-tool-use.mjs", { conversation_id: "conv-snap-skip", cwd: sb.workDir, tool_name: "read_file", tool_input: { Path: extSkillPath } }, sb.env);
+    withStore(sb.dataDir, (st) => {
+      assert.equal(st.getSnapshot("conv-snap-skip", sysGenOut), null, ".system_generated output must not be snapshotted");
+      assert.equal(st.getSnapshot("conv-snap-skip", extSkillPath), null, "out-of-workspace SKILL.md must not be snapshotted");
+    });
 
     writeFakeTranscript(sb.agyDir, "conv-img-sub", [
       { step_index: 1, source: "SYSTEM", type: "SYSTEM_MESSAGE", created_at: new Date().toISOString(), content: "[Message] sender=conv-img-main recipient=conv-img-sub inspect preview" },
@@ -405,6 +425,54 @@ test("hooks: multi-session anti-hijack, subagent recovery, idle wake-up guard, a
     withStore(sb.dataDir, (st) => {
       assert.ok(st.getSnapshot("conv-real-main", namedFailed), "filename 'failed.test.mjs' and verify '0 failed' must not clear snapshot");
     });
+
+    // post-tool-use: apply_edits where edit succeeded and only verify failed (isError: true) must NOT clear snapshot
+    runHookScript(
+      "src/hooks/post-tool-use.mjs",
+      {
+        conversation_id: "conv-real-main",
+        cwd: sb.workDir,
+        tool_name: "apply_edits",
+        tool_input: { edits: [{ path: namedFailed }] },
+        tool_response: {
+          isError: true,
+          content: [{ type: "text", text: "edit failed.test.mjs (1 change)\n\n--- Verify ---\n### [FAIL(1)] verify\n1 failed" }]
+        }
+      },
+      sb.env
+    );
+    withStore(sb.dataDir, (st) => {
+      assert.ok(st.getSnapshot("conv-real-main", namedFailed), "verify-only failure with isError:true must keep snapshot for diff_read");
+    });
+
+    // post-tool-use: bestEffort partial skip + verify failure must NOT be treated as verify-only failure
+    const skippedFile = path.join(sb.workDir, "skipped-edit.mjs");
+    fs.writeFileSync(skippedFile, "export const s = 1;\n", "utf8");
+    withStore(sb.dataDir, (st) => {
+      st.upsertSnapshot({ sessionId: "conv-real-main", absPath: skippedFile, mtimeMs: 1, fileSize: 50, sha256: "s1", content: "old\n", fullReadSeq: 1 });
+    });
+    runHookScript(
+      "src/hooks/post-tool-use.mjs",
+      {
+        conversation_id: "conv-real-main",
+        cwd: sb.workDir,
+        tool_name: "apply_edits",
+        tool_input: { edits: [{ path: namedFailed }, { path: skippedFile }] },
+        tool_response: {
+          isError: true,
+          content: [{ type: "text", text: "edit failed.test.mjs (1 change)\nSkipped (1): skipped-edit.mjs: hunk[0] target missing\n\n--- Verify ---\n### [FAIL(1)] verify" }]
+        }
+      },
+      sb.env
+    );
+    withStore(sb.dataDir, (st) => {
+      assert.equal(st.getSnapshot("conv-real-main", skippedFile), null, "bestEffort Skipped(N) must unlock and clear snapshot");
+    });
+
+    // hooks.json PostToolUse matcher delegates apply_edits cache sync solely to MCP server (no duplicate hook spawn)
+    const hooksManifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "hooks.json"), "utf8"));
+    const postMatcher = hooksManifest["agy-pulse-lifecycle"].PostToolUse[0].matcher;
+    assert.doesNotMatch(postMatcher, /apply_edits/);
 
     // Empty transcript at SessionStart must NOT poison conv_role cache as main; once SYSTEM_SDK + subagent
     // message flush, PreInvocation must detect subagent and suppress duplicate skip logs on invocationNum > 0.

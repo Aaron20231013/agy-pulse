@@ -4,6 +4,9 @@ import { findTranscriptForConversation } from "../../src/core/transcript-io.mjs"
 import { parseBoolFlag } from "./http-security.mjs";
 
 const SIGNAL_HYSTERESIS_MS = 1500;
+const VIEW_HYSTERESIS_MS = 2500;
+const VIEW_AFTER_USER_HYSTERESIS_MS = 3500;
+const MANUAL_BASE_VIEW_MAX_STALE_MS = 120000;
 
 export function createSessionSelector({ store, env = process.env, dataDir = "" }) {
   let lastIslandConvId = "";
@@ -153,7 +156,17 @@ export function createSessionSelector({ store, env = process.env, dataDir = "" }
         kind: "summary_user"
       });
     }
+    // Once the user visits or messages any tab other than baseViewConv after clicking an island chip,
+    // a subsequent view timestamp on baseViewConv is a genuine switch back rather than a same-tab heartbeat.
+    const otherTabViewedAfterManual =
+      Boolean(manual.convId && manual.atMs > 0 && manual.baseViewConv) &&
+      recentMain.some(
+        (item) =>
+          item.conversationId !== manual.baseViewConv &&
+          (item.lastUserViewAtMs > manual.atMs || item.lastUserInputAtMs > manual.atMs)
+      );
     const isSameTabManualHeartbeatFor = (item) =>
+      !otherTabViewedAfterManual &&
       Boolean(manual.convId && manual.atMs > 0 && manual.baseViewConv) &&
       item.conversationId === manual.baseViewConv &&
       item.conversationId !== manual.convId &&
@@ -203,8 +216,18 @@ export function createSessionSelector({ store, env = process.env, dataDir = "" }
       // always switch immediately.
       if (lastIslandConvId && chosen.hit.conversationId !== lastIslandConvId && chosen.cand.kind !== "manual") {
         const curEntry = validCandidates.find((entry) => entry.hit.conversationId === lastIslandConvId);
-        if (curEntry && chosen.cand.tsMs - curEntry.cand.tsMs <= SIGNAL_HYSTERESIS_MS) {
-          chosen = curEntry;
+        if (curEntry) {
+          let hysteresisMs = SIGNAL_HYSTERESIS_MS;
+          if (chosen.cand.kind === "view") {
+            if (curEntry.cand.kind === "hook_user" || curEntry.cand.kind === "summary_user") {
+              hysteresisMs = VIEW_AFTER_USER_HYSTERESIS_MS;
+            } else if (curEntry.cand.kind === "view") {
+              hysteresisMs = VIEW_HYSTERESIS_MS;
+            }
+          }
+          if (chosen.cand.tsMs - curEntry.cand.tsMs <= hysteresisMs) {
+            chosen = curEntry;
+          }
         }
       }
       // Once a genuinely newer non-manual signal supersedes a manual selection, clear the
@@ -253,7 +276,8 @@ export function createSessionSelector({ store, env = process.env, dataDir = "" }
       return "";
     }
     const recentMain = listRecentMainConversations({ limit: 5, env, dataDir });
-    let maxTs = Date.now();
+    const nowMs = Date.now();
+    let maxTs = nowMs;
     const pinned = getPinnedPanelState();
     if (pinned.signalAtMs >= maxTs) maxTs = pinned.signalAtMs + 1;
     const hookUserMs = Number(store.getMeta("last_active_user_at_ms", 0) || 0);
@@ -273,7 +297,15 @@ export function createSessionSelector({ store, env = process.env, dataDir = "" }
         }
       }
     }
-    setManualSelectionState(cleanId, maxTs, newestView?.conversationId || "");
+    // Only treat newestView as the active same-tab heartbeat origin when it differs from the chosen
+    // conversation and was actually viewed recently (prevents stale parent view locking a fresh fork).
+    const baseViewConv =
+      newestView &&
+      newestView.conversationId !== cleanId &&
+      nowMs - newestView.lastUserViewAtMs <= MANUAL_BASE_VIEW_MAX_STALE_MS
+        ? newestView.conversationId
+        : "";
+    setManualSelectionState(cleanId, maxTs, baseViewConv);
     return cleanId;
   }
 

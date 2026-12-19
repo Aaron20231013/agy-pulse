@@ -454,10 +454,13 @@ function Apply-Status($st) {
   $ctxText = Format-Tok ([double]$st.currentContextTokens)
   $pct = [math]::Round([double]$st.usagePct)
   $pctText = "$pct%"
+  $hasSample = if ($null -ne $st.hasCacheSample) { [bool]$st.hasCacheSample } else { [int]$st.turnCount -gt 0 }
   $hitPct = [math]::Round([double]$st.weightedHitRate * 100)
-  $hitText = if ([int]$st.turnCount -gt 0) { "$hitPct%" } else { "--" }
+  $hitText = if ([int]$st.turnCount -gt 0 -and $hasSample) { "$hitPct%" } else { "--" }
   $ttlText = if ([int]$st.turnCount -le 0) { if ($zh) { "待机" } else { "Idle" } } else { Format-Sec ([int]$st.ttlRemainingSec) }
-  $titleText = if ($st.workspaceName -and $st.title) { "$($st.workspaceName) / $($st.title)" } elseif ($st.title) { [string]$st.title } elseif ($st.workspaceName) { [string]$st.workspaceName } else { "agy-pulse" }
+  $isForkTitle = [bool]$st.forkedFromConversationId
+  $taggedTitle = if ($st.title) { if ($isForkTitle) { "[fork] $($st.title)" } else { [string]$st.title } } else { "" }
+  $titleText = if ($st.workspaceName -and $taggedTitle) { "$($st.workspaceName) / $taggedTitle" } elseif ($taggedTitle) { $taggedTitle } elseif ($st.workspaceName) { if ($isForkTitle) { "$($st.workspaceName) / [fork]" } else { [string]$st.workspaceName } } else { "agy-pulse" }
   $spentUsd = if ($st.cost) { [double]$st.cost.spentUsd } else { 0.0 }
   $savedUsd = if ($st.cost) { [double]$st.cost.savedTotalUsd } else { 0.0 }
   $costText = "≈ $(Format-Usd $spentUsd)"
@@ -471,7 +474,6 @@ function Apply-Status($st) {
   $savedText = if ($zh) { "省 $savedRaw" } else { "Saved $savedRaw" }
 
   $isCold = ([int]$st.turnCount -le 0) -or ($st.ttlStatus -eq "expired") -or ($st.ttlStatus -eq "cold")
-  $hasSample = if ($null -ne $st.hasCacheSample) { [bool]$st.hasCacheSample } else { [int]$st.turnCount -gt 0 }
   $effHit = [math]::Max([double]$st.weightedHitRate, [double]$st.weightedPrefixReuseRate)
   $hitToneKey = if ($st.hitTone) { [string]$st.hitTone } elseif ([int]$st.turnCount -le 0 -or -not $hasSample -or $effHit -lt 0.7) { "muted" } elseif ($effHit -lt 0.85) { "amber" } else { "jade" }
   $rawDotTone = if ($null -ne $st.dotTone) { [string]$st.dotTone } elseif ($st.watermark -eq "critical") { "critical" } elseif ($st.watermark -eq "warn" -or $st.ttlStatus -eq "expiring") { "warn" } elseif ($isCold) { "muted" } else { "" }
@@ -479,7 +481,7 @@ function Apply-Status($st) {
 
   $sessList = if ($st.recentSessions -and $st.recentSessions.Count -ge 2) { @($st.recentSessions | Select-Object -First 3) } else { @() }
   $sigParts = @($zh, [string]$st.conversationId)
-  foreach ($rs in $sessList) { $sigParts += "$([string]$rs.conversationId):$([math]::Round([double]$rs.usagePct)):$([string]$rs.title):$([string]$rs.workspaceName)" }
+  foreach ($rs in $sessList) { $sigParts += "$([string]$rs.conversationId):$([math]::Round([double]$rs.usagePct)):$([string]$rs.title):$([string]$rs.workspaceName):$(if ($rs.isFork) { 1 } else { 0 })" }
   $sig = $sigParts -join "|"
 
   $renderKey = (@(
@@ -515,10 +517,25 @@ function Apply-Status($st) {
       $miSessions.Items.Clear()
       if ($sessList.Count -ge 2) {
         $miSessions.Visibility = "Visible"
+        $menuLabels = @()
+        $menuCounts = @{}
         foreach ($rs in $sessList) {
+          $rIsFork = [bool]$rs.isFork
+          $rTitle = if ($rs.title) { if ($rIsFork) { "[fork] $($rs.title)" } else { [string]$rs.title } } else { "" }
+          $rLbl = if ($rs.workspaceName -and $rTitle) { "$($rs.workspaceName) / $rTitle" } elseif ($rTitle) { $rTitle } elseif ($rs.workspaceName) { if ($rIsFork) { "$($rs.workspaceName) / [fork]" } else { [string]$rs.workspaceName } } else { [string]$rs.conversationId }
+          $menuLabels += $rLbl
+          $menuCounts[$rLbl] = [int]$menuCounts[$rLbl] + 1
+        }
+        for ($mi = 0; $mi -lt $sessList.Count; $mi++) {
+          $rs = $sessList[$mi]
           $subItem = New-Object System.Windows.Controls.MenuItem
           $isCur = ([string]$rs.conversationId -eq [string]$st.conversationId)
-          $rLabel = if ($rs.workspaceName -and $rs.title) { "$($rs.workspaceName) / $($rs.title)" } elseif ($rs.title) { [string]$rs.title } elseif ($rs.workspaceName) { [string]$rs.workspaceName } else { [string]$rs.conversationId }
+          $rLabel = $menuLabels[$mi]
+          if ([int]$menuCounts[$rLabel] -gt 1) {
+            $rCid = [string]$rs.conversationId
+            $rShort = if ($rCid.Length -ge 6) { $rCid.Substring(0, 6) } else { $rCid }
+            if ($rShort) { $rLabel = "$rLabel [$rShort]" }
+          }
           $subItem.Header = Escape-MenuHeader "$(if ($isCur) { '✓ ' } else { '' })$rLabel ($([math]::Round([double]$rs.usagePct))%)"
           $subItem.Tag = [string]$rs.conversationId
           $subItem.Add_Click({
@@ -581,6 +598,28 @@ function Apply-Status($st) {
       $wn = [string]$rs.workspaceName
       if ($wn) { $wsCounts[$wn] = [int]$wsCounts[$wn] + 1 }
     }
+    $chipRawBases = @()
+    $chipRawDupWs = @()
+    $chipRawBaseCounts = @{}
+    foreach ($rs in $sessList) {
+      $bCid = [string]$rs.conversationId
+      $bDupWs = ($rs.workspaceName -and ([int]$wsCounts[[string]$rs.workspaceName] -gt 1) -and $rs.title)
+      $bName = if ($bDupWs) { [string]$rs.title } elseif ($rs.workspaceName) { [string]$rs.workspaceName } elseif ($rs.title) { [string]$rs.title } elseif ($bCid.Length -ge 6) { $bCid.Substring(0, 6) } else { $bCid }
+      $chipRawBases += $bName
+      $chipRawDupWs += [bool]$bDupWs
+      $chipRawBaseCounts[$bName] = [int]$chipRawBaseCounts[$bName] + 1
+    }
+    $chipBaseLabels = @()
+    $chipLabelCounts = @{}
+    for ($bi = 0; $bi -lt $sessList.Count; $bi++) {
+      $rs = $sessList[$bi]
+      $bName = $chipRawBases[$bi]
+      if ([bool]$rs.isFork -and ($chipRawDupWs[$bi] -or ([int]$chipRawBaseCounts[$bName] -gt 1))) {
+        $bName = "[fork] $bName"
+      }
+      $chipBaseLabels += $bName
+      $chipLabelCounts[$bName] = [int]$chipLabelCounts[$bName] + 1
+    }
     for ($ci = 0; $ci -lt 3; $ci++) {
       $chip = $sessChips[$ci]
       if ($ci -ge $sessList.Count) {
@@ -591,9 +630,13 @@ function Apply-Status($st) {
       $rs = $sessList[$ci]
       $cid = [string]$rs.conversationId
       $isCur = ($cid -eq [string]$st.conversationId)
-      $dupWs = ($rs.workspaceName -and ([int]$wsCounts[[string]$rs.workspaceName] -gt 1) -and $rs.title)
-      $shortName = if ($dupWs) { [string]$rs.title } elseif ($rs.workspaceName) { [string]$rs.workspaceName } elseif ($rs.title) { [string]$rs.title } elseif ($cid.Length -ge 6) { $cid.Substring(0, 6) } else { $cid }
-      $fullName = if ($rs.workspaceName -and $rs.title) { "$($rs.workspaceName) / $($rs.title)" } elseif ($rs.title) { [string]$rs.title } elseif ($rs.workspaceName) { [string]$rs.workspaceName } else { $cid }
+      $shortName = $chipBaseLabels[$ci]
+      if ([int]$chipLabelCounts[$shortName] -gt 1) {
+        $cid4 = if ($cid.Length -ge 4) { $cid.Substring(0, 4) } else { $cid }
+        if ($cid4) { $shortName = "$shortName #$cid4" }
+      }
+      $fTitle = if ($rs.title) { if ([bool]$rs.isFork) { "[fork] $($rs.title)" } else { [string]$rs.title } } else { "" }
+      $fullName = if ($rs.workspaceName -and $fTitle) { "$($rs.workspaceName) / $fTitle" } elseif ($fTitle) { $fTitle } elseif ($rs.workspaceName) { if ([bool]$rs.isFork) { "$($rs.workspaceName) / [fork]" } else { [string]$rs.workspaceName } } else { $cid }
       $cPctStr = "$([math]::Round([double]$rs.usagePct))%"
       $chip.Border.Tag = $cid
       $chip.Border.ToolTip = "$fullName ($cPctStr)"

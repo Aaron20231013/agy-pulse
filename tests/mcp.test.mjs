@@ -613,6 +613,13 @@ test("MCP water-filling budgets prevent trailing starvation and realistic saving
     assert.equal(resolveBatchMaxChars(99999, 1), 16000);
     assert.equal(resolveBatchMaxChars(100, 1), 512);
 
+    // 1a. read_slices uses expanded default budget (11200 single / +2400 extra, hardMax 16000)
+    const medSliceFile = path.join(sb.workDir, "medium-slice.mjs");
+    fs.writeFileSync(medSliceFile, Array.from({ length: 145 }, (_, i) => `export const item_${i} = "${"v".repeat(42)}";`).join("\n"), "utf8");
+    const medSliceRes = await executeReadSlices({ cwd: sb.workDir, lineRanges: ["medium-slice.mjs:1-145"] }, { env: sb.env });
+    assert.equal(medSliceRes.truncated, false, "~10.4KB single read_slices call must fit without truncation under 11200 default");
+    assert.ok(medSliceRes.returnedBytes > 9000 && medSliceRes.returnedBytes <= 11200);
+
     const wf = allocateSectionBudgets(
       [
         { headerBytes: 20, bodyBytes: 200 },

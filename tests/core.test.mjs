@@ -136,6 +136,15 @@ test("resolveAntigravityRoot: auto-detects antigravity-cli on headless Linux and
     fs.utimesSync(path.join(cliDir, "conversation_summaries.db"), newerCliTs, newerCliTs);
     assert.equal(resolveAntigravityRoot(cleanEnv), cliDir);
     assert.deepEqual(resolveAntigravityRoots(cleanEnv), [cliDir, ideDir]);
+
+    // A 0-byte -wal file touched by SQLite read-only open must NOT flip root priority or churn dbStamp
+    const stampBeforeZeroWal = getSummariesDbStamp(ideDir);
+    const ideWalPath = path.join(ideDir, "conversation_summaries.db-wal");
+    fs.writeFileSync(ideWalPath, "");
+    const futureWalTs = new Date(Date.now() + 60000);
+    fs.utimesSync(ideWalPath, futureWalTs, futureWalTs);
+    assert.equal(resolveAntigravityRoot(cleanEnv), cliDir, "0-byte -wal must not hijack primary root");
+    assert.equal(getSummariesDbStamp(ideDir), stampBeforeZeroWal, "0-byte -wal must not alter dbStamp");
     // Duplicate env paths (including case differences on Windows) must deduplicate cleanly
     const dupEnv = {
       ...cleanEnv,
@@ -265,6 +274,7 @@ test("state-db: reads, snapshots, per-file savings budget, WAL/user_version, nes
     withStore(sb.dataDir, (store) => {
       assert.equal(store.db.prepare("PRAGMA wal_autocheckpoint").get().wal_autocheckpoint, 64);
       assert.equal(store.db.prepare("PRAGMA user_version").get().user_version, 2);
+      assert.equal(store.db.prepare("PRAGMA auto_vacuum").get().auto_vacuum, 2);
       assert.ok(store.checkpointWal("PASSIVE"));
 
       // recordFileReadSaving clamps returned_bytes <= raw_bytes and skips 0-saving inserts
@@ -488,6 +498,16 @@ test("state-db: reads, snapshots, per-file savings budget, WAL/user_version, nes
       store.setMeta("island_manual_base_view_conv", "conv-base");
       const oldMetaTs = Date.now() - 10 * 86400000;
       store.db.prepare("UPDATE meta SET updated_at_ms = ? WHERE key IN ('island_manual_conv','island_manual_base_view_conv')").run(oldMetaTs);
+      // Snapshots use shorter 24h TTL while 3-day-old file_reads remain under 7-day retention
+      const snapPruneFile = path.join(sb.workDir, "snap-ttl.mjs");
+      store.upsertFileRead({ sessionId: "conv-snap-ttl", absPath: snapPruneFile, mtimeMs: 1, fileSize: 5000, isFull: true, readBytes: 5000, turnSeq: 1, contextTokens: 10000 });
+      store.upsertSnapshot({ sessionId: "conv-snap-ttl", absPath: snapPruneFile, mtimeMs: 1, fileSize: 5000, sha256: "s1", content: "old", fullReadSeq: 1 });
+      const threeDaysAgo = Date.now() - 3 * 86400000;
+      store.db.prepare("UPDATE file_reads SET read_at_ms = ? WHERE session_id = 'conv-snap-ttl'").run(threeDaysAgo);
+      store.db.prepare("UPDATE file_snapshots SET full_read_at_ms = ? WHERE session_id = 'conv-snap-ttl'").run(threeDaysAgo);
+      store.pruneStale(7, 180);
+      assert.equal(store.getSnapshot("conv-snap-ttl", snapPruneFile), null, "3-day snapshot must be pruned under 1-day TTL");
+      assert.ok(store.getFileRead("conv-snap-ttl", snapPruneFile), "3-day file_read must survive 7-day prune");
       store.pruneStale(1, 7);
       assert.equal(store.getMeta("island_manual_conv"), "conv-1");
       assert.equal(store.getMeta("island_manual_base_view_conv"), "conv-base");
@@ -562,7 +582,16 @@ test("cli-rules identifies filterable commands, compacts diffs/45-line tail, and
   assert.equal(shouldFilterCommand("git diff").match, true);
   assert.equal(shouldFilterCommand("git diff -- src/app.js").match, false);
   assert.equal(shouldFilterCommand("git status -s").match, false);
+  assert.equal(shouldFilterCommand("git status -sb").match, false);
+  assert.equal(shouldFilterCommand("git status -sbu").match, false);
+  assert.equal(shouldFilterCommand("git status -s -v").match, true);
+  assert.equal(shouldFilterCommand("git status --short --verbose").match, true);
+  assert.equal(shouldFilterCommand("git diff --stat -p").match, true);
+  assert.equal(shouldFilterCommand("git status -sb; git log -n 10 --oneline").match, false);
+  assert.equal(shouldFilterCommand("git status -sb && npm test").rule, "node-test");
   assert.equal(shouldFilterCommand("git log -n 10 --oneline").match, false);
+  assert.equal(shouldFilterCommand("git log -n 10").match, false);
+  assert.equal(shouldFilterCommand("git log -n 10 -p").match, true);
   assert.equal(shouldFilterCommand("git log -n 8 --format='%h %ai %s'").match, false);
   assert.equal(shouldFilterCommand("git log -n 5 --pretty=short").match, false);
   assert.equal(shouldFilterCommand("git log").match, true);

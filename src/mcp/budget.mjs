@@ -3,6 +3,8 @@ import { clipUtf8 } from "../core/security.mjs";
 export const DEFAULT_BATCH_MAX_CHARS = 8800;
 export const HARD_BATCH_MAX_CHARS = 16000;
 export const PER_EXTRA_ITEM_CHARS = 1600;
+export const READ_SLICES_DEFAULT_SINGLE = 11200;
+export const READ_SLICES_PER_EXTRA = 2400;
 export const MAX_FILE_SAVINGS_BASELINE = 46080;
 export const MAX_CMD_SAVINGS_BASELINE = 65536;
 

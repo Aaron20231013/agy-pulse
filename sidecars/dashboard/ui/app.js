@@ -295,10 +295,12 @@
 
     const modelText = st.model && st.model !== "waiting" && st.model !== "unknown" ? st.model : dict.waitingModel;
     dom.model.textContent = modelText;
+    const isFork = Boolean(st.forkedFromConversationId);
+    const taggedTitle = st.title ? (isFork ? `[fork] ${st.title}` : st.title) : "";
     const convTitle =
-      st.workspaceName && st.title
-        ? `${st.workspaceName} · ${st.title}`
-        : st.title || st.workspaceName || dict.waitingSession;
+      st.workspaceName && taggedTitle
+        ? `${st.workspaceName} · ${taggedTitle}`
+        : taggedTitle || (isFork && st.workspaceName ? `${st.workspaceName} · [fork]` : st.workspaceName) || dict.waitingSession;
     dom.conv.textContent = convTitle;
     dom.conv.title = convTitle;
 
@@ -318,9 +320,10 @@
     dom.ctxSub.textContent = `${Math.round(st.usagePct || 0)}% / ${winLabel} ${wmLabel}`;
 
     // Cache hit + TTL cell
-    const hitPct = st.turnCount > 0 ? `${(Number(st.weightedHitRate || 0) * 100).toFixed(1)}%` : "--";
+    const showHit = st.turnCount > 0 && st.hasCacheSample !== false;
+    const hitPct = showHit ? `${(Number(st.weightedHitRate || 0) * 100).toFixed(1)}%` : "--";
     dom.hit.textContent = hitPct;
-    const hitTone = st.turnCount === 0 ? "" : typeof st.hitTone === "string" && st.hitTone ? st.hitTone : resolveFallbackHitTone(st);
+    const hitTone = !showHit ? "" : typeof st.hitTone === "string" && st.hitTone ? st.hitTone : resolveFallbackHitTone(st);
     setTone(dom.hit, hitTone);
 
     const ttlPct = st.cacheTtlSec > 0 ? Math.min(100, Math.round((Number(st.ttlRemainingSec || 0) / st.cacheTtlSec) * 100)) : 0;

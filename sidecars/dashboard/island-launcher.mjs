@@ -7,6 +7,8 @@ import { logDiag, logDiagError } from "../../src/core/diag-log.mjs";
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const MAX_STDERR_BYTES = 2048;
+// Windows console/session shutdown exit codes (DBG_TERMINATE_PROCESS, STATUS_CONTROL_C_EXIT)
+const WIN_BENIGN_EXIT_CODES = new Set([1073807364, 3221225786]);
 
 export class IslandLauncher {
   constructor({ dataDir = null, env = process.env } = {}) {
@@ -121,10 +123,15 @@ export class IslandLauncher {
       child.on("exit", (code, signal) => {
         if (this.child === child) this.child = null;
         if (code && code !== 0) {
+          const stderrTrimmed = errText.trim();
+          if (process.platform === "win32" && WIN_BENIGN_EXIT_CODES.has(code) && !stderrTrimmed) {
+            logDiag("island", "stopped", { childPid: Number(child.pid || 0), code, reason: "host_shutdown" }, { dataDir: this.dataDir, env: this.env });
+            return;
+          }
           logDiag(
             "island",
             "nonzero_exit",
-            { code, signal: signal || "", stderr: errText.trim() },
+            { code, signal: signal || "", stderr: stderrTrimmed },
             { level: "warn", dataDir: this.dataDir, env: this.env }
           );
         }
@@ -140,9 +147,12 @@ export class IslandLauncher {
   stop({ markDismissed = false } = {}) {
     if (markDismissed) this.dismissed = true;
     const child = this.child;
-    const pid = Number(child?.pid || 0);
+    if (!child) {
+      return { ok: true, alreadyStopped: true };
+    }
+    const pid = Number(child.pid || 0);
     this.child = null;
-    if (child && child.exitCode === null) {
+    if (child.exitCode === null) {
       try {
         child.kill("SIGTERM");
       } catch {}

@@ -13,6 +13,9 @@ import {
   inspectTranscriptReadState,
   summarizeConversationBrief
 } from "../src/core/cache-analyzer.mjs";
+import { buildStatsReport } from "../src/cli/report.mjs";
+import { getDatabaseSync } from "../src/core/state-db.mjs";
+import { listRecentMainConversations } from "../src/core/summary-meta.mjs";
 import { computeTurnCostUsd, refreshRemotePricingCache, resolveModelPricing } from "../src/core/pricing.mjs";
 import { makeSandbox, seedSummariesDb, writeFakeTranscript } from "./helpers.mjs";
 
@@ -575,6 +578,127 @@ test("hybrid pricing: builtin zero-network, remote cache, SSRF IPv4/IPv6 guard, 
     assert.equal(forkAnalysis.topContextDeltas[0].inherited, true);
     assert.equal(forkAnalysis.topContextDeltas[1].label, "write_file(scripts/build_v13.py)");
     assert.equal(forkAnalysis.topContextDeltas[1].inherited, false);
+
+    // listRecentMainConversations & summarizeConversationBrief expose fork identity
+    const recentMainForks = listRecentMainConversations({ limit: 5, env: sb.env, dataDir: sb.dataDir });
+    const forkListEntry = recentMainForks.find((item) => item.conversationId === "conv-forked-v13");
+    assert.equal(forkListEntry?.isFork, true);
+    assert.equal(forkListEntry?.forkedFromConversationId, parentId);
+    const forkBrief = summarizeConversationBrief(forkListEntry, { env: sb.env });
+    assert.equal(forkBrief.isFork, true);
+    assert.equal(forkBrief.forkedFromConversationId, parentId);
+
+    // Fork cold-start first post-fork turn must NOT be flagged as prefix_change bust or drag down weightedHitRate
+    const coldForkPath = writeFakeTranscript(sb.agyDir, "conv-fork-cold", [
+      { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(forkAtMs - 120_000).toISOString(), content: "parent" },
+      { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(forkAtMs - 110_000).toISOString(), model: "gemini-4-neon-xhigh", input_tokens: 100000, cache_read_tokens: 0, output_tokens: 1000 },
+      { step_index: 3, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(forkAtMs - 60_000).toISOString(), model: "gemini-4-neon-xhigh", input_tokens: 20000, cache_read_tokens: 100000, output_tokens: 1000 },
+      { step_index: 4, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(forkAtMs + 5_000).toISOString(), content: "cold post-fork turn 1" },
+      { step_index: 5, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(forkAtMs + 10_000).toISOString(), model: "gemini-4-neon-xhigh", input_tokens: 120000, cache_read_tokens: 10000, output_tokens: 1000 }
+    ]);
+    seedSummariesDb(sb.agyDir, [
+      {
+        id: "conv-fork-cold",
+        title: "乐乐剧本V1.3",
+        workspaceUris: '["file:///tmp/drama-studio"]',
+        lastUserInputTime: new Date(forkAtMs + 5_000).toISOString(),
+        lastModifiedTime: new Date(forkAtMs + 10_000).toISOString(),
+        rawSummary: forkRawSummary
+      }
+    ]);
+    const coldFork1 = analyzeTranscriptCache(coldForkPath, { conversationId: "conv-fork-cold", dataDir: sb.dataDir, env: sb.env });
+    assert.equal(coldFork1.turnCount, 1);
+    assert.equal(coldFork1.bustCount, 0, "cold first post-fork turn must not count as prefix_change bust");
+    assert.equal(coldFork1.recentTurns[0].isColdStart, true);
+    assert.equal(coldFork1.hasCacheSample, false, "single cold post-fork turn should render -- rather than low hit rate");
+    assert.equal(coldFork1.weightedHitRate, 0);
+
+    // Adding a warm 2nd post-fork turn excludes the cold 1st turn from weightedHitRate
+    const coldFork2Path = writeFakeTranscript(sb.agyDir, "conv-fork-cold-2", [
+      { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(forkAtMs - 120_000).toISOString(), content: "parent" },
+      { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(forkAtMs - 60_000).toISOString(), model: "gemini-4-neon-xhigh", input_tokens: 20000, cache_read_tokens: 100000, output_tokens: 1000 },
+      { step_index: 3, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(forkAtMs + 5_000).toISOString(), content: "cold post-fork 1" },
+      { step_index: 4, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(forkAtMs + 10_000).toISOString(), model: "gemini-4-neon-xhigh", input_tokens: 130000, cache_read_tokens: 0, output_tokens: 1000 },
+      { step_index: 5, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(forkAtMs + 20_000).toISOString(), model: "gemini-4-neon-xhigh", input_tokens: 8000, cache_read_tokens: 130000, output_tokens: 1000 }
+    ]);
+    seedSummariesDb(sb.agyDir, [
+      {
+        id: "conv-fork-cold-2",
+        title: "乐乐剧本V1.3",
+        workspaceUris: '["file:///tmp/drama-studio"]',
+        lastUserInputTime: new Date(forkAtMs + 5_000).toISOString(),
+        lastModifiedTime: new Date(forkAtMs + 20_000).toISOString(),
+        rawSummary: forkRawSummary
+      }
+    ]);
+    const coldFork2 = analyzeTranscriptCache(coldFork2Path, { conversationId: "conv-fork-cold-2", dataDir: sb.dataDir, env: sb.env });
+    assert.equal(coldFork2.bustCount, 0);
+    assert.equal(coldFork2.hasCacheSample, true);
+    assert.ok(coldFork2.weightedHitRate > 0.93, `cold turn 1 must not drag down hit rate, got ${coldFork2.weightedHitRate}`);
+
+    // Fresh 0-turn fork keeps inherited context window & cost.inheritedSpentUsd, but reports 0 turns/busts/spectrum and is skipped in stats
+    const statsBeforeZeroFork = buildStatsReport({ dataDir: sb.dataDir, env: sb.env, recent: 20 });
+    const zeroForkPath = writeFakeTranscript(sb.agyDir, "conv-fork-zero", [
+      { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(forkAtMs - 120_000).toISOString(), content: "parent" },
+      { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(forkAtMs - 60_000).toISOString(), model: "gemini-4-neon-xhigh", input_tokens: 20000, cache_read_tokens: 100000, output_tokens: 1000 }
+    ]);
+    seedSummariesDb(sb.agyDir, [
+      {
+        id: "conv-fork-zero",
+        title: "Fresh Fork",
+        workspaceUris: '["file:///tmp/drama-studio"]',
+        lastUserInputTime: new Date(forkAtMs - 120_000).toISOString(),
+        lastModifiedTime: new Date(forkAtMs).toISOString(),
+        rawSummary: forkRawSummary
+      }
+    ]);
+    const zeroFork = analyzeTranscriptCache(zeroForkPath, { conversationId: "conv-fork-zero", dataDir: sb.dataDir, env: sb.env });
+    assert.equal(zeroFork.turnCount, 0);
+    assert.equal(zeroFork.recentTurns.length, 0);
+    assert.equal(zeroFork.bustCount, 0);
+    assert.equal(zeroFork.hasCacheSample, false);
+    assert.equal(zeroFork.ttlStatus, "cold");
+    assert.equal(zeroFork.currentContextTokens, 120000);
+    assert.equal(zeroFork.cost.spentUsd, 0);
+    assert.ok(zeroFork.cost.inheritedSpentUsd > 0);
+    const statsWithZeroFork = buildStatsReport({ dataDir: sb.dataDir, env: sb.env, recent: 20 });
+    assert.equal(statsWithZeroFork.cache.sessionsAnalyzed, statsBeforeZeroFork.cache.sessionsAnalyzed, "0-turn fork must not be double-counted in stats report");
+    assert.equal(statsWithZeroFork.cache.totalTurns, statsBeforeZeroFork.cache.totalTurns, "0-turn fork must not add inherited turns to stats report");
+
+    // analysisCache must NOT store dirty result when summaries DB was transiently locked (hadDbError: true)
+    const lockForkPath = writeFakeTranscript(sb.agyDir, "conv-fork-lock", [
+      { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(forkAtMs - 120_000).toISOString(), content: "parent" },
+      { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(forkAtMs - 60_000).toISOString(), model: "gemini-4-neon-xhigh", input_tokens: 20000, cache_read_tokens: 100000, output_tokens: 1000 },
+      { step_index: 3, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(forkAtMs + 5_000).toISOString(), content: "post" },
+      { step_index: 4, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(forkAtMs + 10_000).toISOString(), model: "gemini-4-neon-xhigh", input_tokens: 10000, cache_read_tokens: 120000, output_tokens: 500 }
+    ]);
+    seedSummariesDb(sb.agyDir, [
+      {
+        id: "conv-fork-lock",
+        title: "Lock Fork",
+        workspaceUris: '["file:///tmp/drama-studio"]',
+        lastUserInputTime: new Date(forkAtMs + 5_000).toISOString(),
+        lastModifiedTime: new Date(forkAtMs + 10_000).toISOString(),
+        rawSummary: forkRawSummary
+      }
+    ]);
+    const DatabaseSync = getDatabaseSync();
+    const locker = new DatabaseSync(path.join(sb.agyDir, "conversation_summaries.db"));
+    locker.exec("BEGIN EXCLUSIVE");
+    try {
+      const duringLock = analyzeTranscriptCache(lockForkPath, { conversationId: "conv-fork-lock", dataDir: sb.dataDir, env: sb.env });
+      assert.equal(duringLock.forkCreatedAtMs, 0);
+      assert.equal(duringLock.turnCount, 2);
+    } finally {
+      locker.exec("ROLLBACK");
+      locker.close();
+    }
+    // Wait for per-stamp backoff (or touch summaries DB mtime won't happen here; clear backoff by bumping mtime? No, test same stamp after backoff!)
+    // Actually summary-meta backs off for 3s on same stamp; wait 3.1s so summariesStamp stays identical!
+    await new Promise((r) => setTimeout(r, 3150));
+    const afterLock = analyzeTranscriptCache(lockForkPath, { conversationId: "conv-fork-lock", dataDir: sb.dataDir, env: sb.env });
+    assert.equal(afterLock.forkCreatedAtMs, forkSec * 1000, "analysisCache must not serve un-split result cached during DB lock");
+    assert.equal(afterLock.turnCount, 1);
   } finally {
     await new Promise((r) => mockServer.close(() => r()));
     sb.cleanup();

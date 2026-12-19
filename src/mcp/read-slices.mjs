@@ -8,6 +8,8 @@ import {
   allocateSectionBudgets,
   clipSectionText,
   MAX_FILE_SAVINGS_BASELINE,
+  READ_SLICES_DEFAULT_SINGLE,
+  READ_SLICES_PER_EXTRA,
   resolveBatchMaxChars
 } from "./budget.mjs";
 
@@ -137,7 +139,10 @@ export async function executeReadSlices(args = {}, { store = null, env = process
     return { text: "Error: provide at least one entry in outlines, lineRanges, or slices.", rawBytes: 0, returnedBytes: 0, isError: true };
   }
 
-  const maxChars = resolveBatchMaxChars(args.maxChars, outlines.length + sliceItems.length);
+  const maxChars = resolveBatchMaxChars(args.maxChars, outlines.length + sliceItems.length, {
+    defaultSingle: READ_SLICES_DEFAULT_SINGLE,
+    perExtra: READ_SLICES_PER_EXTRA
+  });
   const sections = [];
   let totalRawBytes = 0;
 

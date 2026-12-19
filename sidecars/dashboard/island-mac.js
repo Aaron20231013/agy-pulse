@@ -843,6 +843,26 @@ function layoutSessionChips(st, pal) {
     var wn = visibleSessions[w] && visibleSessions[w].workspaceName ? String(visibleSessions[w].workspaceName) : "";
     if (wn) wsCounts[wn] = (wsCounts[wn] || 0) + 1;
   }
+  var rawBases = [];
+  var rawDupWs = [];
+  var rawBaseCounts = {};
+  for (var r = 0; r < count; r++) {
+    var s = visibleSessions[r];
+    var dupWs = Boolean(s.workspaceName && wsCounts[s.workspaceName] > 1 && s.title);
+    var rBase = dupWs ? s.title : (s.workspaceName || s.title || String(s.conversationId || "").slice(0, 6));
+    rawBases.push(rBase);
+    rawDupWs.push(dupWs);
+    rawBaseCounts[rBase] = (rawBaseCounts[rBase] || 0) + 1;
+  }
+  var baseLabels = [];
+  var labelCounts = {};
+  for (var b = 0; b < count; b++) {
+    var bs = visibleSessions[b];
+    var bBase = rawBases[b];
+    var bLabeled = bs.isFork && (rawDupWs[b] || rawBaseCounts[bBase] > 1) ? "[fork] " + bBase : bBase;
+    baseLabels.push(bLabeled);
+    labelCounts[bLabeled] = (labelCounts[bLabeled] || 0) + 1;
+  }
   var gap = 4;
   var totalW = WIDTH - 24;
   var chipW = Math.floor((totalW - gap * (count - 1)) / count);
@@ -856,8 +876,11 @@ function layoutSessionChips(st, pal) {
     }
     var s = visibleSessions[j];
     var isCur = s.conversationId === st.conversationId;
-    var dupWs = Boolean(s.workspaceName && wsCounts[s.workspaceName] > 1 && s.title);
-    var label = dupWs ? s.title : (s.workspaceName || s.title || String(s.conversationId || "").slice(0, 6));
+    var label = baseLabels[j];
+    if (labelCounts[label] > 1) {
+      var shortId = String(s.conversationId || "").slice(0, 4);
+      if (shortId) label = label + " #" + shortId;
+    }
     var pctStr = Math.round(s.usagePct || 0) + "%";
     var x = 12 + j * (chipW + gap);
     var y = 70;
@@ -922,11 +945,13 @@ function applyStatus(st) {
   var ctxText = fmtTok(st.currentContextTokens);
   var pctVal = Math.round(Number(st.usagePct || 0));
   var pctText = pctVal + "%";
-  var hitText = Number(st.turnCount || 0) > 0 ? Math.round(weightedHit * 100) + "%" : "--";
+  var hitText = Number(st.turnCount || 0) > 0 && hasSample ? Math.round(weightedHit * 100) + "%" : "--";
   var ttlText = Number(st.turnCount || 0) > 0 ? fmtSec(st.ttlRemainingSec) : d.idle;
-  var titleText = st.workspaceName && st.title
-    ? st.workspaceName + " / " + st.title
-    : (st.title || st.workspaceName || "agy-pulse");
+  var isForkTitle = Boolean(st.forkedFromConversationId);
+  var taggedTitle = st.title ? (isForkTitle ? "[fork] " + st.title : st.title) : "";
+  var titleText = st.workspaceName && taggedTitle
+    ? st.workspaceName + " / " + taggedTitle
+    : (taggedTitle || (isForkTitle && st.workspaceName ? st.workspaceName + " / [fork]" : st.workspaceName) || "agy-pulse");
   var spentUsd = Number(st.cost && st.cost.spentUsd ? st.cost.spentUsd : 0);
   var savedUsd = Number(st.cost && st.cost.savedTotalUsd ? st.cost.savedTotalUsd : 0);
   var costText = "≈ " + fmtUsd(spentUsd);
@@ -964,7 +989,7 @@ function applyStatus(st) {
         : "jade";
 
   var sessKey = visibleSessions.map(function (s) {
-    return (s.conversationId || "") + ":" + Math.round(s.usagePct || 0) + ":" + (s.workspaceName || "") + ":" + (s.title || "");
+    return (s.conversationId || "") + ":" + Math.round(s.usagePct || 0) + ":" + (s.workspaceName || "") + ":" + (s.title || "") + ":" + (s.isFork ? 1 : 0);
   }).join("|");
   var baseRenderKey = [
     activeTheme, LOCALE, st.conversationId || "", st.watermark || "", st.ttlStatus || "",
@@ -1160,12 +1185,25 @@ function buildContextMenu() {
   var d = dict();
   var st = latestStatus || {};
   if (visibleSessions.length >= 2) {
+    var menuLabels = [];
+    var menuCounts = {};
+    for (var mi = 0; mi < visibleSessions.length; mi++) {
+      var ms = visibleSessions[mi];
+      var mTitle = ms.title ? (ms.isFork ? "[fork] " + ms.title : ms.title) : "";
+      var mLabel = ms.workspaceName && mTitle
+        ? ms.workspaceName + " / " + mTitle
+        : (mTitle || (ms.isFork && ms.workspaceName ? ms.workspaceName + " / [fork]" : ms.workspaceName) || String(ms.conversationId || "").slice(0, 8));
+      menuLabels.push(mLabel);
+      menuCounts[mLabel] = (menuCounts[mLabel] || 0) + 1;
+    }
     for (var i = 0; i < visibleSessions.length; i++) {
       var s = visibleSessions[i];
       var isCur = s.conversationId === st.conversationId;
-      var label = s.workspaceName && s.title
-        ? s.workspaceName + " / " + s.title
-        : (s.workspaceName || s.title || String(s.conversationId || "").slice(0, 8));
+      var label = menuLabels[i];
+      if (menuCounts[label] > 1) {
+        var cidShort = String(s.conversationId || "").slice(0, 6);
+        if (cidShort) label = label + " [" + cidShort + "]";
+      }
       addMenuItem(
         menu,
         label + " (" + Math.round(s.usagePct || 0) + "%)",

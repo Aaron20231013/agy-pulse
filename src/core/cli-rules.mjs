@@ -26,22 +26,40 @@ function stripQuotedText(cmd) {
   return String(cmd || "").replace(/"(?:\\.|[^"\\])*"|'[^']*'/g, " ");
 }
 
-function isAlreadyCompactGit(unquoted) {
-  // Single command only; compound commands may have verbose stages
-  if (/(?:&&|\|\||;)/.test(unquoted)) return false;
-  if (/^\s*git\s+(?:-C\s+\S+\s+)?status\b[^\n]*(?:\s(?:-s|--short|--porcelain)\b)/i.test(unquoted)) {
+function isCompactGitSegment(seg) {
+  const trimmed = String(seg || "").trim();
+  if (!trimmed) return false;
+  // Allow single-file `git diff -- <file>` and compact stat/name summaries (without patch flags)
+  if (
+    /^git\s+(?:-C\s+\S+\s+)?diff\b[^\n]*\s--\s+\S+/i.test(trimmed) ||
+    (/^git\s+(?:-C\s+\S+\s+)?diff\b[^\n]*\s--(?:stat|shortstat|numstat|name-only|name-status)\b/i.test(trimmed) &&
+      !/(?:^|\s)(?:-p|--patch)\b/i.test(trimmed))
+  ) {
     return true;
   }
-  const logMatch = /^\s*git\s+(?:-C\s+\S+\s+)?log\b([^\n]*)$/i.exec(unquoted);
+  // Allow `git status` with short/porcelain flags, including combined short flags like `-sb`, `-sbu` (unless verbose)
+  if (
+    /^git\s+(?:-C\s+\S+\s+)?status\b[^\n]*\s(?:-[bzu]*s[bzu]*|--short|--porcelain(?:=\S+)?)(?=\s|$)/i.test(trimmed) &&
+    !/(?:^|\s)(?:-v|--verbose)\b/i.test(trimmed)
+  ) {
+    return true;
+  }
+  const logMatch = /^git\s+(?:-C\s+\S+\s+)?log\b([^\n]*)$/i.exec(trimmed);
   if (logMatch) {
     const args = logMatch[1];
+    const hasPatch = /(?:^|\s)(?:-p|--patch|--raw|-U\d*)\b/i.test(args);
     const cnt = /(?:\s-n\s*|\s--max-count=|\s-)(\d+)\b/.exec(args);
     const count = cnt ? Number(cnt[1]) : 0;
     if (
       count > 0 &&
       count <= 30 &&
+      !hasPatch &&
       /(?:--oneline\b|--format(?:=|\s|$)|--pretty(?:=|\s|$)|--name-only\b|--name-status\b|--shortstat\b)/i.test(args)
     ) {
+      return true;
+    }
+    // Small bounded `git log -n N` (<=15 commits) without patch stays well under CLI_MAX_BYTES
+    if (count > 0 && count <= 15 && !hasPatch && !/(?:^|\s)--stat\b/i.test(args)) {
       return true;
     }
   }
@@ -68,17 +86,24 @@ export function shouldFilterCommand(cmd) {
   if (/\|\s*(?:head|tail|grep|rg|awk|sed|wc|Select-Object|Select-String)\b/i.test(unquoted)) {
     return { match: false, rule: "" };
   }
-  // Allow targeted single-file `git diff -- <file>` and already-compact stat/name summaries
-  if (/(?:^|\s)git\s+(?:-C\s+\S+\s+)?diff\b[^\n]*(?:\s--\s+\S+|\s--(?:stat|shortstat|numstat|name-only|name-status)\b)/i.test(unquoted)) {
-    return { match: false, rule: "" };
+
+  const segments = unquoted
+    .split(/(?:&&|\|\||;)/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  let bestPriority = FILTERABLE_PATTERNS.length;
+  let bestRule = "";
+  for (const seg of segments) {
+    if (isCompactGitSegment(seg)) continue;
+    for (let i = 0; i < bestPriority; i++) {
+      if (FILTERABLE_PATTERNS[i].re.test(seg)) {
+        bestPriority = i;
+        bestRule = FILTERABLE_PATTERNS[i].name;
+        break;
+      }
+    }
   }
-  if (isAlreadyCompactGit(unquoted)) {
-    return { match: false, rule: "" };
-  }
-  for (const p of FILTERABLE_PATTERNS) {
-    if (p.re.test(unquoted)) return { match: true, rule: p.name };
-  }
-  return { match: false, rule: "" };
+  return bestRule ? { match: true, rule: bestRule } : { match: false, rule: "" };
 }
 
 export function stripAnsi(text) {

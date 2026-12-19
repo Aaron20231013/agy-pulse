@@ -197,11 +197,60 @@ test("dashboard sidecar: loopback security, 401/403/405/413/415, removed legacy 
 
     fs.writeFileSync(
       path.join(annDir, "conv-1.pbtxt"),
-      `title:"Conv One" last_user_view_time:{seconds:${tiedViewSec + 1} nanos:100000000}\n`,
+      `title:"Conv One" last_user_view_time:{seconds:${tiedViewSec + 2} nanos:700000000}\n`,
       "utf8"
     );
     const islandJitterHold = await (await fetch(`${bridge.url}/api/status`, { headers: { "X-Pulse-Token": bridge.token } })).json();
-    assert.equal(islandJitterHold.conversationId, "conv-2", "sub-1500ms cross-window view jitter must be absorbed by hysteresis");
+    assert.equal(islandJitterHold.conversationId, "conv-2", "sub-2500ms cross-window view jitter must be absorbed by hysteresis");
+
+    // Manual chip switch P->F, then switching IDE tab F->P within one poll cycle must NOT deadlock on baseViewConv
+    const manualTo1 = await (
+      await fetch(`${bridge.url}/api/island`, {
+        method: "POST",
+        headers: { "X-Pulse-Token": bridge.token, "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "selectConversation", conversationId: "conv-1" })
+      })
+    ).json();
+    assert.equal(manualTo1.status.conversationId, "conv-1");
+    const bounceSec = tiedViewSec + 30;
+    fs.writeFileSync(
+      path.join(annDir, "conv-1.pbtxt"),
+      `title:"Conv One" last_user_view_time:{seconds:${bounceSec} nanos:100000000}\n`,
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(annDir, "conv-2.pbtxt"),
+      `title:"Conv Two" last_user_view_time:{seconds:${bounceSec + 5} nanos:100000000}\n`,
+      "utf8"
+    );
+    const islandUnblockedReturn = await (await fetch(`${bridge.url}/api/status`, { headers: { "X-Pulse-Token": bridge.token } })).json();
+    assert.equal(islandUnblockedReturn.conversationId, "conv-2", "returning to origin tab after viewing another tab must break baseViewConv suppression immediately");
+
+    // Stale (>120s old) baseView must not lock future returns after manual chip click
+    const staleSec = Math.floor((Date.now() - 300_000) / 1000);
+    fs.writeFileSync(path.join(annDir, "conv-1.pbtxt"), `title:"Conv One" last_user_view_time:{seconds:${staleSec} nanos:0}\n`, "utf8");
+    fs.writeFileSync(path.join(annDir, "conv-2.pbtxt"), `title:"Conv Two" last_user_view_time:{seconds:${staleSec + 1} nanos:0}\n`, "utf8");
+    await fetch(`${bridge.url}/api/island`, {
+      method: "POST",
+      headers: { "X-Pulse-Token": bridge.token, "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "selectConversation", conversationId: "conv-1" })
+    });
+    assert.equal(ctrl.store.getMeta("island_manual_base_view_conv", ""), "", "stale view must not be stored as baseViewConv");
+
+    // Active hook_user conversation resists cross-window view bounce within 3500ms
+    const hookNowMs = Date.now() + 180_000;
+    ctrl.store.setMeta("last_active_conv", "conv-1");
+    ctrl.store.setMeta("last_active_user_at_ms", hookNowMs);
+    const islandHookActive = await (await fetch(`${bridge.url}/api/status`, { headers: { "X-Pulse-Token": bridge.token } })).json();
+    assert.equal(islandHookActive.conversationId, "conv-1");
+    const viewBounceMs = hookNowMs + 3000;
+    fs.writeFileSync(
+      path.join(annDir, "conv-2.pbtxt"),
+      `title:"Conv Two" last_user_view_time:{seconds:${Math.floor(viewBounceMs / 1000)} nanos:${(viewBounceMs % 1000) * 1e6}}\n`,
+      "utf8"
+    );
+    const islandHookHold = await (await fetch(`${bridge.url}/api/status`, { headers: { "X-Pulse-Token": bridge.token } })).json();
+    assert.equal(islandHookHold.conversationId, "conv-1", "view heartbeat within 3500ms must not hijack active hook_user session");
 
     // Locale switch persists EN / ZH
     const locEnJson = await (
@@ -342,6 +391,14 @@ test("dashboard sidecar: subagent isolation, brand-new conv no bleed, selfDismis
       locker.close();
     }
 
+    // IslandLauncher.stop() on an already-stopped instance must be a quiet no-op (no childPid:0 or mac_lock_skip noise)
+    const idleLauncher = new IslandLauncher({ dataDir: sb.dataDir, env: sb.env });
+    const beforeStopLogs = readDiagLogs(sb.dataDir).filter((r) => r.comp === "island").length;
+    const stopIdleRes = idleLauncher.stop({ markDismissed: false });
+    assert.equal(stopIdleRes.alreadyStopped, true);
+    const afterStopLogs = readDiagLogs(sb.dataDir).filter((r) => r.comp === "island").length;
+    assert.equal(afterStopLogs, beforeStopLogs, "stop() with no running child must not emit stopped/mac_lock_skip logs");
+
     // macOS lock cleanup guards
     if (process.platform === "darwin") {
       const lockPath = path.join(sb.dataDir, "island-mac.lock");
@@ -395,6 +452,8 @@ test("dashboard UI bundle & native macOS/Windows islands static integrity checks
   assert.match(paneHtml, /AbortController/);
   assert.match(paneHtml, /panelSignalAtMs = wasPanelLayoutVisible \? Date\.now\(\) : 0/);
   assert.match(paneHtml, /inheritedSpentUsd/);
+  assert.match(paneHtml, /\[fork\] \$\{st\.title\}/);
+  assert.match(paneHtml, /st\.hasCacheSample !== false/);
   // Lightweight inline bridge replaces /preload.js to prevent get-conversation-metadata event accumulation
   assert.doesNotMatch(paneHtml, /<script src="\/preload\.js">/);
   assert.match(paneHtml, /window\.sidecar = \{/);
@@ -412,6 +471,9 @@ test("dashboard UI bundle & native macOS/Windows islands static integrity checks
   assert.match(macIslandSrc, /st\.dotTone/);
   assert.match(macIslandSrc, /\.toFixed\(2\) \+ "M"/);
   assert.match(macIslandSrc, /wsCounts\[s\.workspaceName\] > 1/);
+  assert.match(macIslandSrc, /rawBaseCounts\[bBase\] > 1/);
+  assert.match(macIslandSrc, /\[fork\] /);
+  assert.match(macIslandSrc, /hasSample \? Math\.round\(weightedHit \* 100\) \+ "%" : "--"/);
   assert.match(macIslandSrc, /if \(isDragging \|\| isMenuOpen\) return;/);
   assert.match(macIslandSrc, /typeof timeoutSec === "number" && timeoutSec > 0 \? timeoutSec : 0\.5/);
   assert.match(macIslandSrc, /action:\s*"dismiss",\s*selfDismiss:\s*true\s*\},\s*0\.25\)/);
@@ -438,6 +500,9 @@ test("dashboard UI bundle & native macOS/Windows islands static integrity checks
   assert.match(winIslandSrc, /\$st\.hitTone/);
   assert.match(winIslandSrc, /\$st\.dotTone/);
   assert.match(winIslandSrc, /\$wsCounts\[\[string\]\$rs\.workspaceName\] -gt 1/);
+  assert.match(winIslandSrc, /\$chipRawBaseCounts\[\$bName\] -gt 1/);
+  assert.match(winIslandSrc, /\[fork\] /);
+  assert.match(winIslandSrc, /-and \$hasSample/);
 
   if (process.platform === "win32") {
     const psOut = spawnSync(

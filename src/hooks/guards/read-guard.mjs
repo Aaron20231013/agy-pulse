@@ -1,7 +1,9 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { logDiag } from "../../core/diag-log.mjs";
+import { isPathInsideDir } from "../../core/fs-utils.mjs";
 import { getOrBuildCachedOutline } from "../../core/outline.mjs";
 import { detectSensitiveFile, normalizeUserPath, redactSecrets } from "../../core/security.mjs";
 import { buildCompactUnifiedDiff } from "../../core/text-diff.mjs";
@@ -17,6 +19,30 @@ const NOISE_NAMES = new Set(["package-lock.json", "yarn.lock", "pnpm-lock.yaml",
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"]);
 const MULTIMODAL_EXTS = new Set([...IMAGE_EXTS, ".pdf", ".mp4", ".mov", ".mp3", ".wav"]);
 const BINARY_NON_MULTIMODAL_EXTS = new Set([".zip", ".gz", ".tar", ".wasm"]);
+
+function shouldSkipSnapshotPath(absPath, cwd) {
+  const norm = String(absPath || "").replace(/\\/g, "/").toLowerCase();
+  if (!norm) return true;
+  // Immutable Antigravity system-generated dumps (step outputs, transcripts, logs) and dependency/vcs dirs
+  if (norm.includes("/.system_generated/") || norm.includes("/node_modules/") || norm.includes("/.git/")) {
+    return true;
+  }
+  if (cwd && isPathInsideDir(cwd, absPath)) return false;
+  // Outside the active workspace, skip read-only skill instructions and OS temp directories
+  if (path.basename(norm) === "skill.md") return true;
+  const tmpDir = os.tmpdir();
+  if (tmpDir && isPathInsideDir(tmpDir, absPath)) return true;
+  if (
+    norm.startsWith("/tmp/") ||
+    norm.startsWith("/private/tmp/") ||
+    norm.startsWith("/var/folders/") ||
+    norm.startsWith("/private/var/folders/") ||
+    norm.includes("/appdata/local/temp/")
+  ) {
+    return true;
+  }
+  return false;
+}
 
 function isMinifiedHead(absPath) {
   let fd;
@@ -600,7 +626,7 @@ export function handleReadFile(ctx, cfg, store, { deny, allowWithUpdate }) {
           ext,
           contextTokens: latestContextTokens
         },
-        "warn"
+        "info"
       );
       return deny(
         `[agy-pulse] Main context is ${(latestContextTokens / 1000).toFixed(1)}k tokens (>=${(cfg.imageGuardMinContextTokens / 1000).toFixed(0)}k). Reading ${mediaKind} \`${path.basename(absPath)}\` directly risks KV-cache invalidation and TTFT spikes. Delegate media inspection to a subagent returning text-only findings (prefer Model: "flash" for routine visual inspection; use "inherit" only when fine-grained OCR or pixel-level review is required).`
@@ -641,6 +667,7 @@ export function handleReadFile(ctx, cfg, store, { deny, allowWithUpdate }) {
     cfg.diffRead !== false &&
     st.size >= cfg.diffReadMinBytes &&
     st.size <= cfg.reviewMaxReadBytes &&
+    !shouldSkipSnapshotPath(absPath, ctx.cwd) &&
     !resolveSubagent();
 
   if (isFull && (st.size >= cfg.readDedupMinBytes || needSnap)) {

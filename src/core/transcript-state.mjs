@@ -211,6 +211,8 @@ export function summarizeConversationBrief(convItem, { env = process.env } = {})
     conversationId: convItem?.conversationId || "",
     title: convItem?.title || "",
     workspaceName: convItem?.workspaceName || "",
+    isFork: Boolean(convItem?.isFork || convItem?.forkedFromConversationId),
+    forkedFromConversationId: convItem?.forkedFromConversationId || "",
     currentContextTokens: brief.currentContextTokens,
     usagePct: brief.usagePct,
     lastUserInputAtMs: Math.max(Number(convItem?.lastUserInputAtMs || 0), brief.latestUserInputAtMs),

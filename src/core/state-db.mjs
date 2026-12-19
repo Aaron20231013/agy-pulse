@@ -108,11 +108,21 @@ export class StateStore {
   open() {
     if (this.db) return this.db;
     fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
+    let isFreshDb = true;
+    try {
+      isFreshDb = fs.statSync(this.dbPath).size === 0;
+    } catch {}
     const DatabaseSync = getDatabaseSync();
     const timeoutMs = this.hookMode ? 1500 : 3000;
     const db = new DatabaseSync(this.dbPath, { timeout: timeoutMs });
     try {
       db.exec(`PRAGMA busy_timeout = ${timeoutMs};`);
+      if (isFreshDb) {
+        // Must run before PRAGMA journal_mode = WAL initializes page 1 of a fresh DB
+        try {
+          db.exec("PRAGMA auto_vacuum = INCREMENTAL;");
+        } catch {}
+      }
       const modeRow = db.prepare("PRAGMA journal_mode").get();
       if (String(modeRow?.journal_mode || "").toLowerCase() !== "wal") {
         try {
@@ -867,18 +877,32 @@ export class StateStore {
     }
   }
 
-  pruneStale(days = 7, savingsDays = 180) {
+  pruneStale(days = 7, savingsDays = 180, snapshotDays = 1) {
     const cutoffMs = Date.now() - Math.max(1, days) * 86400000;
+    const snapCutoffMs = Date.now() - Math.max(1, Math.min(days, snapshotDays)) * 86400000;
     const savingsCutoffMs = Date.now() - Math.max(7, savingsDays) * 86400000;
     this._tx(() => {
       this._stmt("DELETE FROM file_reads WHERE read_at_ms < ?").run(cutoffMs);
-      this._stmt("DELETE FROM file_snapshots WHERE full_read_at_ms < ?").run(cutoffMs);
+      this._stmt("DELETE FROM file_snapshots WHERE full_read_at_ms < ?").run(snapCutoffMs);
       this._stmt("DELETE FROM outline_cache WHERE updated_at_ms < ?").run(cutoffMs);
       this._stmt("DELETE FROM savings_events WHERE ts_ms < ?").run(savingsCutoffMs);
       this._stmt(
         "DELETE FROM meta WHERE updated_at_ms < ? AND key NOT IN ('last_active_conv','last_active_user_at_ms','prev_main_active_conv','prev_main_user_at_ms','last_prune_ms','island_panel_conv','island_panel_signal_ms','island_manual_conv','island_manual_at_ms','island_manual_base_view_conv')"
       ).run(cutoffMs);
     });
+    try {
+      const av = Number(this.db.prepare("PRAGMA auto_vacuum").get()?.auto_vacuum || 0);
+      const fl = Number(this.db.prepare("PRAGMA freelist_count").get()?.freelist_count || 0);
+      if (av === 2 && fl > 0) {
+        this.db.exec("PRAGMA incremental_vacuum(128);");
+      } else if (av === 0 && fl >= 32) {
+        const pages = Number(this.db.prepare("PRAGMA page_count").get()?.page_count || 0);
+        if (pages <= 4096) {
+          this.db.exec("PRAGMA auto_vacuum = INCREMENTAL;");
+          this.db.exec("VACUUM;");
+        }
+      }
+    } catch {}
     this.checkpointWal("TRUNCATE");
   }
 }

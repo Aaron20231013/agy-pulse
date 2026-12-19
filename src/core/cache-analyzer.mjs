@@ -524,7 +524,7 @@ export function analyzeTranscriptCache(
     const cached = analysisCache.get(analysisKey);
     if (cached) {
       const clock = computeTtlClock(
-        cached.currentContextTokens > 0 ? { totalInput: cached.currentContextTokens } : null,
+        cached.turnCount > 0 && cached.currentContextTokens > 0 ? { totalInput: cached.currentContextTokens } : null,
         cached.lastTurnAtMs,
         cached.cacheTtlSec
       );
@@ -649,11 +649,12 @@ export function analyzeTranscriptCache(
       const gapSec = prevTurn && ts > 0 && prevTurn.tsMs > 0 ? Math.max(0, Math.round((ts - prevTurn.tsMs) / 1000)) : 0;
       const afterCompaction = sawCheckpointSincePrevTurn;
       sawCheckpointSincePrevTurn = false;
+      const isInheritedTurn = Boolean(forkCreatedAtMs > 0 && ts > 0 && ts < forkCreatedAtMs);
+      const isFirstPostForkTurn = Boolean(forkCreatedAtMs > 0 && !isInheritedTurn && prevTurn?.isInherited);
       const isColdStart =
         (allTurns.length === 0 && counts.cached === 0) ||
-        (afterCompaction && (counts.cached === 0 || hitRate < 0.7));
-
-      const isInheritedTurn = Boolean(forkCreatedAtMs > 0 && ts > 0 && ts < forkCreatedAtMs);
+        (afterCompaction && (counts.cached === 0 || hitRate < 0.7)) ||
+        (isFirstPostForkTurn && (counts.cached === 0 || hitRate < 0.7));
 
       if (inActiveWindow && prevActiveTurn) {
         const growth = counts.totalInput - prevActiveTurn.totalInput;
@@ -796,7 +797,7 @@ export function analyzeTranscriptCache(
   }
 
   const postForkAllTurns = forkCreatedAtMs > 0 ? allTurns.filter((t) => !t.isInherited) : allTurns;
-  const spectrumSourceTurns = postForkAllTurns.length > 0 ? postForkAllTurns : allTurns;
+  const spectrumSourceTurns = forkCreatedAtMs > 0 ? postForkAllTurns : allTurns;
   const visibleSpectrumTurns = spectrumSourceTurns.slice(-20);
   const bustsByCause = { ttl_expired: 0, prefix_change: 0, upstream_miss: 0, model_switch: 0, context_reset: 0 };
   let bustCount = 0;
@@ -817,18 +818,26 @@ export function analyzeTranscriptCache(
 
   // Weighted hit rate & prefix reuse rate:
   // - Non-forked sessions exclude turn 0 (initial cold start) when multiple turns exist.
-  // - Forked sessions with post-fork turns scope metrics to post-fork turns (already warm on inherited prefix).
+  // - Forked sessions scope turns/metrics strictly to post-fork turns; a first post-fork turn
+  //   is included in rateTurns only when it actually hits warm cache (not a cold start).
   const postForkActiveTurns = forkCreatedAtMs > 0 ? activeTurns.filter((t) => !t.isInherited) : activeTurns;
-  const metricTurns = postForkActiveTurns.length > 0 ? postForkActiveTurns : activeTurns;
-  const isPostForkSlice = forkCreatedAtMs > 0 && postForkActiveTurns.length > 0 && postForkActiveTurns.length < activeTurns.length;
-  const hasCacheSample = isPostForkSlice
+  const metricTurns = forkCreatedAtMs > 0 ? postForkActiveTurns : activeTurns;
+  const hasInheritedActive = forkCreatedAtMs > 0 && activeTurns.some((t) => t.isInherited);
+  const firstPostForkWarm = hasInheritedActive && metricTurns.length > 0 && !metricTurns[0].isColdStart;
+  const hasCacheSample = firstPostForkWarm
     ? true
-    : metricTurns.length > 1 || (metricTurns.length === 1 && metricTurns[0].cachedTokens > 0);
+    : metricTurns.length > 1 || (metricTurns.length === 1 && metricTurns[0].cachedTokens > 0 && !metricTurns[0].isColdStart);
   let sumCached = 0;
   let sumTotal = 0;
   let sumReuseWeighted = 0;
   let sumReuseDenom = 0;
-  const rateTurns = isPostForkSlice ? metricTurns : metricTurns.length > 1 ? metricTurns.slice(1) : metricTurns;
+  const rateTurns = firstPostForkWarm
+    ? metricTurns
+    : metricTurns.length > 1
+      ? metricTurns.slice(1)
+      : hasCacheSample
+        ? metricTurns
+        : [];
   for (let i = 0; i < rateTurns.length; i++) {
     const t = rateTurns[i];
     sumCached += t.cachedTokens;
@@ -839,10 +848,11 @@ export function analyzeTranscriptCache(
   }
   const weightedHitRate = sumTotal > 0 ? Number((sumCached / sumTotal).toFixed(4)) : 0;
   const weightedPrefixReuseRate = sumReuseDenom > 0 ? Number((sumReuseWeighted / sumReuseDenom).toFixed(4)) : weightedHitRate;
-  const lastTurnHitRate = lastTurn ? lastTurn.hitRate : 0;
+  const lastMetricTurn = metricTurns[metricTurns.length - 1] || null;
+  const lastTurnHitRate = lastMetricTurn ? lastMetricTurn.hitRate : 0;
 
-  const lastTurnTs = lastTurn?.tsMs || mtimeMs || 0;
-  const { idleSec, ttlRemainingSec, ttlStatus } = computeTtlClock(lastTurn, lastTurnTs, effectiveTtlSec);
+  const lastTurnTs = lastMetricTurn ? lastMetricTurn.tsMs || mtimeMs || 0 : 0;
+  const { idleSec, ttlRemainingSec, ttlStatus } = computeTtlClock(lastMetricTurn, lastTurnTs, effectiveTtlSec);
   const effectiveTurnCount = metricTurns.length;
   const hitTone = computeDisplayHitTone({
     hasCacheSample,
@@ -955,8 +965,8 @@ export function analyzeTranscriptCache(
     hitTone,
     dotTone,
     lastTurnHitRate,
-    lastTurnCachedTokens: lastTurn ? lastTurn.cachedTokens : 0,
-    lastTurnUncachedTokens: lastTurn ? lastTurn.uncachedTokens : 0,
+    lastTurnCachedTokens: lastMetricTurn ? lastMetricTurn.cachedTokens : 0,
+    lastTurnUncachedTokens: lastMetricTurn ? lastMetricTurn.uncachedTokens : 0,
     bustCount,
     bustsByCause,
     cacheTtlSec: effectiveTtlSec,
@@ -983,7 +993,7 @@ export function analyzeTranscriptCache(
     _childIds: childIds
   };
 
-  if (analysisKey && !remoteFetchPending) {
+  if (analysisKey && !remoteFetchPending && !meta?.hadDbError) {
     analysisCache.set(analysisKey, result);
   }
   return result;

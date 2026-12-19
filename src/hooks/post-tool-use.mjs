@@ -37,6 +37,32 @@ function stripVerifySection(text) {
   return m ? s.slice(0, m.index) : s;
 }
 
+function extractResponseText(toolResponse) {
+  if (typeof toolResponse === "string") return toolResponse;
+  if (!toolResponse || typeof toolResponse !== "object") return "";
+  if (Array.isArray(toolResponse.content)) {
+    const joined = toolResponse.content
+      .map((part) => (part && typeof part.text === "string" ? part.text : ""))
+      .filter(Boolean)
+      .join("\n");
+    if (joined) return joined;
+  }
+  if (typeof toolResponse.text === "string") return toolResponse.text;
+  return JSON.stringify(toolResponse);
+}
+
+function isVerifyOnlyFailure(toolResponse) {
+  const full = extractResponseText(toolResponse);
+  const m = /(?:\\r\\n|\\n|\r?\n){2}--- Verify ---/.exec(full);
+  if (!m) return false;
+  const editBody = full.slice(0, m.index).trim();
+  if (!editBody) return false;
+  if (/(?:aborted atomic|target not found|no match|could not find|mismatch|hunk\[\d+\].*failed|\bfailed to\b|\bskipped\s*\(\d+\):)/i.test(editBody)) {
+    return false;
+  }
+  return /^(?:edit|create|overwrite)\s+/im.test(editBody);
+}
+
 function isCancelledResponse(toolResponse, raw) {
   if (raw?.cancelled === true || raw?.canceled === true) return true;
   if (typeof raw?.error === "string" && /(?:user cancelled|cancelled by user|canceled by user|operation cancelled|aborted by user)/i.test(raw.error)) {
@@ -53,6 +79,7 @@ function isCancelledResponse(toolResponse, raw) {
 }
 
 function isFailedResponse(toolResponse, raw) {
+  if (isVerifyOnlyFailure(toolResponse)) return false;
   if (raw?.is_error || raw?.isError || raw?.error || String(raw?.status || "").toUpperCase() === "ERROR") return true;
   if (!toolResponse) return false;
   if (typeof toolResponse === "object") {

@@ -11,6 +11,9 @@ function getRootActivityMtime(dir) {
   for (const rel of ["conversation_summaries.db", "conversation_summaries.db-wal", "brain", "annotations"]) {
     try {
       const st = fs.statSync(path.join(dir, rel));
+      // SQLite touches a 0-byte -wal file even on read-only opens; ignore empty WAL files
+      // so passive inspection never flips which Antigravity root appears most recently active.
+      if (rel === "conversation_summaries.db-wal" && st.size <= 0) continue;
       if (st.mtimeMs > best) best = st.mtimeMs;
     } catch {}
   }
@@ -378,7 +381,7 @@ export function getSummariesDbStamp(root) {
   const mainStamp = getFileStamp(dbPath);
   if (!mainStamp) return "";
   const walStamp = getFileStamp(`${dbPath}-wal`);
-  return walStamp ? `${mainStamp}|${walStamp}` : mainStamp;
+  return walStamp && !walStamp.endsWith(":0") ? `${mainStamp}|${walStamp}` : mainStamp;
 }
 
 export function getSummariesDbStampForEnv(env = process.env) {
@@ -871,7 +874,8 @@ function collectRecentMainFromRoot(root, poolLimit, { env, dataDir }) {
             cols.has("workspace_uris") ? "workspace_uris" : "'' AS workspace_uris",
             cols.has("status") ? "status" : "'' AS status",
             cols.has("last_modified_time") ? "last_modified_time" : "'' AS last_modified_time",
-            cols.has("last_user_input_time") ? "last_user_input_time" : "'' AS last_user_input_time"
+            cols.has("last_user_input_time") ? "last_user_input_time" : "'' AS last_user_input_time",
+            cols.has("raw_summary") ? "raw_summary" : "NULL AS raw_summary"
           ].join(", ");
           const whereParts = ["1=1"];
           if (cols.has("parent_conversation_id")) whereParts.push("(parent_conversation_id IS NULL OR parent_conversation_id = '')");
@@ -895,6 +899,8 @@ function collectRecentMainFromRoot(root, poolLimit, { env, dataDir }) {
             seen.add(id);
             const wsPath = decodeWorkspaceUri(String(row.workspace_uris || ""));
             const title = String(row.title || "").trim();
+            const forkMeta = parseRawSummaryForkMeta(row.raw_summary);
+            const forkedFromConversationId = forkMeta.forkedFromConversationId || "";
             items.push({
               _root: root,
               conversationId: id,
@@ -902,6 +908,8 @@ function collectRecentMainFromRoot(root, poolLimit, { env, dataDir }) {
               workspacePath: wsPath,
               workspaceName: wsPath ? path.basename(wsPath) : "",
               status: String(row.status || ""),
+              forkedFromConversationId,
+              isFork: Boolean(forkedFromConversationId),
               lastUserInputAtMs: parseSqlDateMs(String(row.last_user_input_time || "")),
               lastUserViewAtMs: 0,
               lastModifiedAtMs: parseSqlDateMs(String(row.last_modified_time || "")),
