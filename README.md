@@ -2,13 +2,13 @@
 
 **English** | [简体中文](./README.zh-CN.md)
 
-**Zero-dependency KV-Cache guard, batched MCP toolkit, and native frosted-glass Dynamic Island monitor for Google Antigravity.**
+**agy-pulse aims to help Google Antigravity complete the same task with less context while keeping the plugin's own footprint small.** It has no third-party npm dependencies.
 
-`agy-pulse` is a clean-room, open-source Antigravity plugin designed around three principles:
+1. **Reduce tool output.** Batch searches, condense command results, and request outlines or code slices as needed. For large files and verbose logs, keep key results and show where to resume.
+2. **Protect the cache.** Keep the session prefix stable, avoid redundant reads, and block isolated background wake-ups when a large session's cache is cold.
+3. **Make monitoring optional.** The side pane and Dynamic Island show cache health and estimated costs. Run `npm run install:plugin -- --no-sidecar` for the core tools and hooks alone, or set `"islandAutoLaunch": false` to keep the side pane without automatically launching the island.
 
-1. **Preserve Prompt / KV-Cache Hit Rates** — keeps session prefixes deterministic, blocks isolated cold-cache idle wake-ups at high context, and warns against multimodal cache busting in long main sessions.
-2. **Stop Context Bloat Before It Enters the Window** — compacts verbose CLI output (`git diff`, test runners, builds), blocks blind reads on huge or generated files while returning free symbol outlines, deduplicates unchanged re-reads, and serves compact unified diffs when a previously read file changes.
-3. **Make Cache Health & API Cost Visible at a Glance** — pairs a dark/light native popover side pane (with a two-row header toolbar, instant `EN / 中` language switch, live session API spend & savings in USD, and an interactive 20-turn cache hit spectrum) with a native macOS frosted-glass Dynamic Island (`NSVisualEffectView`) and Windows WPF floating bar.
+The dashboard estimates savings. Assessing net savings also requires counting plugin rules, tool definitions, follow-up reads after truncation, and retries. The [roadmap (Chinese)](./docs/TODO.md) prioritizes reducing these costs and the plugin's memory and CPU use.
 
 ## Preview
 
