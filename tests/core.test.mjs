@@ -440,6 +440,33 @@ test("state-db: reads, snapshots, per-file savings budget, WAL/user_version, nes
         sliceRawBytes: 5000
       });
       assert.equal(store.getSavingsSummary("conv-deduct-only").session.savedBytes, 3800);
+      assert.equal(store.hasActiveFileReadSaving("conv-deduct-only", directFile), true);
+      // Promoting a prior smaller deductOnly slice row with a whole-file baseline merges into one row (no duplicate)
+      store.recordFileReadSaving({
+        sessionId: "conv-deduct-only",
+        kind: "read_guard_large",
+        tool: "read_file",
+        filePath: directFile,
+        fileSize: 35000,
+        returnedBytes: 12000
+      });
+      assert.equal(store.getSavingsSummary("conv-deduct-only").session.rawBytes, 35000);
+      assert.equal(store.getSavingsSummary("conv-deduct-only").session.returnedBytes, 13200);
+      assert.equal(store.getSavingsSummary("conv-deduct-only").session.savedBytes, 21800);
+      assert.equal(store.getSessionSavingEvents("conv-deduct-only").length, 1);
+      // Deducting the remaining unread budget clears hasActiveFileReadSaving
+      store.recordFileReadSaving({
+        sessionId: "conv-deduct-only",
+        kind: "read_guard_large",
+        tool: "read_file",
+        filePath: directFile,
+        fileSize: 35000,
+        returnedBytes: 25000,
+        deductOnly: true,
+        sliceRawBytes: 0
+      });
+      assert.equal(store.getSavingsSummary("conv-deduct-only").session.savedBytes, 0);
+      assert.equal(store.hasActiveFileReadSaving("conv-deduct-only", directFile), false);
 
       // Nested workspace attribution prefers more specific child workspace; root "/" ignored
       const monoRoot = path.join(sb.root, "mono");

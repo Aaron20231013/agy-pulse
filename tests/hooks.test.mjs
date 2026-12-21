@@ -235,6 +235,137 @@ test("hooks: session-start, dedup, failed-edit unlock, diff-read redaction, pagi
     assert.match(blindLarge.hookSpecificOutput.permissionDecisionReason, /hugeEntry/);
     assert.match(blindLarge.hookSpecificOutput.permissionDecisionReason, /<= 400 lines/);
 
+    // 4b. Large file with EndLine past EOF clamps to actual totalLines instead of false-blocking
+    const denseShortLarge = path.join(sb.workDir, "dense-output.txt");
+    fs.writeFileSync(
+      denseShortLarge,
+      `${Array.from({ length: 320 }, (_, i) => `L${i + 1}: ${"payload_chunk_".repeat(11)}`).join("\n")}\n`,
+      "utf8"
+    );
+    assert.ok(fs.statSync(denseShortLarge).size > 46080);
+    const eofClampedAllow = runHookScript(
+      "src/hooks/pre-tool-use.mjs",
+      {
+        common: { conversationId: "conv-eof-clamp", cwd: sb.workDir },
+        toolCall: { name: "read_file", args: { Path: denseShortLarge, StartLine: 75, EndLine: 600 } }
+      },
+      sb.env
+    );
+    assert.equal(eofClampedAllow.decision, "allow", "246 effective lines (75..320) must not be blocked as 526 lines");
+    assert.equal(eofClampedAllow.overwrite, undefined);
+    withStore(sb.dataDir, (st) => {
+      assert.equal(st.getSessionSavingEvents("conv-eof-clamp").length, 0);
+    });
+
+    // Tail read exceeding EOF clamps into <=400 allow or 401..500 soft-cap, and >500 deny reports clamped span
+    const tailAllow = runHookScript(
+      "src/hooks/pre-tool-use.mjs",
+      {
+        common: { conversationId: "conv-eof-clamp", cwd: sb.workDir },
+        toolCall: { name: "read_file", args: { Path: hugeVue, StartLine: 1800, EndLine: 2600 } }
+      },
+      sb.env
+    );
+    assert.equal(tailAllow.decision, "allow");
+    assert.equal(tailAllow.overwrite, undefined, "204 effective tail lines must not be blocked");
+
+    const tailSoftCap = runHookScript(
+      "src/hooks/pre-tool-use.mjs",
+      {
+        common: { conversationId: "conv-eof-clamp", cwd: sb.workDir },
+        toolCall: { name: "read_file", args: { Path: hugeVue, StartLine: 1550, EndLine: 2600 } }
+      },
+      sb.env
+    );
+    assert.equal(tailSoftCap.decision, "allow");
+    assert.equal(tailSoftCap.overwrite?.EndLine, 1949, "454 effective tail lines should soft-cap to 400 lines");
+
+    const mediumLarge = path.join(sb.workDir, "medium-large-650.txt");
+    fs.writeFileSync(
+      mediumLarge,
+      `${Array.from({ length: 650 }, (_, i) => `L${i + 1}: ${"detail_entry_".repeat(6)}`).join("\n")}\n`,
+      "utf8"
+    );
+    assert.ok(fs.statSync(mediumLarge).size > 46080);
+    const clampedDeny = runHookScript(
+      "src/hooks/pre-tool-use.mjs",
+      { conversation_id: "conv-eof-clamp", cwd: sb.workDir, tool_name: "read_file", tool_input: { Path: mediumLarge, StartLine: 1, EndLine: 900 } },
+      sb.env
+    );
+    assert.equal(clampedDeny.hookSpecificOutput?.permissionDecision, "deny");
+    assert.match(clampedDeny.hookSpecificOutput.permissionDecisionReason, /650 lines > 400-line limit/);
+
+    const shortNoiseLog = path.join(sb.workDir, "short-wide.log");
+    fs.writeFileSync(
+      shortNoiseLog,
+      `${Array.from({ length: 200 }, (_, i) => `log_${i}: ${"x".repeat(100)}`).join("\n")}\n`,
+      "utf8"
+    );
+    assert.ok(fs.statSync(shortNoiseLog).size > 16384);
+    const noiseClampedAllow = runHookScript(
+      "src/hooks/pre-tool-use.mjs",
+      {
+        common: { conversationId: "conv-eof-clamp", cwd: sb.workDir },
+        toolCall: { name: "read_file", args: { Path: shortNoiseLog, StartLine: 1, EndLine: 500 } }
+      },
+      sb.env
+    );
+    assert.equal(noiseClampedAllow.decision, "allow", "200-line noise file with EndLine=500 should clamp to <=400 and allow");
+
+    // 4c. Follow-up allowed read_file slices deduct prior read_head_cap / read_guard_large savings (CRLF-exact)
+    const crlfHeadFile = path.join(sb.workDir, "crlf-capped.js");
+    fs.writeFileSync(
+      crlfHeadFile,
+      `${Array.from({ length: 500 }, (_, i) => `export const row_${i} = "${"v".repeat(40)}";`).join("\r\n")}\r\n`,
+      "utf8"
+    );
+    const crlfCap = runHookScript(
+      "src/hooks/pre-tool-use.mjs",
+      { common: { conversationId: "conv-deduct", cwd: sb.workDir }, toolCall: { name: "read_file", args: { Path: crlfHeadFile } } },
+      sb.env
+    );
+    assert.equal(crlfCap.overwrite?.EndLine, 250);
+    const beforeFollowup = withStore(sb.dataDir, (st) => st.getSavingsSummary("conv-deduct").session.savedBytes);
+    assert.ok(beforeFollowup > 10000, `expected >10KB head-cap saving before follow-up, got ${beforeFollowup}`);
+    const crlfRest = runHookScript(
+      "src/hooks/pre-tool-use.mjs",
+      {
+        common: { conversationId: "conv-deduct", cwd: sb.workDir },
+        toolCall: { name: "read_file", args: { Path: crlfHeadFile, StartLine: 251, EndLine: 500 } }
+      },
+      sb.env
+    );
+    assert.equal(crlfRest.decision, "allow");
+    assert.equal(
+      withStore(sb.dataDir, (st) => st.getSavingsSummary("conv-deduct").session.savedBytes),
+      0,
+      "reading the full remainder of a head-capped CRLF file must deduct savings to 0"
+    );
+
+    const denyThenSlice = runHookScript(
+      "src/hooks/pre-tool-use.mjs",
+      { conversation_id: "conv-deduct", cwd: sb.workDir, tool_name: "read_file", tool_input: { Path: hugeVue } },
+      sb.env
+    );
+    assert.equal(denyThenSlice.hookSpecificOutput?.permissionDecision, "deny");
+    const savedAfterDeny = withStore(sb.dataDir, (st) => st.getSavingsSummary("conv-deduct").session.savedBytes);
+    assert.ok(savedAfterDeny > 40000);
+    runHookScript(
+      "src/hooks/pre-tool-use.mjs",
+      { conversation_id: "conv-deduct", cwd: sb.workDir, tool_name: "read_file", tool_input: { Path: hugeVue, StartLine: 1, EndLine: 200 } },
+      sb.env
+    );
+    const savedAfterSlice1 = withStore(sb.dataDir, (st) => st.getSavingsSummary("conv-deduct").session.savedBytes);
+    assert.ok(savedAfterSlice1 > 0 && savedAfterSlice1 < savedAfterDeny - 5000, `expected slice deduction, ${savedAfterDeny} -> ${savedAfterSlice1}`);
+    // Partial StartLine-only continuation also deducts from remaining unread budget
+    runHookScript(
+      "src/hooks/pre-tool-use.mjs",
+      { conversation_id: "conv-deduct", cwd: sb.workDir, tool_name: "read_file", tool_input: { Path: hugeVue, StartLine: 201 } },
+      sb.env
+    );
+    const savedAfterPartial = withStore(sb.dataDir, (st) => st.getSavingsSummary("conv-deduct").session.savedBytes);
+    assert.ok(savedAfterPartial < savedAfterSlice1 - 10000, `expected partial-start deduction, ${savedAfterSlice1} -> ${savedAfterPartial}`);
+
     // Verify diag logs recorded accurately
     const logs = readDiagLogs(sb.dataDir);
     const capLog = logs.find((l) => l.event === "pre_tool_action" && l.kind === "read_head_cap");

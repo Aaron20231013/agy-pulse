@@ -14,6 +14,8 @@ const SOFT_CAP_EXPLICIT_RANGE_LINES = 500;
 const READ_HEAD_MIN_SAVINGS_BYTES = 4096;
 const READ_HEAD_MIN_SAVINGS_RATIO = 0.15;
 const READ_FILE_MAX_BYTES = 46080;
+const MAX_LINE_COUNT_SCAN_BYTES = 4 * 1024 * 1024;
+const LINE_COUNT_CHUNK_BYTES = 65536;
 const NOISE_EXTS = new Set([".lock", ".map", ".svg", ".csv", ".tsv", ".log", ".har", ".snap"]);
 const NOISE_NAMES = new Set(["package-lock.json", "yarn.lock", "pnpm-lock.yaml", "cargo.lock", "poetry.lock", "composer.lock"]);
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"]);
@@ -190,6 +192,102 @@ function clampRecordedRangeEnd(absPath, reqStart, reqEnd, fileSize) {
   } catch {
     return reqEnd;
   }
+}
+
+function countFileLinesUpTo(absPath, stopAt) {
+  if (!absPath || !Number.isFinite(stopAt) || stopAt <= 0) return null;
+  let fd;
+  try {
+    fd = fs.openSync(absPath, "r");
+    const buf = Buffer.allocUnsafe(LINE_COUNT_CHUNK_BYTES);
+    let newlines = 0;
+    let totalBytes = 0;
+    let lastByte = -1;
+    while (totalBytes < MAX_LINE_COUNT_SCAN_BYTES) {
+      const toRead = Math.min(buf.length, MAX_LINE_COUNT_SCAN_BYTES - totalBytes);
+      const n = fs.readSync(fd, buf, 0, toRead, totalBytes);
+      if (n <= 0) {
+        if (totalBytes === 0) return 0;
+        return lastByte === 0x0a ? newlines : newlines + 1;
+      }
+      totalBytes += n;
+      lastByte = buf[n - 1];
+      const view = n < buf.length ? buf.subarray(0, n) : buf;
+      let idx = 0;
+      while (idx < n) {
+        const nl = view.indexOf(0x0a, idx);
+        if (nl === -1) break;
+        newlines += 1;
+        if (newlines >= stopAt) return stopAt;
+        idx = nl + 1;
+      }
+    }
+    const probe = Buffer.allocUnsafe(1);
+    const more = fs.readSync(fd, probe, 0, 1, totalBytes);
+    if (more <= 0) {
+      return lastByte === 0x0a ? newlines : newlines + 1;
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+  }
+}
+
+function measureAllowedReadBytes(absPath, fileSize, { reqStart = 1, reqEnd = 0, byteOffset = 0 } = {}) {
+  if (!absPath || fileSize <= 0) return 0;
+  const effStart = Math.max(1, Math.floor(Number(reqStart) || 1));
+  const effEnd = reqEnd > 0 ? Math.max(effStart, Math.floor(Number(reqEnd))) : effStart + 799;
+  const offset = Math.max(0, Math.floor(Number(byteOffset) || 0));
+  if (fileSize > MAX_LINE_COUNT_SCAN_BYTES) {
+    const estRange = Math.min(fileSize, Math.max(1, effEnd - effStart + 1) * 64);
+    return Math.min(READ_FILE_MAX_BYTES, Math.max(0, estRange - offset));
+  }
+  try {
+    const content = fs.readFileSync(absPath, "utf8");
+    const hasTrailingNl = content.endsWith("\n");
+    const rawLines = content.split("\n");
+    const totalLines = hasTrailingNl ? rawLines.length - 1 : rawLines.length;
+    const startIdx = effStart - 1;
+    if (startIdx >= totalLines) return 0;
+    const endIdx = Math.min(totalLines - 1, effEnd - 1);
+    let rangeBytes = 0;
+    const stopAt = offset + READ_FILE_MAX_BYTES;
+    for (let i = startIdx; i <= endIdx; i++) {
+      const hasNl = i < totalLines - 1 || hasTrailingNl;
+      rangeBytes += Buffer.byteLength(rawLines[i], "utf8") + (hasNl ? 1 : 0);
+      if (rangeBytes >= stopAt) {
+        return READ_FILE_MAX_BYTES;
+      }
+    }
+    return Math.min(READ_FILE_MAX_BYTES, Math.max(0, rangeBytes - offset));
+  } catch {
+    const estRange = Math.min(fileSize, Math.max(1, effEnd - effStart + 1) * 64);
+    return Math.min(READ_FILE_MAX_BYTES, Math.max(0, estRange - offset));
+  }
+}
+
+function deductActiveFileReadSaving(ctx, store, absPath, fileSize, opts) {
+  if (!store || !store.hasActiveFileReadSaving(ctx.sessionId, absPath)) return 0;
+  const bytes = measureAllowedReadBytes(absPath, fileSize, opts);
+  if (bytes <= 0) return 0;
+  store.recordFileReadSaving({
+    sessionId: ctx.sessionId,
+    worktree: ctx.cwd,
+    kind: "read_guard_large",
+    tool: ctx.toolName,
+    filePath: absPath,
+    fileSize: Math.min(fileSize, READ_FILE_MAX_BYTES),
+    returnedBytes: bytes,
+    deductOnly: true,
+    sliceRawBytes: 0
+  });
+  return bytes;
 }
 
 function logAction(cfg, fields, level = "info") {
@@ -369,11 +467,27 @@ function tryDiffRead({ ctx, cfg, store, absPath, st, prevRead, isSensitive, isSu
 }
 
 function applyLargeFileGuard({ ctx, cfg, store, absPath, st, isSensitive, hasExplicitRange, reqStart, reqEnd, turnSeq, latestContextTokens, deny, allowWithUpdate }) {
-  const rangeSpan = hasExplicitRange ? reqEnd - reqStart + 1 : Infinity;
-  const isBlindRead = !hasExplicitRange || rangeSpan > MAX_EXPLICIT_RANGE_LINES;
+  const rawRangeSpan = hasExplicitRange ? reqEnd - reqStart + 1 : Infinity;
+  const isBlindRead = !hasExplicitRange || rawRangeSpan > MAX_EXPLICIT_RANGE_LINES;
   if (cfg.readGuard === false || !isBlindRead) return null;
 
-  if (isNoiseFile(absPath, st.size) && st.size > cfg.noiseMaxReadBytes) {
+  const isNoiseOversized = isNoiseFile(absPath, st.size) && st.size > cfg.noiseMaxReadBytes;
+  const isLargeOversized = st.size > cfg.maxReadBytes;
+
+  let effectiveEnd = reqEnd;
+  let rangeSpan = rawRangeSpan;
+  if (hasExplicitRange && (isNoiseOversized || isLargeOversized)) {
+    const totalLines = countFileLinesUpTo(absPath, reqEnd);
+    if (totalLines !== null) {
+      effectiveEnd = Math.min(reqEnd, totalLines);
+      rangeSpan = Math.max(0, effectiveEnd - reqStart + 1);
+      if (rangeSpan <= MAX_EXPLICIT_RANGE_LINES) {
+        return null;
+      }
+    }
+  }
+
+  if (isNoiseOversized) {
     const outline = getOrBuildCachedOutline(store, absPath, st, cfg, { sensitive: isSensitive });
     const outBytes = Buffer.byteLength(outline, "utf8");
     store.recordFileReadSaving({
@@ -399,7 +513,7 @@ function applyLargeFileGuard({ ctx, cfg, store, absPath, st, isSensitive, hasExp
     );
   }
 
-  if (st.size > cfg.maxReadBytes) {
+  if (isLargeOversized) {
     // When the caller already requested an explicit slice that only slightly exceeds 400 lines
     // (401..500 lines), gently cap EndLine to 400 lines instead of failing the call with a deny.
     if (hasExplicitRange && rangeSpan > MAX_EXPLICIT_RANGE_LINES && rangeSpan <= SOFT_CAP_EXPLICIT_RANGE_LINES) {
@@ -407,7 +521,7 @@ function applyLargeFileGuard({ ctx, cfg, store, absPath, st, isSensitive, hasExp
       const startKey = useLower ? "startLine" : "StartLine";
       const endKey = useLower ? "endLine" : "EndLine";
       const cappedEnd = reqStart + MAX_EXPLICIT_RANGE_LINES - 1;
-      const slice = measureRangeSlice(absPath, reqStart, cappedEnd, st.size, reqEnd);
+      const slice = measureRangeSlice(absPath, reqStart, cappedEnd, st.size, effectiveEnd);
       store.upsertFileRead({
         sessionId: ctx.sessionId,
         subagentId: ctx.subagentId,
@@ -445,7 +559,7 @@ function applyLargeFileGuard({ ctx, cfg, store, absPath, st, isSensitive, hasExp
       });
       return allowWithUpdate(
         { [startKey]: reqStart, [endKey]: cappedEnd },
-        `[agy-pulse] Capped read range of ${path.basename(absPath)} from L${reqStart}-L${reqEnd} to L${reqStart}-L${cappedEnd} (<= ${MAX_EXPLICIT_RANGE_LINES} lines/call; continue from L${cappedEnd + 1} if needed).`
+        `[agy-pulse] Capped read range of ${path.basename(absPath)} from L${reqStart}-L${effectiveEnd} to L${reqStart}-L${cappedEnd} (<= ${MAX_EXPLICIT_RANGE_LINES} lines/call; continue from L${cappedEnd + 1} if needed).`
       );
     }
 
@@ -590,6 +704,13 @@ export function handleReadFile(ctx, cfg, store, { deny, allowWithUpdate }) {
   const hasPartialStart = startLine > 0 && endLine <= 0;
 
   if (!isMultimodal && (hasByteOffset || hasPartialStart || isInvertedRange)) {
+    if (!isInvertedRange) {
+      deductActiveFileReadSaving(ctx, store, absPath, st.size, {
+        reqStart: startLine > 0 ? startLine : 1,
+        reqEnd: hasExplicitRange ? endLine : 0,
+        byteOffset: hasByteOffset ? byteOffset : 0
+      });
+    }
     return {};
   }
 
@@ -657,6 +778,12 @@ export function handleReadFile(ctx, cfg, store, { deny, allowWithUpdate }) {
   });
   if (largeVerdict) return largeVerdict;
 
+  const deductedBytes = deductActiveFileReadSaving(ctx, store, absPath, st.size, {
+    reqStart,
+    reqEnd: hasExplicitRange ? reqEnd : 0,
+    byteOffset: 0
+  });
+
   // Record allowed read and optional snapshot (never store sensitive file contents in SQLite)
   let isFull = !hasExplicitRange && st.size <= READ_FILE_MAX_BYTES;
   let recordedEnd = hasExplicitRange ? clampRecordedRangeEnd(absPath, reqStart, reqEnd, st.size) : reqEnd;
@@ -683,9 +810,12 @@ export function handleReadFile(ctx, cfg, store, { deny, allowWithUpdate }) {
     } catch {}
   }
 
-  const recordedBytes = hasExplicitRange
-    ? Math.min(st.size, Math.max(256, (reqEnd - reqStart + 1) * 64))
-    : st.size;
+  const recordedBytes =
+    deductedBytes > 0
+      ? deductedBytes
+      : hasExplicitRange
+        ? Math.min(st.size, Math.max(256, (reqEnd - reqStart + 1) * 64))
+        : st.size;
   store.upsertFileRead({
     sessionId: ctx.sessionId,
     subagentId: ctx.subagentId,

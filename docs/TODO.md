@@ -48,3 +48,9 @@
 ## `v1.4.1`（2026-12-21）
 
 - [x] **修复 `formatToolCallLabel` 将 `run_command` 命令行按路径切分并输出转义碎片的问题**（`src/core/cache-analyzer.mjs`）：路径缩短仅作用于 `Path` / `path` / `AbsolutePath` / `FilePath` / `TargetFile`，非路径命令优先展示 `toolSummary` 并安全跳过空引号回退，清理截断导致的尾随转义引号 `\"`、残缺 `\uXXXX` / 孤立 `\` 并解码合法 `\uXXXX` 与换行。
+
+## `v1.4.2`（2026-12-21）
+
+- [x] **修复大文件/噪声文件显式范围守卫未按实际总行数钳制 `EndLine` 导致误拦截**（`src/hooks/guards/read-guard.mjs`）：新增流式换行计数 `countFileLinesUpTo`（按 `reqEnd` 提前截止、单次扫描上限 4 MiB），按 `min(reqEnd, totalLines)` 计算真实跨度后再决定放行、`401..500` 软截断或拒绝，消除小行数大字节文件与文件尾段读取误拒及提示行数自相矛盾。
+- [x] **修复放行的后续 `read_file` 分片读取未扣减前序守卫节省量**（`src/hooks/guards/read-guard.mjs`、`src/core/state-db.mjs`）：新增索引查询 `hasActiveFileReadSaving` 与精确字节统计 `measureAllowedReadBytes`（兼容 LF/CRLF 及 `StartLine`/`ByteOffset` 续读），在当前压缩窗口内存在活跃同文件守卫记录时按实际读取字节调用 `recordFileReadSaving(..., { deductOnly: true, sliceRawBytes: 0 })` 扣减，避免读完全文仍虚计节省。
+- [x] **修复同窗口内先局部 `deductOnly` 切片、后整文件基线守卫产生双行记录**（`src/core/state-db.mjs`）：`recordFileReadSaving` 按同窗口最新同文件记录原地合并，非 `deductOnly` 路径按 `max(existing.raw_bytes, raw)` 升级基线并累加 `returned_bytes`，避免单文件 `raw_bytes` 超出基线上限。

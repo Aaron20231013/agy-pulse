@@ -594,6 +594,27 @@ export class StateStore {
     );
   }
 
+  hasActiveFileReadSaving(sessionId, filePath) {
+    this.open();
+    const sid = String(sessionId || "default");
+    const normPath = normalizePathKey(filePath);
+    if (!normPath) return false;
+    const windowRow = this._stmt("SELECT value_json FROM meta WHERE key = ?").get(`read_window_id:${sid}`);
+    let windowId = 0;
+    if (windowRow) {
+      try {
+        windowId = safeInt(JSON.parse(windowRow.value_json), 0);
+      } catch {}
+    }
+    const row = this._stmt(
+      `SELECT 1 FROM savings_events
+       WHERE session_id = ? AND path = ? AND id > ? AND saved_bytes > 0
+         AND kind IN ('read_head_cap', 'mcp_read_slices', 'read_guard_large', 'read_guard_noise', 'shell_dump_guard')
+       LIMIT 1`
+    ).get(sid, normPath, windowId);
+    return Boolean(row);
+  }
+
   /**
    * Tracks per-file read savings within the active compaction window so sequential
    * read_head_cap / read_guard_* / mcp_read_slices calls on the same unchanged file
@@ -638,27 +659,23 @@ export class StateStore {
           windowId = safeInt(JSON.parse(windowRow.value_json), 0);
         } catch {}
       }
-      const existing = deductOnly
-        ? this._stmt(
-            `SELECT id, raw_bytes, returned_bytes, saved_bytes
-             FROM savings_events
-             WHERE session_id = ? AND path = ? AND id > ?
-               AND kind IN ('read_head_cap', 'mcp_read_slices', 'read_guard_large', 'read_guard_noise', 'shell_dump_guard')
-             ORDER BY id DESC LIMIT 1`
-          ).get(sid, normPath, windowId)
-        : this._stmt(
-            `SELECT id, raw_bytes, returned_bytes, saved_bytes
-             FROM savings_events
-             WHERE session_id = ? AND path = ? AND raw_bytes = ? AND id > ?
-               AND kind IN ('read_head_cap', 'mcp_read_slices', 'read_guard_large', 'read_guard_noise', 'shell_dump_guard')
-             ORDER BY id DESC LIMIT 1`
-          ).get(sid, normPath, raw, windowId);
+      const existing = this._stmt(
+        `SELECT id, raw_bytes, returned_bytes, saved_bytes
+         FROM savings_events
+         WHERE session_id = ? AND path = ? AND id > ?
+           AND kind IN ('read_head_cap', 'mcp_read_slices', 'read_guard_large', 'read_guard_noise', 'shell_dump_guard')
+         ORDER BY id DESC LIMIT 1`
+      ).get(sid, normPath, windowId);
 
       if (existing) {
-        // Clamp returned_bytes to raw_bytes so saved_bytes == raw_bytes - returned_bytes always holds
-        const nextRet = Math.min(safeInt(existing.raw_bytes), safeInt(existing.returned_bytes) + ret);
-        const nextSaved = Math.max(0, safeInt(existing.raw_bytes) - nextRet);
-        this._stmt("UPDATE savings_events SET returned_bytes = ?, saved_bytes = ? WHERE id = ?").run(
+        // When a non-deductOnly whole-file guard/outline follows a smaller deductOnly local-slice row
+        // in the same window, promote the single row to the whole-file baseline instead of inserting a duplicate.
+        const nextRaw = deductOnly ? safeInt(existing.raw_bytes) : Math.max(safeInt(existing.raw_bytes), raw);
+        // Clamp returned_bytes to nextRaw so saved_bytes == raw_bytes - returned_bytes always holds
+        const nextRet = Math.min(nextRaw, safeInt(existing.returned_bytes) + ret);
+        const nextSaved = Math.max(0, nextRaw - nextRet);
+        this._stmt("UPDATE savings_events SET raw_bytes = ?, returned_bytes = ?, saved_bytes = ? WHERE id = ?").run(
+          nextRaw,
           nextRet,
           nextSaved,
           existing.id
