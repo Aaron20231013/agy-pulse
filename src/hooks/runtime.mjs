@@ -284,11 +284,15 @@ export function syncTranscriptToStore(ctx, store, { config = null, force = false
       logDiag("hook", "compaction_cache_reset", { sessionId: ctx.sessionId, step: state.compactionStep }, { config });
     }
   }
-  if (state.hostTruncations.length) {
-    const seen = Number(store.getMeta(`host_truncated_step:${ctx.sessionId}`, -1));
-    for (const step of state.hostTruncations) {
-      if (step > seen && store.markHostTruncation(ctx.sessionId, step)) {
-        logDiag("hook", "host_output_truncated", { sessionId: ctx.sessionId, step }, { config });
+  // On upgrade (or after metadata pruning), the transcript tail also contains
+  // spills from older builds. Establish a baseline before logging new notices.
+  const lastSpill = store.getMeta(`host_truncated_step:${ctx.sessionId}`);
+  if (lastSpill === null) {
+    store.markHostTruncation(ctx.sessionId, state.hostTruncations.at(-1)?.step ?? -1);
+  } else {
+    for (const { step, sourceTsMs } of state.hostTruncations) {
+      if (step > lastSpill && store.markHostTruncation(ctx.sessionId, step)) {
+        logDiag("hook", "host_output_truncated", { sessionId: ctx.sessionId, step, sourceTsMs }, { config });
       }
     }
   }

@@ -78,7 +78,7 @@ export function inspectTranscriptReadState(transcriptPath, { maxBytes = INSPECT_
     // <truncated N bytes> serialization marker or an MCP section hint.
     if (type === "GENERIC" && step >= 0 &&
         /^(?:(?:Created|Completed) At:[^\n]*\n){0,2}The tool's output was truncated due to being too long\./.test(String(e.content || ""))) {
-      hostTruncations.push(step);
+      hostTruncations.push({ step, sourceTsMs: ts });
     }
 
     if (isCompactionEntry(e)) {

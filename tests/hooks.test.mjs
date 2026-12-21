@@ -803,14 +803,19 @@ test("host truncation notices are logged once and separated from transcript and 
       { type: "GENERIC", step_index: 2, content: "<truncated 512 bytes>" },
       { type: "GENERIC", step_index: 3, content: "[truncated by agy-pulse]" }
     ];
-    for (const n of [2, 3]) {
+    const now = Date.now();
+    rows.push({ ...rows[0], step_index: 4, created_at: new Date(now).toISOString() });
+    rows.push({ type: "GENERIC", step_index: 5, content: "ok" });
+    for (const n of [1, 3, 4, 5]) {
       writeFakeTranscript(sb.agyDir, "conv-spill", rows.slice(0, n));
       runHookScript("src/hooks/pre-tool-use.mjs", {
         common: { conversationId: "conv-spill", cwd: sb.workDir },
         toolCall: { name: "read_file", args: { Path: file } }
       }, sb.env);
     }
-    assert.deepEqual(readDiagLogs(sb.dataDir).filter((r) => r.event === "host_output_truncated").map((r) => r.step), [1]);
+    const spills = readDiagLogs(sb.dataDir).filter((r) => r.event === "host_output_truncated");
+    assert.deepEqual(spills.map((r) => r.step), [4]);
+    assert.equal(spills[0].sourceTsMs, now);
   } finally {
     sb.cleanup();
   }

@@ -59,7 +59,7 @@
   - `read_slices` — 缓存符号大纲，多段行切片按 UTF-8 字节分配预算，截断时在分段开头标明续读行号。
   - `apply_edits` — 原子化多文件编辑，保留未修改区域的换行。每个 hunk 必须提供字符串 `target` 和 `replacement`，删除文本时显式传 `replacement: ""`。支持 `dryRun` 和 `bestEffort`。写入失败时尝试回滚，写入后的 `verify` 失败会保留修改并报告已写入文件数。
   - `run_checks` — 并发执行短命令，首行汇总通过、失败和超时数。Windows 子进程使用 UTF-8，同时检查 PowerShell 错误和进程退出码。
-- **输出预算** — 搜索及命令检查单项默认 8,800 字节，切片单项默认 9,800 字节，多项自动上限 10,000 字节。显式 `maxChars` 按 UTF-8 字节计，范围为 512–16,000，调大后宿主可能再次截断。日志中 `tool_call.truncated` 记录插件截断，`exceedsAutoBudget` 表示超出自动上限，`host_output_truncated` 记录会话日志中观察到的宿主截断提示，覆盖各类工具。
+- **输出预算** — 搜索及命令检查单项默认 8,800 字节，切片单项默认 9,800 字节，多项自动上限 10,000 字节。显式 `maxChars` 按 UTF-8 字节计，范围为 512–16,000，调大后宿主可能再次截断。日志中 `tool_call.truncated` 记录插件截断，`exceedsAutoBudget` 表示超出自动上限，`host_output_truncated` 记录首次同步后新观察到的宿主截断提示，覆盖各类工具。
 - **读取和节省统计** — 以带行号的输出计算 45 KiB 分页，仅完整返回的行参与去重。超长行按相同行范围和宿主提示的 `ByteOffset` 续读。读取预算按会话、压缩窗口和文件版本隔离，补读累计量在局部节省归零后继续保留。首次打开旧库会自动升级到 SQLite schema 3，旧事件保留为历史，新读取单独记账。
 - **本地安全与可靠性加固**：
   - Sidecar 桥接与独立预览服务均仅监听本机回环并强制校验 `Host`/`Origin`/`Sec-Fetch-Site`、恒定时间令牌比对与 JSON `Content-Type`；桌面灵动岛仅向 loopback 桥接地址发送令牌。
