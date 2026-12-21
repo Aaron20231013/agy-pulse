@@ -469,6 +469,7 @@ function formatToolCallLabel(tc) {
 }
 
 const AUTO_TTL_MAX_SEC = 3600;
+const IMPLICIT_TTL_MIN_GAP_SEC = 240;
 
 function estimateAutoTtl(turns, defaultTtlSec) {
   let maxWarmGap = 0;
@@ -479,7 +480,18 @@ function estimateAutoTtl(turns, defaultTtlSec) {
     if (!t.isBust && (t.hitRate >= 0.8 || reuseOk) && t.gapSec > maxWarmGap) {
       maxWarmGap = t.gapSec;
     }
-    if (t.isBust && t.bustCause === "ttl_expired" && t.gapSec < minExpiredGap) {
+  }
+  for (const t of turns) {
+    if (!Number.isFinite(t.gapSec) || t.gapSec <= 0 || !t.isBust) continue;
+    // Also recognize implicit cache eviction occurring before defaultTtlSec when the turn
+    // suffered a total cache wipe (cr === 0) after an idle gap >= 4 min that exceeds every
+    // observed warm gap in the session (never masks short-gap or partial-prefix corruption).
+    const isImplicitEarlyExpiry =
+      t.bustCause === "prefix_change" &&
+      t.cachedTokens === 0 &&
+      t.gapSec >= IMPLICIT_TTL_MIN_GAP_SEC &&
+      t.gapSec > maxWarmGap;
+    if ((t.bustCause === "ttl_expired" || isImplicitEarlyExpiry) && t.gapSec < minExpiredGap) {
       minExpiredGap = t.gapSec;
     }
   }
@@ -491,9 +503,9 @@ function estimateAutoTtl(turns, defaultTtlSec) {
     }
     if (maxWarmGap > 0 && maxWarmGap < minExpiredGap) {
       const upper = Math.min(minExpiredGap, Math.max(defaultTtlSec, Math.round(maxWarmGap * 1.5)));
-      return Math.min(AUTO_TTL_MAX_SEC, Math.round((maxWarmGap + upper) / 2));
+      return Math.min(AUTO_TTL_MAX_SEC, Math.min(minExpiredGap - 1, Math.round((maxWarmGap + upper) / 2)));
     }
-    return Math.min(AUTO_TTL_MAX_SEC, Math.max(180, Math.round(minExpiredGap * 0.85)));
+    return Math.min(AUTO_TTL_MAX_SEC, Math.min(minExpiredGap - 1, Math.max(180, Math.round(minExpiredGap * 0.85))));
   }
   if (maxWarmGap > defaultTtlSec) {
     return Math.min(AUTO_TTL_MAX_SEC, Math.round(maxWarmGap * 1.15));

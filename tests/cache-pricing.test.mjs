@@ -305,6 +305,33 @@ test("cache-analyzer: post-compact continuity, full-prefix large-delta non-bust,
     assert.ok(overnight.cacheTtlSec <= 3600, `overnight auto TTL must be capped <=3600s, got ${overnight.cacheTtlSec}`);
     assert.equal(overnight.cacheTtlSec, 900);
 
+    // 6b. Implicit early eviction (<900s, >=240s, cr===0, gap > maxWarmGap) reclassifies to ttl_expired and tightens auto TTL
+    const earlyBase = Date.now() - 1_200_000;
+    const earlyEvictPath = writeFakeTranscript(sb.agyDir, "conv-early-implicit-ttl", [
+      { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(earlyBase).toISOString(), model: "gemini-4-neon-xhigh", input_tokens: 180000, cache_read_tokens: 0, output_tokens: 500 },
+      { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(earlyBase + 40_000).toISOString(), model: "gemini-4-neon-xhigh", input_tokens: 5000, cache_read_tokens: 180000, output_tokens: 500 },
+      { step_index: 3, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(earlyBase + 40_000 + 271_000).toISOString(), model: "gemini-4-neon-xhigh", input_tokens: 198000, cache_read_tokens: 0, output_tokens: 500 }
+    ]);
+    const earlyEvict = analyzeTranscriptCache(earlyEvictPath, { conversationId: "conv-early-implicit-ttl", dataDir: sb.dataDir, env: sb.env });
+    assert.equal(earlyEvict.bustsByCause.ttl_expired, 1);
+    assert.equal(earlyEvict.bustsByCause.prefix_change, 0);
+    assert.ok(earlyEvict.cacheTtlSec < 271 && earlyEvict.cacheTtlSec >= 120, `expected auto TTL tightened below 271s, got ${earlyEvict.cacheTtlSec}`);
+
+    // When a later turn proves cache stays warm longer than the wipe gap, keep prefix_change instead of falsely blaming TTL
+    const warmLongerPath = writeFakeTranscript(sb.agyDir, "conv-warm-longer-than-wipe", [
+      { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(earlyBase).toISOString(), model: "gemini-4-neon-xhigh", input_tokens: 180000, cache_read_tokens: 0, output_tokens: 500 },
+      { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(earlyBase + 271_000).toISOString(), model: "gemini-4-neon-xhigh", input_tokens: 185000, cache_read_tokens: 0, output_tokens: 500 },
+      { step_index: 3, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(earlyBase + 271_000 + 360_000).toISOString(), model: "gemini-4-neon-xhigh", input_tokens: 4000, cache_read_tokens: 185000, output_tokens: 500 }
+    ]);
+    const warmLonger = analyzeTranscriptCache(warmLongerPath, { conversationId: "conv-warm-longer-than-wipe", dataDir: sb.dataDir, env: sb.env });
+    assert.equal(warmLonger.bustsByCause.prefix_change, 1);
+    assert.equal(warmLonger.bustsByCause.ttl_expired, 0);
+
+    // Explicit config.cacheTtlSec overrides auto tightening
+    const earlyFixed = analyzeTranscriptCache(earlyEvictPath, { conversationId: "conv-early-implicit-ttl", config: { cacheTtlSec: 900 }, dataDir: sb.dataDir, env: sb.env });
+    assert.equal(earlyFixed.bustsByCause.prefix_change, 1);
+    assert.equal(earlyFixed.cacheTtlSec, 900);
+
     bigEntries.push({
       step_index: 92,
       source: "MODEL",
@@ -666,6 +693,20 @@ test("hybrid pricing: builtin zero-network, remote cache, SSRF IPv4/IPv6 guard, 
     const statsWithZeroFork = buildStatsReport({ dataDir: sb.dataDir, env: sb.env, recent: 20 });
     assert.equal(statsWithZeroFork.cache.sessionsAnalyzed, statsBeforeZeroFork.cache.sessionsAnalyzed, "0-turn fork must not be double-counted in stats report");
     assert.equal(statsWithZeroFork.cache.totalTurns, statsBeforeZeroFork.cache.totalTurns, "0-turn fork must not add inherited turns to stats report");
+
+    // Non-fork main session right after /compact (0 post-compact turns, compactionCount > 0, spentUsd > 0) MUST still be counted in stats spend & peak
+    const postCompactPath = writeFakeTranscript(sb.agyDir, "conv-post-compact-zero", [
+      { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: new Date(forkAtMs - 90_000).toISOString(), content: "inspect" },
+      { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(forkAtMs - 60_000).toISOString(), model: "gemini-4-neon-xhigh", input_tokens: 260000, cache_read_tokens: 0, output_tokens: 2000 },
+      { step_index: 3, source: "MODEL", type: "PLANNER_RESPONSE", created_at: new Date(forkAtMs - 30_000).toISOString(), model: "gemini-4-neon-xhigh", input_tokens: 12000, cache_read_tokens: 260000, output_tokens: 1500 },
+      { step_index: 4, source: "SYSTEM", type: "CHECKPOINT", created_at: new Date(forkAtMs - 10_000).toISOString(), input_tokens: 3000, cache_read_tokens: 270000, output_tokens: 2000, content: "# Resuming from a compaction" }
+    ]);
+    assert.ok(fs.existsSync(postCompactPath));
+    const statsAfterPostCompact = buildStatsReport({ dataDir: sb.dataDir, env: sb.env, recent: 20 });
+    assert.equal(statsAfterPostCompact.cache.sessionsAnalyzed, statsWithZeroFork.cache.sessionsAnalyzed + 1, "post-compact 0-turn main session should be included in stats");
+    assert.ok(statsAfterPostCompact.cache.totalSpentUsd > statsWithZeroFork.cache.totalSpentUsd, "post-compact 0-turn main session spend must be included");
+    assert.ok(statsAfterPostCompact.cache.peakContextTokens >= 272000, "post-compact 0-turn main session pre-compact peak should be preserved");
+    assert.equal(statsAfterPostCompact.cache.avgWeightedHitRate, statsWithZeroFork.cache.avgWeightedHitRate, "post-compact 0-turn session must not dilute avgWeightedHitRate");
 
     // analysisCache must NOT store dirty result when summaries DB was transiently locked (hadDbError: true)
     const lockForkPath = writeFakeTranscript(sb.agyDir, "conv-fork-lock", [

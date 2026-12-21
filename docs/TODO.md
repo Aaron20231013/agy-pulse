@@ -40,4 +40,4 @@
 ### 暂不处理 / 观察项
 
 - **fork 继承父会话 `file_reads` / `file_snapshots`**：跨分支共享读缓存容易在文件改动或压缩边界下误拦合理重读（`src/hooks/guards/read-guard.mjs:173-203`），当前保持按 `session_id` 隔离，不主动拷贝。
-- **父/子会话同目录并发时的 MCP 归因串话**：`src/mcp/attribution.mjs:377-385` 在同分时按 `mtimeMs` 决胜，根治依赖宿主向 MCP 透传 `conversation_id`；日常并发命中率低，暂不做复杂启发式改造（后续可顺手补全 `read_slices` 对 `lineRanges` / `outlines` 的截断参数匹配）。
+- **父/子会话同目录并发时的 MCP 归因串话**：`src/mcp/attribution.mjs:377-385` 在同分时按 `mtimeMs` 决胜，根治依赖宿主向 MCP 透传 `conversation_id`；日常并发命中率低，暂不做复杂启发式改造（`read_slices` 对 `lineRanges` / `outlines` 的截断参数匹配已于 `v1.4.0` 补全）。

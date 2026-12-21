@@ -121,13 +121,8 @@ function stripTranscriptTruncationMarker(raw) {
   return raw.replace(/\r?\n?<truncated\b[^>]*>\s*$/, "");
 }
 
-function extractFirstJsonStringField(raw, fieldName) {
-  if (typeof raw !== "string" || !raw) return { found: false, complete: false, value: "" };
-  const keyRe = new RegExp(`(?:^|[{,]\\s*)"${fieldName}"\\s*:\\s*"`);
-  const match = keyRe.exec(raw);
-  if (!match) return { found: false, complete: false, value: "" };
-
-  let i = match.index + match[0].length;
+function decodeJsonStringAt(raw, startIndex) {
+  let i = startIndex;
   let out = "";
   while (i < raw.length) {
     const ch = raw[i];
@@ -179,9 +174,22 @@ function extractFirstJsonStringField(raw, fieldName) {
   return { found: true, complete: false, value: out };
 }
 
-function matchTruncatedJsonField(raw, fieldName, expected, { minPrefixLen = 8, minCompleteStrongLen = 6, isPath = false } = {}) {
-  if (typeof expected !== "string") return { state: "skip", strong: false };
-  const field = extractFirstJsonStringField(raw, fieldName);
+function extractFirstJsonStringField(raw, fieldName) {
+  if (typeof raw !== "string" || !raw) return { found: false, complete: false, value: "" };
+  const keyRe = new RegExp(`(?:^|[{,]\\s*)"${fieldName}"\\s*:\\s*"`);
+  const match = keyRe.exec(raw);
+  if (!match) return { found: false, complete: false, value: "" };
+  return decodeJsonStringAt(raw, match.index + match[0].length);
+}
+
+function extractFirstJsonArrayString(raw) {
+  if (typeof raw !== "string" || !raw) return { found: false, complete: false, value: "" };
+  const match = /^\s*\[\s*"/.exec(raw);
+  if (!match) return { found: false, complete: false, value: "" };
+  return decodeJsonStringAt(raw, match.index + match[0].length);
+}
+
+function compareExtractedTruncatedString(field, expected, { minPrefixLen = 8, minCompleteStrongLen = 6, isPath = false } = {}) {
   if (!field.found) return { state: "missing", strong: false };
 
   // Byte-truncated transcripts may end mid UTF-8 char (U+FFFD or a lone high surrogate);
@@ -198,6 +206,16 @@ function matchTruncatedJsonField(raw, fieldName, expected, { minPrefixLen = 8, m
   if (!actualVal) return { state: "missing", strong: false };
   if (!expectedVal.startsWith(actualVal)) return { state: "mismatch", strong: false };
   return { state: "match", strong: actualVal.length >= minPrefixLen };
+}
+
+function matchTruncatedJsonField(raw, fieldName, expected, opts = {}) {
+  if (typeof expected !== "string") return { state: "skip", strong: false };
+  return compareExtractedTruncatedString(extractFirstJsonStringField(raw, fieldName), expected, opts);
+}
+
+function matchTruncatedJsonArrayFirstString(raw, expected, opts = {}) {
+  if (typeof expected !== "string") return { state: "skip", strong: false };
+  return compareExtractedTruncatedString(extractFirstJsonArrayString(raw), expected, opts);
 }
 
 function matchesTruncatedPrimarySignature(toolName, toolArgs, tcArgs) {
@@ -278,13 +296,29 @@ function matchesTruncatedPrimarySignature(toolName, toolArgs, tcArgs) {
   }
 
   if (toolName === "read_slices") {
+    let strongHit = false;
+    const rawLineRanges = stripTranscriptTruncationMarker(tcArgs.lineRanges);
+    const firstRange = Array.isArray(toolArgs.lineRanges) && toolArgs.lineRanges.length > 0 ? toolArgs.lineRanges[0] : "";
+    if (rawLineRanges && typeof firstRange === "string" && firstRange.trim()) {
+      const r = matchTruncatedJsonArrayFirstString(rawLineRanges, firstRange, { minPrefixLen: 6, isPath: true });
+      if (r.state === "mismatch") return "mismatch";
+      if (r.state === "match" && r.strong) strongHit = true;
+    }
+    const rawOutlines = stripTranscriptTruncationMarker(tcArgs.outlines);
+    const firstOutline = Array.isArray(toolArgs.outlines) && toolArgs.outlines.length > 0 ? toolArgs.outlines[0] : "";
+    if (rawOutlines && typeof firstOutline === "string" && firstOutline.trim()) {
+      const r = matchTruncatedJsonArrayFirstString(rawOutlines, firstOutline, { minPrefixLen: 6, isPath: true });
+      if (r.state === "mismatch") return "mismatch";
+      if (r.state === "match" && r.strong) strongHit = true;
+    }
     const rawSlices = stripTranscriptTruncationMarker(tcArgs.slices);
     const firstSlice = Array.isArray(toolArgs.slices) && toolArgs.slices.length > 0 ? toolArgs.slices[0] : null;
     if (rawSlices && firstSlice && typeof firstSlice.path === "string" && firstSlice.path) {
       const r = matchTruncatedJsonField(rawSlices, "path", firstSlice.path, { minPrefixLen: 6, isPath: true });
       if (r.state === "mismatch") return "mismatch";
-      return r.state === "match" && r.strong ? "match" : "unknown";
+      if (r.state === "match" && r.strong) strongHit = true;
     }
+    return strongHit ? "match" : "unknown";
   }
 
   return "unknown";

@@ -1019,6 +1019,59 @@ test("MCP attribution: truncated apply_edits matches concurrent callers without 
       { preferredSessionId: "conv-edit-a", env: sb.env }
     );
     assert.equal(hitZhPath?.sessionId, "conv-edit-zh-path");
+
+    // Truncated read_slices with lineRanges and outlines arrays
+    const truncRanges = `${JSON.stringify(["src/core/cache-analyzer.mjs:100-180", "src/cli/report.mjs:1-80"]).slice(0, 28)}\n<truncated 120 bytes>`;
+    const truncOutlines = `${JSON.stringify(["src/mcp/attribution.mjs", "src/core/state-db.mjs"]).slice(0, 20)}\n<truncated 80 bytes>`;
+    writeFakeTranscript(sb.agyDir, "conv-slice-ranges", [
+      { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: nowIso, content: "read ranges" },
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: nowIso,
+        model: "gemini-4-neon-high",
+        tool_calls: [{ name: "mcp_agy-pulse_pulse_read_slices", args: { cwd: JSON.stringify(sharedRepo), lineRanges: truncRanges } }]
+      }
+    ]);
+    writeFakeTranscript(sb.agyDir, "conv-slice-outlines", [
+      { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: nowIso, content: "read outlines" },
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: nowIso,
+        model: "gemini-4-neon-high",
+        tool_calls: [{ name: "mcp_agy-pulse_pulse_read_slices", args: { cwd: JSON.stringify(sharedRepo), outlines: truncOutlines } }]
+      }
+    ]);
+    seedSummariesDb(sb.agyDir, [
+      { id: "conv-slice-ranges", status: "CASCADE_RUN_STATUS_RUNNING", lastModifiedTime: nowIso },
+      { id: "conv-slice-outlines", status: "CASCADE_RUN_STATUS_RUNNING", lastModifiedTime: nowIso }
+    ]);
+
+    const hitRanges = matchTranscriptCallerForMcpCall(
+      "read_slices",
+      { cwd: sharedRepo, lineRanges: ["src/core/cache-analyzer.mjs:100-180", "src/cli/report.mjs:1-80"] },
+      { preferredSessionId: "conv-slice-outlines", env: sb.env }
+    );
+    assert.equal(hitRanges?.sessionId, "conv-slice-ranges");
+
+    const hitOutlines = matchTranscriptCallerForMcpCall(
+      "read_slices",
+      { cwd: sharedRepo, outlines: ["src/mcp/attribution.mjs", "src/core/state-db.mjs"] },
+      { preferredSessionId: "conv-slice-ranges", env: sb.env }
+    );
+    assert.equal(hitOutlines?.sessionId, "conv-slice-outlines");
+
+    const missRanges = matchTranscriptCallerForMcpCall(
+      "read_slices",
+      { cwd: sharedRepo, lineRanges: ["src/other/file.mjs:1-20"] },
+      { preferredSessionId: "conv-slice-ranges", env: sb.env }
+    );
+    assert.equal(missRanges, null);
   } finally {
     sb.cleanup();
   }

@@ -188,15 +188,27 @@ export function buildStatsReport({
           includeSubagents: true,
           allowRemoteFetch: false
         });
-        if (!an || an.turnCount <= 0) continue;
+        const isPostCompactZeroTurn =
+          Boolean(an) &&
+          an.turnCount <= 0 &&
+          !an.forkedFromConversationId &&
+          Number(an.compactionCount || 0) > 0 &&
+          Number(an.cost?.spentUsd || 0) > 0;
+        if (!an || (an.turnCount <= 0 && !isPostCompactZeroTurn)) continue;
         cacheSummary.sessionsAnalyzed += 1;
         cacheSummary.totalTurns += Number(an.turnCount || 0);
         if (an.hasCacheSample) {
           hitRateSum += Number(an.weightedHitRate || 0);
           hitRateCount += 1;
         }
-        if (Number(an.peakContextTokens || 0) > cacheSummary.peakContextTokens) {
-          cacheSummary.peakContextTokens = Number(an.peakContextTokens || 0);
+        let sessionPeak = Number(an.peakContextTokens || 0);
+        if (sessionPeak <= 0 && isPostCompactZeroTurn && Array.isArray(an.recentTurns)) {
+          for (const rt of an.recentTurns) {
+            if (Number(rt?.totalInput || 0) > sessionPeak) sessionPeak = Number(rt.totalInput);
+          }
+        }
+        if (sessionPeak > cacheSummary.peakContextTokens) {
+          cacheSummary.peakContextTokens = sessionPeak;
         }
         cacheSummary.totalBusts += Number(an.bustCount || 0);
         for (const k of ["ttl_expired", "model_switch", "prefix_change", "upstream_miss", "context_reset"]) {
