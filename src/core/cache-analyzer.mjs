@@ -441,10 +441,22 @@ function classifyToolCategory(toolName = "") {
   return "other";
 }
 
+const TRUNCATED_ARG_SUFFIX_RE = /\r?\n?<truncated\b[^>]*>\s*$/;
+const PATH_ARG_KEYS = ["Path", "path", "AbsolutePath", "FilePath", "TargetFile"];
+const TEXT_ARG_KEYS = ["toolSummary", "CommandLine", "command", "query"];
+
+function countTrailingBackslashes(str) {
+  let count = 0;
+  for (let i = str.length - 1; i >= 0 && str[i] === "\\"; i--) count += 1;
+  return count;
+}
+
 function unquoteTranscriptArg(raw, { decodeWhitespaceEscapes = false } = {}) {
-  let s = String(raw || "").replace(/\r?\n?<truncated\b[^>]*>\s*$/, "").trim();
+  const rawStr = String(raw || "");
+  const wasTruncated = TRUNCATED_ARG_SUFFIX_RE.test(rawStr);
+  let s = (wasTruncated ? rawStr.replace(TRUNCATED_ARG_SUFFIX_RE, "") : rawStr).trim();
   if (!s) return "";
-  if (s.length >= 2 && s.startsWith("\"") && s.endsWith("\"")) {
+  if (!wasTruncated && s.length >= 2 && s.startsWith("\"") && s.endsWith("\"")) {
     try {
       const parsed = JSON.parse(s);
       if (typeof parsed === "string") return parsed.trim();
@@ -452,10 +464,22 @@ function unquoteTranscriptArg(raw, { decodeWhitespaceEscapes = false } = {}) {
   }
   if (s.startsWith("\"")) {
     s = s.slice(1);
-    if (s.endsWith("\"")) s = s.slice(0, -1);
-    s = s.replace(/\\([nrt"\\])/g, (m, ch) => {
+    if (!wasTruncated && s.endsWith("\"") && countTrailingBackslashes(s.slice(0, -1)) % 2 === 0) {
+      s = s.slice(0, -1);
+    }
+    if (wasTruncated) {
+      const cutUnicode = s.match(/(\\+)u[0-9a-fA-F]{0,3}$/);
+      if (cutUnicode && cutUnicode[1].length % 2 === 1) {
+        s = s.slice(0, s.length - (cutUnicode[0].length - cutUnicode[1].length + 1));
+      } else if (countTrailingBackslashes(s) % 2 === 1) {
+        s = s.slice(0, -1);
+      }
+    }
+    s = s.replace(/\\(?:u([0-9a-fA-F]{4})|([nrt"\\/]))/g, (m, hex, ch) => {
+      if (hex) return String.fromCharCode(parseInt(hex, 16));
       if (ch === "\"") return "\"";
       if (ch === "\\") return "\\";
+      if (ch === "/") return "/";
       if (decodeWhitespaceEscapes && (ch === "n" || ch === "r" || ch === "t")) return " ";
       return m;
     });
@@ -467,27 +491,34 @@ function formatToolCallLabel(tc) {
   if (!tc || !tc.name) return "tool";
   const shortName = String(tc.name).replace(/^mcp_[^_]+_/, "");
   const args = tc.args && typeof tc.args === "object" ? tc.args : {};
-  const pathRaw = args.Path || args.path || args.TargetFile || "";
-  if (pathRaw) {
-    let argText = unquoteTranscriptArg(pathRaw);
+  for (const key of PATH_ARG_KEYS) {
+    if (!args[key]) continue;
+    let argText = unquoteTranscriptArg(args[key]);
+    if (!argText) continue;
     if (argText.includes("/") || argText.includes("\\")) {
       const parts = argText.split(/[\\/]/).filter(Boolean);
-      const parent = parts.length >= 2 ? parts[parts.length - 2] : "";
-      if (parts.length >= 2 && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(parent)) {
-        argText = parts[parts.length - 1];
-      } else {
-        argText = parts.slice(-2).join("/");
+      if (parts.length > 0) {
+        const parent = parts.length >= 2 ? parts[parts.length - 2] : "";
+        if (parts.length >= 2 && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(parent)) {
+          argText = parts[parts.length - 1];
+        } else {
+          argText = parts.slice(-2).join("/");
+        }
       }
     }
     if (argText.length > 28) argText = `${argText.slice(0, 27)}…`;
-    return argText ? `${shortName}(${argText})` : shortName;
+    if (argText) return `${shortName}(${argText})`;
   }
-  const textRaw = args.toolSummary || args.CommandLine || args.command || args.query || "";
-  let argText = unquoteTranscriptArg(textRaw, { decodeWhitespaceEscapes: true })
-    .replace(/\s+/g, " ")
-    .trim();
-  if (argText.length > 28) argText = `${argText.slice(0, 27)}…`;
-  return argText ? `${shortName}(${argText})` : shortName;
+  for (const key of TEXT_ARG_KEYS) {
+    if (!args[key]) continue;
+    let argText = unquoteTranscriptArg(args[key], { decodeWhitespaceEscapes: true })
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!argText) continue;
+    if (argText.length > 28) argText = `${argText.slice(0, 27)}…`;
+    return `${shortName}(${argText})`;
+  }
+  return shortName;
 }
 
 const AUTO_TTL_MAX_SEC = 3600;

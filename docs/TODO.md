@@ -40,11 +40,11 @@
 ### 暂不处理 / 观察项
 
 - **fork 继承父会话 `file_reads` / `file_snapshots`**：跨分支共享读缓存容易在文件改动或压缩边界下误拦合理重读（`src/hooks/guards/read-guard.mjs:173-203`），当前保持按 `session_id` 隔离，不主动拷贝。
-- **父/子会话同目录并发时的 MCP 归因串话**：`src/mcp/attribution.mjs:377-385` 在同分时按 `mtimeMs` 决胜，根治依赖宿主向 MCP 透传 `conversation_id`；日常并发命中率低，暂不做复杂启发式改造（`read_slices` 对 `lineRanges` / `outlines` 的截断参数匹配已于 `v1.4.0` 补全）。
+- **父/子会话同目录并发时的 MCP 归因串话**：`src/mcp/attribution.mjs:403-415` 在同分时按 `mtimeMs` 决胜，根治依赖宿主向 MCP 透传 `conversation_id`；日常并发命中率低，暂不做复杂启发式改造（`read_slices` 对 `lineRanges` / `outlines` 的截断参数匹配已于 `v1.4.0` 补全）。
 - **短空闲（`< 4 min`）`cr=0` 失效归因**：部分新模型在短空闲用户输入后偶发整轮 `cr=0`，需更多样本区分瞬时隐式驱逐与云端副本漂移；当前暂维持 `IMPLICIT_TTL_MIN_GAP_SEC = 240` 保守阈值，继续归为 `prefix_change`。
-- **同文件跨行段软截断预算扣减**：`recordFileReadSaving`（`src/core/state-db.mjs`）在压缩窗口内按 `session_id + path` 复用首条记录的 `raw_bytes` 并累减 `returned_bytes`（最低钳至 `saved_bytes = 0`），属于防止重复记账虚高的保守设计，非 Bug。
+- **同文件跨行段软截断预算扣减**：`recordFileReadSaving`（`src/core/state-db.mjs:641-691`）在压缩窗口内按 `session_id + path` 复用最新一条记录（`ORDER BY id DESC LIMIT 1`）并累减 `returned_bytes`（最低钳至 `saved_bytes = 0`）；若前序记录是 `deductOnly` 软截断写入的局部 `cappedSliceRaw` 而非整文件基线，后续同文件软截断会把该局部预算扣减至 `0`（统计查询带 `WHERE saved_bytes > 0`，不会虚增计数，仅保守低估），暂保持不改。
 - **压缩后 0 轮统计分支待自然样本验证**：`src/cli/report.mjs` 的 `isPostCompactZeroTurn` 已有单测覆盖，待日常命中真实刚压缩且未发新轮次的会话后再做实机核对。
 
-## `v1.4.0` 后续小修（2026-12-21）
+## `v1.4.1`（2026-12-21）
 
-- [x] **修复 `formatToolCallLabel` 将 `run_command` 命令行按路径切分并输出转义碎片的问题**（`src/core/cache-analyzer.mjs`）：路径缩短仅作用于 `Path` / `path` / `TargetFile`，非路径命令优先展示 `toolSummary` 并清理截断/转义引号与换行。
+- [x] **修复 `formatToolCallLabel` 将 `run_command` 命令行按路径切分并输出转义碎片的问题**（`src/core/cache-analyzer.mjs`）：路径缩短仅作用于 `Path` / `path` / `AbsolutePath` / `FilePath` / `TargetFile`，非路径命令优先展示 `toolSummary` 并安全跳过空引号回退，清理截断导致的尾随转义引号 `\"`、残缺 `\uXXXX` / 孤立 `\` 并解码合法 `\uXXXX` 与换行。

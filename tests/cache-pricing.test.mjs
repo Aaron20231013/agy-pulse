@@ -941,6 +941,80 @@ test("formatToolCallLabel handles quoted/truncated commands cleanly without path
             }
           }
         ]
+      },
+      {
+        step_index: 5,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: new Date(base + 20000).toISOString(),
+        model: "gemini-helium-xhigh",
+        input_tokens: 2000,
+        cache_read_tokens: 26000,
+        output_tokens: 100,
+        tool_calls: [
+          {
+            name: "run_command",
+            args: {
+              CommandLine: "\"echo \\\"hello\\\"\n<truncated 40 bytes>"
+            }
+          }
+        ]
+      },
+      {
+        step_index: 6,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: new Date(base + 25000).toISOString(),
+        model: "gemini-helium-xhigh",
+        input_tokens: 2000,
+        cache_read_tokens: 28000,
+        output_tokens: 100,
+        tool_calls: [
+          {
+            name: "run_command",
+            args: {
+              toolSummary: "\"\"",
+              CommandLine: "\"a \\u0026\\u0026 b \\u003e c \\\n<truncated 15 bytes>"
+            }
+          }
+        ]
+      },
+      {
+        step_index: 7,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: new Date(base + 30000).toISOString(),
+        model: "gemini-helium-xhigh",
+        input_tokens: 2000,
+        cache_read_tokens: 30000,
+        output_tokens: 100,
+        tool_calls: [
+          {
+            name: "run_command",
+            args: {
+              CommandLine: "\"raw \\\\u0026 cut \\u00\n<truncated 10 bytes>"
+            }
+          }
+        ]
+      },
+      {
+        step_index: 8,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: new Date(base + 35000).toISOString(),
+        model: "gemini-helium-xhigh",
+        input_tokens: 2000,
+        cache_read_tokens: 32000,
+        output_tokens: 100,
+        tool_calls: [
+          {
+            name: "read_file",
+            args: {
+              Path: "\"\"",
+              AbsolutePath: "\"/repo/src/foo.js\""
+            }
+          }
+        ]
       }
     ]);
     const res = analyzeTranscriptCache(tPath, { conversationId: "conv-labels", dataDir: sb.dataDir, env: sb.env });
@@ -948,6 +1022,10 @@ test("formatToolCallLabel handles quoted/truncated commands cleanly without path
     assert.equal(res.recentTurns[1].toolSummary, "run_command(python3 -c \" import json, o…)");
     assert.equal(res.recentTurns[2].toolSummary, "run_command(%h %an <%ae> %s%n%b---/)");
     assert.equal(res.recentTurns[3].toolSummary, "read_file(newdir/file.js)");
+    assert.equal(res.recentTurns[4].toolSummary, "run_command(echo \"hello\")");
+    assert.equal(res.recentTurns[5].toolSummary, "run_command(a && b > c)");
+    assert.equal(res.recentTurns[6].toolSummary, "run_command(raw \\u0026 cut)");
+    assert.equal(res.recentTurns[7].toolSummary, "read_file(src/foo.js)");
   } finally {
     sb.cleanup();
   }
