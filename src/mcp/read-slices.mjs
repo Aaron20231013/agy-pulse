@@ -23,46 +23,30 @@ function clipSliceLines(bodyLines, budget, totalFileLines) {
   if (fullBytes <= budget) return { text: full, truncated: false };
   if (budget <= 0) return { text: "", truncated: fullBytes > 0 };
 
-  const codeLineIndices = [];
-  for (let i = 0; i < bodyLines.length; i++) {
-    if (/^\d+: /.test(bodyLines[i])) codeLineIndices.push(i);
+  const numbers = bodyLines.map((line) => Number(/^(\d+): /.exec(line)?.[1] || 0));
+  const codeLines = numbers.filter(Boolean);
+  const marker = (shown) => {
+    const last = codeLines[shown - 1] || 0;
+    const next = codeLines[shown];
+    return `[truncated at L${last}/${totalFileLines}, ${codeLines.length - shown} lines omitted, resume at L${next}]\n`;
+  };
+  let used = 0;
+  let shown = 0;
+  let count = 0;
+  for (const [i, line] of bodyLines.entries()) {
+    const next = shown + Number(numbers[i] > 0);
+    const size = Buffer.byteLength(line, "utf8") + Number(i > 0);
+    if (used + size + Buffer.byteLength(marker(next)) > budget) break;
+    used += size;
+    shown = next;
+    count++;
   }
-  const totalCodeLines = codeLineIndices.length;
-
-  const kept = [];
-  let accBytes = 0;
-  let shownCodeLines = 0;
-  let lastLineNum = 0;
-
-  for (let i = 0; i < bodyLines.length; i++) {
-    const line = bodyLines[i];
-    const lineBytes = Buffer.byteLength(line, "utf8") + (kept.length > 0 ? 1 : 0);
-    const m = /^(\d+): /.exec(line);
-    const nextShown = shownCodeLines + (m ? 1 : 0);
-    const nextLast = m ? Number(m[1]) : lastLineNum;
-    const remCode = Math.max(0, totalCodeLines - nextShown);
-    const estSuffix =
-      nextLast > 0
-        ? `\n...[truncated at L${nextLast}/${totalFileLines}, ${remCode} lines omitted]`
-        : "\n...[truncated by agy-pulse read_slices]";
-    if (accBytes + lineBytes + Buffer.byteLength(estSuffix, "utf8") > budget) {
-      break;
-    }
-    kept.push(line);
-    accBytes += lineBytes;
-    shownCodeLines = nextShown;
-    lastLineNum = nextLast;
+  const hint = codeLines.length ? marker(shown) : "[truncated]\n";
+  if (!shown) {
+    // A single very long line can exceed the entire section budget.
+    return { text: clipUtf8(hint + full, budget, ""), truncated: true };
   }
-
-  if (kept.length === 0) {
-    return clipSectionText(full, budget, "\n...[truncated by agy-pulse read_slices]");
-  }
-  const remCode = Math.max(0, totalCodeLines - shownCodeLines);
-  const suffix =
-    lastLineNum > 0
-      ? `\n...[truncated at L${lastLineNum}/${totalFileLines}, ${remCode} lines omitted]`
-      : "\n...[truncated by agy-pulse read_slices]";
-  return { text: `${kept.join("\n")}${suffix}`, truncated: true };
+  return { text: hint + bodyLines.slice(0, count).join("\n"), truncated: true };
 }
 
 function parseLineRangeSpec(spec) {
@@ -202,6 +186,7 @@ export async function executeReadSlices(args = {}, { store = null, env = process
       continue;
     }
     const lines = content.split(/\r?\n/);
+    if (lines.length > 1 && lines.at(-1) === "") lines.pop();
     const rel = path.relative(cwd, abs).replace(/\\/g, "/") || path.basename(abs);
     const header = `### ${rel} (${lines.length} lines)\n`;
     const bodyLines = [];
@@ -243,7 +228,7 @@ export async function executeReadSlices(args = {}, { store = null, env = process
   }));
   const budgets = allocateSectionBudgets(budgetInputs, maxChars, { separatorBytes: 2, reserveBytes: noteReserve });
 
-  let anyTruncated = false;
+  let anyTruncated = truncatedCount > 0;
   const renderedChunks = [];
   const fileItems = [];
 
@@ -303,6 +288,7 @@ export async function executeReadSlices(args = {}, { store = null, env = process
     text,
     rawBytes: Math.max(totalRawBytes, returnedBytes),
     returnedBytes,
+    budgetBytes: maxChars,
     fileItems: scaledItems,
     truncated: anyTruncated
   };

@@ -792,3 +792,26 @@ test("read_file and MCP debit the same file generation until edit or compaction"
     sb.cleanup();
   }
 });
+
+test("host truncation notices are logged once and separated from transcript and MCP clipping", () => {
+  const sb = makeSandbox("agy-spill-");
+  try {
+    const file = path.join(sb.workDir, "ok.txt");
+    fs.writeFileSync(file, "ok");
+    const rows = [
+      { type: "GENERIC", step_index: 1, content: "Created At: now\nCompleted At: now\nThe tool's output was truncated due to being too long. You can find the full output in a file." },
+      { type: "GENERIC", step_index: 2, content: "<truncated 512 bytes>" },
+      { type: "GENERIC", step_index: 3, content: "[truncated by agy-pulse]" }
+    ];
+    for (const n of [2, 3]) {
+      writeFakeTranscript(sb.agyDir, "conv-spill", rows.slice(0, n));
+      runHookScript("src/hooks/pre-tool-use.mjs", {
+        common: { conversationId: "conv-spill", cwd: sb.workDir },
+        toolCall: { name: "read_file", args: { Path: file } }
+      }, sb.env);
+    }
+    assert.deepEqual(readDiagLogs(sb.dataDir).filter((r) => r.event === "host_output_truncated").map((r) => r.step), [1]);
+  } finally {
+    sb.cleanup();
+  }
+});

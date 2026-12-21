@@ -65,6 +65,7 @@ export function inspectTranscriptReadState(transcriptPath, { maxBytes = INSPECT_
   let lastTurnAtMs = 0;
   let lastModel = "";
   const failedEdits = new Map();
+  const hostTruncations = [];
 
   let prevEditTargets = [];
   for (const e of entries) {
@@ -72,6 +73,13 @@ export function inspectTranscriptReadState(transcriptPath, { maxBytes = INSPECT_
     const ts = parseTimestampMs(e?.created_at);
     const type = String(e?.type || "");
     const source = String(e?.source || "");
+
+    // Only count the host's explicit spill notice, never the transcript's own
+    // <truncated N bytes> serialization marker or an MCP section hint.
+    if (type === "GENERIC" && step >= 0 &&
+        /^(?:(?:Created|Completed) At:[^\n]*\n){0,2}The tool's output was truncated due to being too long\./.test(String(e.content || ""))) {
+      hostTruncations.push(step);
+    }
 
     if (isCompactionEntry(e)) {
       if (step >= compactionStep) {
@@ -140,6 +148,7 @@ export function inspectTranscriptReadState(transcriptPath, { maxBytes = INSPECT_
       if (!isEditResponse) continue;
       const text = `${String(e?.error || "")}\n${String(e?.content || "")}`;
       const stripped = text.split(/\r?\n\r?\n--- Verify ---/)[0];
+      if (/Verification failed after writing \d+ file\(s\)\. Changes remain on disk\./.test(stripped)) continue;
       if (
         String(e?.status || "").toUpperCase() === "ERROR" ||
         /(?:target not found|no match|aborted atomic|could not find|mismatch|edit failed|failed to edit)/i.test(stripped)
@@ -161,6 +170,7 @@ export function inspectTranscriptReadState(transcriptPath, { maxBytes = INSPECT_
   return {
     compactionStep,
     compactionAtMs,
+    hostTruncations,
     latestContextTokens,
     latestUserInputAtMs,
     latestUserInputStep,

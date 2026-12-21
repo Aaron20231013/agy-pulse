@@ -284,6 +284,14 @@ export function syncTranscriptToStore(ctx, store, { config = null, force = false
       logDiag("hook", "compaction_cache_reset", { sessionId: ctx.sessionId, step: state.compactionStep }, { config });
     }
   }
+  if (state.hostTruncations.length) {
+    const seen = Number(store.getMeta(`host_truncated_step:${ctx.sessionId}`, -1));
+    for (const step of state.hostTruncations) {
+      if (step > seen && store.markHostTruncation(ctx.sessionId, step)) {
+        logDiag("hook", "host_output_truncated", { sessionId: ctx.sessionId, step }, { config });
+      }
+    }
+  }
   for (const failed of state.failedEdits) {
     const p = typeof failed === "string" ? failed : failed?.path;
     const failedAtMs = typeof failed === "object" ? Number(failed?.failedAtMs || 0) : 0;

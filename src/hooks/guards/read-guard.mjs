@@ -102,7 +102,7 @@ function deductActiveFileReadSaving(ctx, cfg, store, absPath, st, range) {
     deductOnly: true
   });
   if (!deductedBytes) return;
-  logAction(cfg, {
+  logDiag("hook", "read_followup", {
     action: "deduct",
     kind: "read_followup",
     tool: ctx.toolName,
@@ -111,7 +111,7 @@ function deductActiveFileReadSaving(ctx, cfg, store, absPath, st, range) {
     actualEndLine: range.actualEndLine,
     deductedBytes,
     measurementMode: "numbered_utf8"
-  });
+  }, { config: cfg });
 }
 
 function logAction(cfg, fields, level = "info") {

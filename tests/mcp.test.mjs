@@ -137,6 +137,10 @@ test("MCP stdio server: initialize, flat schemas, parse error -32700, explicit i
     assert.equal(check.result.isError, false);
     assert.match(check.result.content[0].text, /\[PASS\] c1/);
     assert.match(check.result.content[0].text, /pong/);
+    const logs = readDiagLogs(sb.dataDir).filter((e) => e.event === "tool_call");
+    assert.ok(logs.some((e) => e.tool === "run_checks" && e.failedCount === 0 && e.timeoutCount === 0 && e.budgetBytes === 8800));
+    assert.ok(logs.some((e) => e.failureStage === "validation" && e.writtenCount === 0));
+    assert.ok(logs.some((e) => e.tool === "apply_edits" && e.writtenCount === 1 && e.verifyFailed === false));
 
     proc.stdin.end();
     await new Promise((r) => proc.on("close", r));
@@ -608,17 +612,22 @@ test("MCP water-filling budgets prevent trailing starvation and realistic saving
   try {
     // 1. resolveBatchMaxChars & allocateSectionBudgets unit checks
     assert.equal(resolveBatchMaxChars(undefined, 1), 8800);
-    assert.equal(resolveBatchMaxChars(undefined, 2), 10400);
-    assert.equal(resolveBatchMaxChars(undefined, 6), 16000);
+    assert.equal(resolveBatchMaxChars(undefined, 2), 10000);
+    assert.equal(resolveBatchMaxChars(undefined, 6), 10000);
     assert.equal(resolveBatchMaxChars(99999, 1), 16000);
     assert.equal(resolveBatchMaxChars(100, 1), 512);
 
-    // 1a. read_slices uses expanded default budget (11200 single / +2400 extra, hardMax 16000)
+    // 1a. read_slices stays under the host budget unless the caller opts in
     const medSliceFile = path.join(sb.workDir, "medium-slice.mjs");
     fs.writeFileSync(medSliceFile, Array.from({ length: 145 }, (_, i) => `export const item_${i} = "${"v".repeat(42)}";`).join("\n"), "utf8");
     const medSliceRes = await executeReadSlices({ cwd: sb.workDir, lineRanges: ["medium-slice.mjs:1-145"] }, { env: sb.env });
-    assert.equal(medSliceRes.truncated, false, "~10.4KB single read_slices call must fit without truncation under 11200 default");
-    assert.ok(medSliceRes.returnedBytes > 9000 && medSliceRes.returnedBytes <= 11200);
+    assert.equal(medSliceRes.truncated, true);
+    assert.ok(medSliceRes.returnedBytes > 9000 && medSliceRes.returnedBytes <= 9800);
+    assert.equal(medSliceRes.budgetBytes, 9800);
+    assert.match(medSliceRes.text.split("\n")[1], /resume at L\d+/);
+    const expanded = await executeReadSlices({ cwd: sb.workDir, lineRanges: ["medium-slice.mjs:1-145"], maxChars: 16000 }, { env: sb.env });
+    assert.equal(expanded.truncated, false);
+    assert.ok(expanded.returnedBytes > 10000 && expanded.returnedBytes <= 16000);
 
     const wf = allocateSectionBudgets(
       [
@@ -672,6 +681,7 @@ test("MCP water-filling budgets prevent trailing starvation and realistic saving
         },
         { env: sb.env }
       );
+      assert.match(res.text, /^Checks — 2 passed, 0 failed, 0 timed out/);
       assert.match(res.text, /\[PASS\] alive/);
       assert.match(res.text, /SECOND_CMD_ALIVE_MARKER/);
       assert.ok(Buffer.byteLength(res.text, "utf8") <= 6000, `mode=${mode} must stay within maxChars`);
@@ -706,7 +716,7 @@ test("MCP water-filling budgets prevent trailing starvation and realistic saving
       { env: sb.env, dataDir: sb.dataDir }
     );
     assert.match(fairSlice.text, /SECOND_SLICE_ALIVE/);
-    assert.match(fairSlice.text, /truncated at L\d+\/1801, \d+ lines omitted/);
+    assert.match(fairSlice.text, /truncated at L\d+\/1800, \d+ lines omitted/);
     assert.ok(Buffer.byteLength(fairSlice.text, "utf8") <= 5000);
     assert.equal(fairSlice.truncated, true);
 
@@ -1115,6 +1125,7 @@ test("PowerShell preserves UTF-8, cmdlet errors, exit codes and successful nativ
     const commands = ["Write-Output '中文'", "Write-Error 'probe'", missing, "exit 7", "node -e \"console.error(123)\""];
     const r = await executeRunChecks({ cwd: sb.workDir, commands: commands.map((command, i) => ({ name: "p" + i, command })) }, { env: sb.env });
     assert.equal(r.failedCount, 3);
+    assert.match(r.text, /^Checks — 2 passed, 3 failed, 0 timed out/);
     assert.equal(r.timeoutCount, 0);
     assert.match(r.text, /中文/);
     assert.match(r.text, /FAIL\(7\)\] p3/);

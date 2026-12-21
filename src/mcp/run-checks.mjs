@@ -174,7 +174,6 @@ export async function executeRunChecks(args = {}, opts = {}) {
     rawCommands.length > MAX_COMMANDS
       ? `Note: ${rawCommands.length - MAX_COMMANDS} additional command(s) omitted (max ${MAX_COMMANDS} per run_checks call).`
       : "";
-  const noteReserve = noteBlock ? Buffer.byteLength(noteBlock, "utf8") + 2 : 0;
 
   const prepared = results.map((r) => {
     totalRawBytes += r.rawBytes;
@@ -192,8 +191,11 @@ export async function executeRunChecks(args = {}, opts = {}) {
     };
   });
 
-  const budgets = allocateSectionBudgets(prepared, maxChars, { separatorBytes: 2, reserveBytes: noteReserve });
-  let anyTruncated = false;
+  const timeoutCount = results.filter((r) => r.timedOut).length;
+  const summary = `Checks — ${results.length - failedCount} passed, ${failedCount - timeoutCount} failed, ${timeoutCount} timed out`;
+  const prefix = noteBlock ? `${summary}\n${noteBlock}\n\n` : `${summary}\n\n`;
+  const budgets = allocateSectionBudgets(prepared, maxChars, { separatorBytes: 2, reserveBytes: Buffer.byteLength(prefix) });
+  let anyTruncated = Boolean(noteBlock);
   const blocks = prepared.map((r, idx) => {
     const budget = budgets[idx];
     let bodyText = r.output;
@@ -213,9 +215,7 @@ export async function executeRunChecks(args = {}, opts = {}) {
     }
     return `${r.header}${bodyText}`;
   });
-  if (noteBlock) blocks.push(noteBlock);
-
-  let text = blocks.join("\n\n");
+  let text = prefix + blocks.join("\n\n");
   if (cfg.secretRedaction !== false) {
     text = redactSecrets(text).text;
   }
@@ -229,7 +229,7 @@ export async function executeRunChecks(args = {}, opts = {}) {
     savingsRawBytes: Math.max(savingsRawBytes, returnedBytes),
     returnedBytes,
     failedCount,
-    timeoutCount: results.filter((r) => r.timedOut).length,
+    timeoutCount,
     budgetBytes: maxChars,
     truncated: anyTruncated
   };

@@ -11,6 +11,7 @@ import { syncTranscriptToStore } from "../hooks/runtime.mjs";
 import { executeApplyEdits } from "./apply-edits.mjs";
 import { matchTranscriptCallerForMcpCall } from "./attribution.mjs";
 import { executeBatchSearch } from "./batch-search.mjs";
+import { AUTO_BATCH_MAX_BYTES } from "./budget.mjs";
 import { executeReadSlices } from "./read-slices.mjs";
 import { executeRunChecks } from "./run-checks.mjs";
 import { TOOLS } from "./tool-schemas.mjs";
@@ -289,6 +290,7 @@ async function handleRequest(msg, emit = writeMessage) {
           writtenCount: res?.writtenCount,
           verifyFailed: res?.verifyFailed,
           budgetBytes: res?.budgetBytes,
+          exceedsAutoBudget: res?.budgetBytes ? Buffer.byteLength(res.text, "utf8") > AUTO_BATCH_MAX_BYTES : undefined,
           ...(typeof res?.truncated === "boolean" ? { truncated: res.truncated } : {})
         },
         { config: cfg }

@@ -282,6 +282,15 @@ export class StateStore {
     this._withRetry(() => this._stmt("DELETE FROM meta WHERE key = ?").run(String(key)));
   }
 
+  markHostTruncation(sessionId, step) {
+    const result = this._withRetry(() => this._stmt(
+      `INSERT INTO meta (key, value_json, updated_at_ms) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms
+       WHERE CAST(meta.value_json AS INTEGER) < CAST(excluded.value_json AS INTEGER)`
+    ).run(`host_truncated_step:${sessionId}`, String(step), Date.now()));
+    return result.changes > 0;
+  }
+
   bumpSessionTurnSeq(sessionId) {
     const key = `turn_seq:${sessionId || "default"}`;
     const now = Date.now();

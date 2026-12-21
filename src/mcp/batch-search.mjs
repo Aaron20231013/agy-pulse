@@ -425,7 +425,7 @@ export async function executeBatchSearch(args = {}, opts = {}) {
     };
   });
   const budgets = allocateSectionBudgets(prepared, maxChars, { separatorBytes: 2, reserveBytes: noteReserve });
-  let anyTruncated = false;
+  let anyTruncated = Boolean(noteBlock);
   const sections = prepared.map((r, idx) => {
     const clipped = clipSectionText(r.output, budgets[idx], `\n...[truncated ${r.bodyBytes}B -> ${budgets[idx]}B]`);
     if (clipped.truncated) anyTruncated = true;
@@ -445,6 +445,7 @@ export async function executeBatchSearch(args = {}, opts = {}) {
     text,
     rawBytes: Math.max(totalRawBytes, returnedBytes),
     savingsRawBytes: Math.max(savingsRawBytes, returnedBytes),
+    budgetBytes: maxChars,
     returnedBytes,
     truncated: anyTruncated
   };

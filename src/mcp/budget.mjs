@@ -1,9 +1,11 @@
 import { clipUtf8 } from "../core/security.mjs";
 
 export const DEFAULT_BATCH_MAX_CHARS = 8800;
+// maxChars is the legacy wire name. Budgets apply to UTF-8 bytes, including headers.
+export const AUTO_BATCH_MAX_BYTES = 10000;
 export const HARD_BATCH_MAX_CHARS = 16000;
 export const PER_EXTRA_ITEM_CHARS = 1600;
-export const READ_SLICES_DEFAULT_SINGLE = 11200;
+export const READ_SLICES_DEFAULT_SINGLE = 9800;
 export const READ_SLICES_PER_EXTRA = 2400;
 export const MAX_FILE_SAVINGS_BASELINE = 46080;
 export const MAX_CMD_SAVINGS_BASELINE = 65536;
@@ -19,7 +21,7 @@ export function resolveBatchMaxChars(
   } = {}
 ) {
   const n = Math.max(1, Math.floor(Number(itemCount) || 1));
-  const autoDefault = Math.min(hardMax, defaultSingle + Math.max(0, n - 1) * perExtra);
+  const autoDefault = Math.min(AUTO_BATCH_MAX_BYTES, hardMax, defaultSingle + Math.max(0, n - 1) * perExtra);
   const hasReq = requested !== undefined && requested !== null && requested !== "";
   const parsed = hasReq ? Number(requested) : NaN;
   const eff = Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : autoDefault;

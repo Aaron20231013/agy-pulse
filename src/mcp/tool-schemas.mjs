@@ -1,7 +1,7 @@
 export const TOOLS = [
   {
     name: "batch_search",
-    description: "Batch file or read-only git searches (pass cwd; maxChars<=16000, max 12 queries).",
+    description: "Batch file or read-only git searches (pass cwd; auto <=10000 bytes, explicit maxChars<=16000, max 12 queries).",
     inputSchema: {
       type: "object",
       required: ["queries"],
@@ -34,7 +34,7 @@ export const TOOLS = [
   },
   {
     name: "read_slices",
-    description: "Outline files or read lineRanges like 'path:1-5,9-12' (pass cwd; maxChars<=16000).",
+    description: "Outline files or read lineRanges like 'path:1-5,9-12' (pass cwd; auto <=10000 bytes, explicit maxChars<=16000).",
     inputSchema: {
       type: "object",
       properties: {
@@ -59,7 +59,7 @@ export const TOOLS = [
   },
   {
     name: "apply_edits",
-    description: "Atomic multi-file edits (pass cwd). Supports dryRun, bestEffort, and optional verify command.",
+    description: "Atomic multi-file edits (pass cwd). Use an explicit empty replacement for deletion. Supports dryRun and bestEffort. Failed verify leaves edits on disk.",
     inputSchema: {
       type: "object",
       required: ["edits"],
@@ -101,7 +101,7 @@ export const TOOLS = [
   },
   {
     name: "run_checks",
-    description: "Run independent short shell checks concurrently (pass cwd; maxChars<=16000, max 12 commands).",
+    description: "Run independent short shell checks concurrently (pass cwd; auto <=10000 bytes, explicit maxChars<=16000, max 12 commands).",
     inputSchema: {
       type: "object",
       required: ["commands"],
