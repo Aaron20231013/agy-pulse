@@ -6,7 +6,16 @@ import { createLruCache, normalizePathKey, resolveHomeDir } from "./fs-utils.mjs
 
 export { normalizePathKey };
 
-const CURRENT_SCHEMA_VERSION = 2;
+const CURRENT_SCHEMA_VERSION = 3;
+const CREATE_READ_BUDGETS = `
+  CREATE TABLE IF NOT EXISTS file_read_budgets (
+    session_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    file_version TEXT NOT NULL,
+    event_id INTEGER NOT NULL,
+    total_returned INTEGER NOT NULL,
+    PRIMARY KEY (session_id, path)
+  ) WITHOUT ROWID;`;
 
 let cachedDatabaseSync = null;
 let warningSilenced = false;
@@ -181,6 +190,7 @@ export class StateStore {
         CREATE INDEX IF NOT EXISTS idx_savings_session_path_id ON savings_events(session_id, path, id DESC);
         CREATE INDEX IF NOT EXISTS idx_savings_ts ON savings_events(ts_ms DESC);
 
+        ${CREATE_READ_BUDGETS}
         CREATE TABLE IF NOT EXISTS outline_cache (
           cache_key TEXT PRIMARY KEY,
           value_json TEXT NOT NULL,
@@ -200,14 +210,22 @@ export class StateStore {
         const verRow = db.prepare("PRAGMA user_version").get();
         const schemaVer = Number(verRow?.user_version || 0);
         if (schemaVer < CURRENT_SCHEMA_VERSION) {
-          try {
-            const cols = db.prepare("PRAGMA table_info(savings_events)").all();
-            if (!cols.some((c) => c.name === "model")) {
-              db.exec("ALTER TABLE savings_events ADD COLUMN model TEXT NOT NULL DEFAULT '';");
+          this._withRetry(() => {
+            db.exec("BEGIN IMMEDIATE");
+            try {
+              const cols = db.prepare("PRAGMA table_info(savings_events)").all();
+              if (!cols.some((c) => c.name === "model")) {
+                db.exec("ALTER TABLE savings_events ADD COLUMN model TEXT NOT NULL DEFAULT '';");
+              }
+              db.exec("CREATE INDEX IF NOT EXISTS idx_savings_session_path_id ON savings_events(session_id, path, id DESC);");
+              // Pre-v3 rows have no file version or unclamped total. Leave them as history.
+              db.exec(CREATE_READ_BUDGETS);
+              db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION}; COMMIT;`);
+            } catch (err) {
+              db.exec("ROLLBACK");
+              throw err;
             }
-            db.exec("CREATE INDEX IF NOT EXISTS idx_savings_session_path_id ON savings_events(session_id, path, id DESC);");
-            db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
-          } catch {}
+          });
         }
       }
       this.db = db;
@@ -473,9 +491,11 @@ export class StateStore {
   invalidateFileRead(sessionId, absPath) {
     const key = normalizePathKey(absPath);
     if (!key) return;
-    this._withRetry(() =>
-      this._stmt("DELETE FROM file_reads WHERE session_id = ? AND abs_path = ?").run(String(sessionId || "default"), key)
-    );
+    const sid = String(sessionId || "default");
+    this._tx(() => {
+      this._stmt("DELETE FROM file_reads WHERE session_id = ? AND abs_path = ?").run(sid, key);
+      this._stmt("DELETE FROM file_read_budgets WHERE session_id = ? AND path = ?").run(sid, key);
+    });
   }
 
   unlockFileReadForFailedEdit(sessionId, absPath, failedAtMs = 0) {
@@ -494,10 +514,17 @@ export class StateStore {
     });
   }
 
-  invalidateSessionReads(sessionId, { clearSnapshots = true } = {}) {
+  invalidateSessionReads(sessionId, { clearSnapshots = true, compactionStep = -1 } = {}) {
     const sid = String(sessionId || "default");
-    this._tx(() => {
+    return this._tx(() => {
+      // Concurrent hooks can observe the same checkpoint before either holds the write lock.
+      if (compactionStep >= 0) {
+        const key = `compaction_step:${sid}`;
+        if (Number(this.getMeta(key, -1)) >= compactionStep) return false;
+        this.setMeta(key, compactionStep);
+      }
       this._stmt("DELETE FROM file_reads WHERE session_id = ?").run(sid);
+      this._stmt("DELETE FROM file_read_budgets WHERE session_id = ?").run(sid);
       if (clearSnapshots) {
         this._stmt("DELETE FROM file_snapshots WHERE session_id = ?").run(sid);
       }
@@ -506,6 +533,7 @@ export class StateStore {
         `INSERT INTO meta (key, value_json, updated_at_ms) VALUES (?, ?, ?)
          ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms`
       ).run(`read_window_id:${sid}`, JSON.stringify(safeInt(maxRow?.max_id, 0)), Date.now());
+      return true;
     });
   }
 
@@ -595,136 +623,63 @@ export class StateStore {
   }
 
   hasActiveFileReadSaving(sessionId, filePath) {
-    this.open();
-    const sid = String(sessionId || "default");
-    const normPath = normalizePathKey(filePath);
-    if (!normPath) return false;
-    const windowRow = this._stmt("SELECT value_json FROM meta WHERE key = ?").get(`read_window_id:${sid}`);
-    let windowId = 0;
-    if (windowRow) {
-      try {
-        windowId = safeInt(JSON.parse(windowRow.value_json), 0);
-      } catch {}
-    }
-    const row = this._stmt(
-      `SELECT 1 FROM savings_events
-       WHERE session_id = ? AND path = ? AND id > ? AND saved_bytes > 0
-         AND kind IN ('read_head_cap', 'mcp_read_slices', 'read_guard_large', 'read_guard_noise', 'shell_dump_guard')
-       LIMIT 1`
-    ).get(sid, normPath, windowId);
-    return Boolean(row);
+    return Boolean(this._stmt(
+      `SELECT 1 FROM file_read_budgets b JOIN savings_events e ON e.id = b.event_id
+       WHERE b.session_id = ? AND b.path = ? AND e.saved_bytes > 0`
+    ).get(String(sessionId || "default"), normalizePathKey(filePath)));
   }
 
-  /**
-   * Tracks per-file read savings within the active compaction window so sequential
-   * read_head_cap / read_guard_* / mcp_read_slices calls on the same unchanged file
-   * never double-count whole-file size as repeated savings; instead each follow-up
-   * slice deducts from the file's remaining unread budget down to 0.
-   */
+  // The active budget is discarded at edit/compaction, never the historical event.
+  // Keep an uncapped total even when the current slice has no saving left: a later
+  // outline may raise its baseline to the full file size.
   recordFileReadSaving({
-    sessionId = "default",
-    worktree = "",
-    kind,
-    tool = "",
-    filePath = "",
-    fileSize = 0,
-    returnedBytes = 0,
-    model = "",
-    deductOnly = false,
-    sliceRawBytes = 0
+    sessionId = "default", worktree = "", kind, tool = "", filePath = "",
+    fileSize = 0, fileVersion = "", returnedBytes = 0, model = "",
+    deductOnly = false, sliceRawBytes = 0
   }) {
-    this.open();
     const sid = String(sessionId || "default");
-    const normPath = normalizePathKey(filePath);
+    const key = normalizePathKey(filePath);
     const raw = safeInt(fileSize);
     const ret = safeInt(returnedBytes);
-    const sliceRaw = safeInt(sliceRawBytes);
-    if (!normPath || raw <= 0) {
-      if (deductOnly) {
-        if (sliceRaw > ret) {
-          this.recordSaving({ sessionId: sid, worktree, kind, tool, filePath, rawBytes: sliceRaw, returnedBytes: ret, model });
-        }
-        return;
-      }
-      this.recordSaving({ sessionId: sid, worktree, kind, tool, filePath, rawBytes: raw, returnedBytes: ret, model });
-      return;
+    const slice = safeInt(sliceRawBytes);
+    const baseline = deductOnly ? Math.min(raw || slice, slice) : raw;
+    if (!key || !raw) {
+      if (baseline > ret) this.recordSaving({ sessionId: sid, worktree, kind, tool, filePath, rawBytes: baseline, returnedBytes: ret, model });
+      return 0;
     }
 
-    const effModel = String(model || "").trim() || this.getSessionModel(sid);
-    this._tx(() => {
-      const windowRow = this._stmt("SELECT value_json FROM meta WHERE key = ?").get(`read_window_id:${sid}`);
-      let windowId = 0;
-      if (windowRow) {
-        try {
-          windowId = safeInt(JSON.parse(windowRow.value_json), 0);
-        } catch {}
-      }
+    return this._tx(() => {
       const existing = this._stmt(
-        `SELECT id, raw_bytes, returned_bytes, saved_bytes
-         FROM savings_events
-         WHERE session_id = ? AND path = ? AND id > ?
-           AND kind IN ('read_head_cap', 'mcp_read_slices', 'read_guard_large', 'read_guard_noise', 'shell_dump_guard')
-         ORDER BY id DESC LIMIT 1`
-      ).get(sid, normPath, windowId);
-
+        `SELECT b.event_id, b.file_version, b.total_returned, e.raw_bytes, e.saved_bytes
+         FROM file_read_budgets b JOIN savings_events e ON e.id = b.event_id
+         WHERE b.session_id = ? AND b.path = ?`
+      ).get(sid, key);
+      if (existing && existing.file_version === fileVersion) {
+        const nextRaw = Math.max(existing.raw_bytes, baseline);
+        const total = existing.total_returned + ret;
+        const saved = Math.max(0, nextRaw - total);
+        this._stmt("UPDATE file_read_budgets SET total_returned = ? WHERE session_id = ? AND path = ?")
+          .run(total, sid, key);
+        this._stmt("UPDATE savings_events SET raw_bytes = ?, returned_bytes = ?, saved_bytes = ? WHERE id = ?")
+          .run(nextRaw, Math.min(nextRaw, total), saved, existing.event_id);
+        return Math.max(0, existing.saved_bytes - saved);
+      }
       if (existing) {
-        // When a non-deductOnly whole-file guard/outline follows a smaller deductOnly local-slice row
-        // in the same window, promote the single row to the whole-file baseline instead of inserting a duplicate.
-        const nextRaw = deductOnly ? safeInt(existing.raw_bytes) : Math.max(safeInt(existing.raw_bytes), raw);
-        // Clamp returned_bytes to nextRaw so saved_bytes == raw_bytes - returned_bytes always holds
-        const nextRet = Math.min(nextRaw, safeInt(existing.returned_bytes) + ret);
-        const nextSaved = Math.max(0, nextRaw - nextRet);
-        this._stmt("UPDATE savings_events SET raw_bytes = ?, returned_bytes = ?, saved_bytes = ? WHERE id = ?").run(
-          nextRaw,
-          nextRet,
-          nextSaved,
-          existing.id
-        );
-        return;
+        this._stmt("DELETE FROM file_read_budgets WHERE session_id = ? AND path = ?").run(sid, key);
       }
+      if (baseline <= ret) return 0;
 
-      if (deductOnly) {
-        // Explicit line-range slice with no prior blind-read guard in this window:
-        // only count savings if the requested slice itself was truncated/clipped,
-        // capped at the file baseline (min(file size, 45 KiB)) to avoid inflated slice savings.
-        const cappedSliceRaw = Math.min(sliceRaw, raw);
-        if (cappedSliceRaw <= ret) return;
-        this._stmt(
-          `INSERT INTO savings_events (ts_ms, session_id, worktree, kind, tool, path, raw_bytes, returned_bytes, saved_bytes, model)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        ).run(
-          Date.now(),
-          sid,
-          normalizeWorktree(worktree),
-          String(kind || "mcp_read_slices"),
-          String(tool || ""),
-          normPath,
-          cappedSliceRaw,
-          ret,
-          cappedSliceRaw - ret,
-          effModel
-        );
-        return;
-      }
-
-      // Skip inserting zero-savings rows (e.g. small files where formatting headers exceed file size)
-      if (ret >= raw) return;
-      const saved = raw - ret;
-      this._stmt(
+      const event = this._stmt(
         `INSERT INTO savings_events (ts_ms, session_id, worktree, kind, tool, path, raw_bytes, returned_bytes, saved_bytes, model)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).run(
-        Date.now(),
-        sid,
-        normalizeWorktree(worktree),
-        String(kind || "mcp_read_slices"),
-        String(tool || ""),
-        normPath,
-        raw,
-        ret,
-        saved,
-        effModel
+        Date.now(), sid, normalizeWorktree(worktree), String(kind || "mcp_read_slices"), String(tool || ""),
+        key, baseline, ret, baseline - ret, String(model || "").trim() || this.getSessionModel(sid)
       );
+      this._stmt(
+        "INSERT INTO file_read_budgets (session_id, path, file_version, event_id, total_returned) VALUES (?, ?, ?, ?, ?)"
+      ).run(sid, key, fileVersion, event.lastInsertRowid, ret);
+      return 0;
     });
   }
 
@@ -903,6 +858,7 @@ export class StateStore {
       this._stmt("DELETE FROM file_snapshots WHERE full_read_at_ms < ?").run(snapCutoffMs);
       this._stmt("DELETE FROM outline_cache WHERE updated_at_ms < ?").run(cutoffMs);
       this._stmt("DELETE FROM savings_events WHERE ts_ms < ?").run(savingsCutoffMs);
+      this._stmt("DELETE FROM file_read_budgets WHERE event_id NOT IN (SELECT id FROM savings_events)").run();
       this._stmt(
         "DELETE FROM meta WHERE updated_at_ms < ? AND key NOT IN ('last_active_conv','last_active_user_at_ms','prev_main_active_conv','prev_main_user_at_ms','last_prune_ms','island_panel_conv','island_panel_signal_ms','island_manual_conv','island_manual_at_ms','island_manual_base_view_conv')"
       ).run(cutoffMs);

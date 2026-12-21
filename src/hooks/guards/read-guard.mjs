@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { logDiag } from "../../core/diag-log.mjs";
-import { isPathInsideDir } from "../../core/fs-utils.mjs";
+import { fileVersionFromStat, isPathInsideDir } from "../../core/fs-utils.mjs";
 import { getOrBuildCachedOutline } from "../../core/outline.mjs";
 import { detectSensitiveFile, normalizeUserPath, redactSecrets } from "../../core/security.mjs";
 import { buildCompactUnifiedDiff } from "../../core/text-diff.mjs";
@@ -89,17 +89,19 @@ function isExempt(absPath, cfg) {
 }
 
 function deductActiveFileReadSaving(ctx, cfg, store, absPath, st, range) {
-  if (!range?.bytes || !store.hasActiveFileReadSaving(ctx.sessionId, absPath)) return;
-  store.recordFileReadSaving({
+  if (!range?.bytes) return;
+  const deductedBytes = store.recordFileReadSaving({
     sessionId: ctx.sessionId,
     worktree: ctx.cwd,
     kind: "read_guard_large",
     tool: ctx.toolName,
     filePath: absPath,
+    fileVersion: fileVersionFromStat(st),
     fileSize: Math.min(st.size, READ_FILE_MAX_BYTES),
     returnedBytes: range.bytes,
     deductOnly: true
   });
+  if (!deductedBytes) return;
   logAction(cfg, {
     action: "deduct",
     kind: "read_followup",
@@ -107,7 +109,7 @@ function deductActiveFileReadSaving(ctx, cfg, store, absPath, st, range) {
     sessionId: ctx.sessionId,
     effectiveSpan: range.span,
     actualEndLine: range.actualEndLine,
-    deductedBytes: range.bytes,
+    deductedBytes,
     measurementMode: "numbered_utf8"
   });
 }
@@ -313,6 +315,7 @@ function applyLargeFileGuard({ ctx, cfg, store, absPath, st, isSensitive, hasExp
       kind: "read_guard_noise",
       tool: ctx.toolName,
       filePath: absPath,
+      fileVersion: fileVersionFromStat(st),
       fileSize: Math.min(st.size, READ_FILE_MAX_BYTES),
       returnedBytes: outBytes
     });
@@ -359,6 +362,7 @@ function applyLargeFileGuard({ ctx, cfg, store, absPath, st, isSensitive, hasExp
         kind: "read_guard_large",
         tool: ctx.toolName,
         filePath: absPath,
+        fileVersion: fileVersionFromStat(st),
         fileSize: Math.min(st.size, READ_FILE_MAX_BYTES),
         returnedBytes: slice.bytes,
         deductOnly: true,
@@ -390,6 +394,7 @@ function applyLargeFileGuard({ ctx, cfg, store, absPath, st, isSensitive, hasExp
       kind: "read_guard_large",
       tool: ctx.toolName,
       filePath: absPath,
+      fileVersion: fileVersionFromStat(st),
       fileSize: Math.min(st.size, READ_FILE_MAX_BYTES),
       returnedBytes: outBytes
     });
@@ -435,6 +440,7 @@ function applyLargeFileGuard({ ctx, cfg, store, absPath, st, isSensitive, hasExp
       kind: "read_head_cap",
       tool: ctx.toolName,
       filePath: absPath,
+      fileVersion: fileVersionFromStat(st),
       fileSize: Math.min(st.size, READ_FILE_MAX_BYTES),
       returnedBytes: head.bytes
     });

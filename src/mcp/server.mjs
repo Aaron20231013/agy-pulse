@@ -7,6 +7,7 @@ import { StateStore } from "../core/state-db.mjs";
 import { readConversationMeta } from "../core/summary-meta.mjs";
 import { findTranscriptForConversation, getTranscriptPathForConv } from "../core/transcript-io.mjs";
 import { APP_VERSION, APP_VERSION_LABEL } from "../core/version.mjs";
+import { syncTranscriptToStore } from "../hooks/runtime.mjs";
 import { executeApplyEdits } from "./apply-edits.mjs";
 import { matchTranscriptCallerForMcpCall } from "./attribution.mjs";
 import { executeBatchSearch } from "./batch-search.mjs";
@@ -165,6 +166,7 @@ function recordToolSavings(toolName, res, cwd, activeConv = "", model = "") {
       s.setSessionModel(activeConv, effModel);
     }
     if (toolName === "read_slices" && Array.isArray(res.fileItems) && res.fileItems.length > 0) {
+      if (activeConv) syncTranscriptToStore({ sessionId: sid, conversationId: sid, cwd: cwd || process.cwd() }, s);
       for (const item of res.fileItems) {
         const isSlice = item.mode === "slice";
         s.recordFileReadSaving({
@@ -174,6 +176,7 @@ function recordToolSavings(toolName, res, cwd, activeConv = "", model = "") {
           tool: toolName,
           filePath: item.path,
           fileSize: item.fileSize,
+          fileVersion: item.fileVersion,
           returnedBytes: item.returnedBytes,
           model: effModel,
           deductOnly: isSlice,

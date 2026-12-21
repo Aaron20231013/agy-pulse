@@ -280,9 +280,7 @@ export function syncTranscriptToStore(ctx, store, { config = null, force = false
   if (state.compactionStep >= 0) {
     const seenKey = `compaction_step:${ctx.sessionId}`;
     const seen = Number(store.getMeta(seenKey, -1));
-    if (state.compactionStep > seen) {
-      store.invalidateSessionReads(ctx.sessionId, { clearSnapshots: true });
-      store.setMeta(seenKey, state.compactionStep);
+    if (state.compactionStep > seen && store.invalidateSessionReads(ctx.sessionId, { compactionStep: state.compactionStep })) {
       logDiag("hook", "compaction_cache_reset", { sessionId: ctx.sessionId, step: state.compactionStep }, { config });
     }
   }

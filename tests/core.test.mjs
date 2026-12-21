@@ -273,7 +273,7 @@ test("state-db: reads, snapshots, per-file savings budget, WAL/user_version, nes
   try {
     withStore(sb.dataDir, (store) => {
       assert.equal(store.db.prepare("PRAGMA wal_autocheckpoint").get().wal_autocheckpoint, 64);
-      assert.equal(store.db.prepare("PRAGMA user_version").get().user_version, 2);
+      assert.equal(store.db.prepare("PRAGMA user_version").get().user_version, 3);
       assert.equal(store.db.prepare("PRAGMA auto_vacuum").get().auto_vacuum, 2);
       assert.ok(store.checkpointWal("PASSIVE"));
 
@@ -936,6 +936,42 @@ test("summary-meta: locked summaries DB is never cached, schema cols are not poi
     } finally {
       sbLegacy.cleanup();
     }
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("file budgets keep excess reads across promotion, isolate file versions and preserve v2 history", () => {
+  const sb = makeSandbox("agy-budget-v3-");
+  try {
+    const args = { sessionId: "window", filePath: path.join(sb.workDir, "rows.js"), fileSize: 46080, kind: "read_guard_large" };
+    withStore(sb.dataDir, (s) => {
+      const read = (ret, opts = {}) => s.recordFileReadSaving({ ...args, fileVersion: "first", returnedBytes: ret, ...opts });
+      read(20000, { deductOnly: true, sliceRawBytes: 22500 });
+      assert.equal(read(15000, { deductOnly: true }), 2500);
+      assert.equal(read(15000, { deductOnly: true }), 0);
+      read(93);
+      assert.equal(s.getSavingsSummary("window").session.savedBytes, 0);
+      assert.equal(s.db.prepare("SELECT total_returned FROM file_read_budgets").get().total_returned, 50093);
+      read(5000, { fileVersion: "second" });
+      assert.equal(s.getSavingsSummary("window").session.savedBytes, 41080);
+      s.invalidateFileRead("window", args.filePath);
+      assert.equal(s.hasActiveFileReadSaving("window", args.filePath), false);
+      read(4000, { fileVersion: "second" });
+      assert.equal(s.getSavingsSummary("window").session.savedBytes, 83160);
+      // Simulate the v2 schema with pre-existing events.
+      s.db.exec("DROP TABLE file_read_budgets; PRAGMA user_version=2");
+    });
+    withStore(sb.dataDir, (s) => {
+      assert.equal(s.db.prepare("PRAGMA user_version").get().user_version, 3);
+      assert.equal(s.getSavingsSummary("window").session.savedBytes, 83160);
+      assert.equal(s.hasActiveFileReadSaving("window", args.filePath), false);
+      s.recordFileReadSaving({ ...args, fileVersion: "second", returnedBytes: 3000 });
+      assert.equal(s.getSavingsSummary("window").session.savedBytes, 126240);
+      assert.equal(s.invalidateSessionReads("window", { compactionStep: 12 }), true);
+      assert.equal(s.invalidateSessionReads("window", { compactionStep: 12 }), false);
+      assert.equal(s.db.prepare("SELECT count(*) AS n FROM file_read_budgets").get().n, 0);
+    });
   } finally {
     sb.cleanup();
   }

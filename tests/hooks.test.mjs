@@ -761,3 +761,34 @@ test("StartLine and ByteOffset continuations synchronize CHECKPOINT before charg
     sb.cleanup();
   }
 });
+
+test("read_file and MCP debit the same file generation until edit or compaction", async () => {
+  const sb = makeSandbox("agy-file-version-");
+  try {
+    const { executeReadSlices } = await import("../src/mcp/read-slices.mjs");
+    const file = path.join(sb.workDir, "state.txt");
+    const read = (args) => runHookScript("src/hooks/pre-tool-use.mjs", {
+      common: { conversationId: "versions", cwd: sb.workDir }, toolCall: { name: "read_file", args: { Path: file, ...args } }
+    }, sb.env);
+    const saved = () => withStore(sb.dataDir, (s) => s.getSavingsSummary("versions").session.savedBytes);
+    fs.writeFileSync(file, ("x".repeat(49) + "\n").repeat(1000));
+    assert.equal(read({ StartLine: 1, EndLine: 450 }).overwrite.EndLine, 400);
+    read({ StartLine: 401, EndLine: 700 });
+    read({ StartLine: 701, EndLine: 1000 });
+    assert.equal(saved(), 0);
+    assert.equal(read({}).decision, "deny");
+    assert.equal(saved(), 0);
+    fs.writeFileSync(file, ("x".repeat(69) + "\n").repeat(500));
+    read({});
+    const before = saved();
+    assert.ok(before > 0);
+    const [slice] = (await executeReadSlices({ cwd: sb.workDir, lineRanges: ["state.txt:251-300"] }, { env: sb.env })).fileItems;
+    withStore(sb.dataDir, (s) => s.recordFileReadSaving({ ...slice, sessionId: "versions", kind: "mcp_read_slices", filePath: slice.path, deductOnly: true }));
+    assert.equal(saved(), before - slice.returnedBytes);
+    read({ StartLine: 301 });
+    assert.equal(saved(), 0);
+    assert.ok(readDiagLogs(sb.dataDir).some((r) => r.kind === "read_followup" && r.deductedBytes > 0));
+  } finally {
+    sb.cleanup();
+  }
+});

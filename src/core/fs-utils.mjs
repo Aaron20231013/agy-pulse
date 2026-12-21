@@ -50,6 +50,10 @@ export function isPathInsideDir(parentDir, targetPath, { allowSame = false } = {
   return Boolean(rel && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 }
 
+export function fileVersionFromStat(st) {
+  return `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+}
+
 export function getFileStamp(filePath) {
   if (!filePath) return "";
   try {

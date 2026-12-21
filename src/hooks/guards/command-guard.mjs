@@ -4,6 +4,8 @@ import { fileURLToPath } from "node:url";
 import { detectUnboundedFileDump, shouldFilterCommand } from "../../core/cli-rules.mjs";
 import { logDiag } from "../../core/diag-log.mjs";
 import { getOrBuildCachedOutline } from "../../core/outline.mjs";
+import { fileVersionFromStat } from "../../core/fs-utils.mjs";
+import { syncTranscriptToStore } from "../runtime.mjs";
 import { detectSensitiveFile } from "../../core/security.mjs";
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -70,7 +72,9 @@ export function handleRunCommand(ctx, cfg, store, { deny, allowWithUpdate }) {
         if (st.isFile() && st.size > cfg.shellDumpMaxBytes && !BINARY_MEDIA_EXTS.has(dumpExt) && !isExempt(dump.resolvedPath, cfg)) {
           const outline = getOrBuildCachedOutline(store, dump.resolvedPath, st, cfg, { sensitive: sens.sensitive });
           const outBytes = Buffer.byteLength(outline, "utf8");
+          syncTranscriptToStore(ctx, store, { config: cfg });
           store.recordFileReadSaving({
+            fileVersion: fileVersionFromStat(st),
             sessionId: ctx.sessionId,
             worktree: cmdCwd,
             kind: "shell_dump_guard",

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { getEffectiveConfig } from "../core/config.mjs";
+import { fileVersionFromStat } from "../core/fs-utils.mjs";
 import { logDiag } from "../core/diag-log.mjs";
 import { getOrBuildCachedOutline } from "../core/outline.mjs";
 import { clipUtf8, detectSensitiveFile, normalizeUserPath, redactSecrets } from "../core/security.mjs";
@@ -173,6 +174,7 @@ export async function executeReadSlices(args = {}, { store = null, env = process
     sections.push({
       kind: "outline",
       path: abs,
+      fileVersion: fileVersionFromStat(st),
       fileSize: baselineBytes,
       header,
       body,
@@ -221,6 +223,7 @@ export async function executeReadSlices(args = {}, { store = null, env = process
     sections.push({
       kind: "slice",
       path: abs,
+      fileVersion: fileVersionFromStat(st),
       fileSize: Math.min(st.size, MAX_FILE_SAVINGS_BASELINE),
       header,
       body,
@@ -260,6 +263,7 @@ export async function executeReadSlices(args = {}, { store = null, env = process
       fileItems.push({
         mode: s.kind,
         path: s.path,
+        fileVersion: s.fileVersion,
         fileSize: s.fileSize,
         chunkBytes: s.chunkBytes,
         returnedBytes: Buffer.byteLength(chunkText, "utf8")
@@ -289,6 +293,7 @@ export async function executeReadSlices(args = {}, { store = null, env = process
     return {
       mode: it.mode,
       path: it.path,
+      fileVersion: it.fileVersion,
       fileSize: it.fileSize,
       chunkBytes: it.chunkBytes,
       returnedBytes: ret
