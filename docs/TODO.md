@@ -4,7 +4,7 @@
 
 ## Fork 会话体验与边界修复（2026-12-11）
 
-### P1 · 待修复
+### P1 · 已修复
 
 - [x] **修复 fork 首轮冷启动被误判为缓存失效（`prefix_change`）且拉低命中率**
   - **位置**：`src/core/cache-analyzer.mjs:652-656`、`L724-739`、`L818-831`
@@ -25,7 +25,7 @@
   - **现象**：在会话 P 上手动点击灵动岛芯片切换到会话 F 时，`selectConversation` 会将 `manual.baseViewConv` 记录为 P；随后用户在 IDE 中真实切回 P tab 刷新 `last_user_view_time` 时，因命中 `isSameTabManualHeartbeatFor(P)` 被过滤，灵动岛无法自动跟回 P（除非发新消息或切到第三个会话）。
   - **修复方向**：重构同 tab 心跳抑制条件，区分「停留原 tab 的周期心跳」与「切走后再切回原 tab 的真实切换」，消除双向切换死锁。
 
-### P2 · 顺手优化
+### P2 · 已完成
 
 - [x] **`analysisCache` 阻止写入 `hadDbError` 脏结果**
   - **位置**：`src/core/cache-analyzer.mjs:986-988`
@@ -41,3 +41,10 @@
 
 - **fork 继承父会话 `file_reads` / `file_snapshots`**：跨分支共享读缓存容易在文件改动或压缩边界下误拦合理重读（`src/hooks/guards/read-guard.mjs:173-203`），当前保持按 `session_id` 隔离，不主动拷贝。
 - **父/子会话同目录并发时的 MCP 归因串话**：`src/mcp/attribution.mjs:377-385` 在同分时按 `mtimeMs` 决胜，根治依赖宿主向 MCP 透传 `conversation_id`；日常并发命中率低，暂不做复杂启发式改造（`read_slices` 对 `lineRanges` / `outlines` 的截断参数匹配已于 `v1.4.0` 补全）。
+- **短空闲（`< 4 min`）`cr=0` 失效归因**：部分新模型在短空闲用户输入后偶发整轮 `cr=0`，需更多样本区分瞬时隐式驱逐与云端副本漂移；当前暂维持 `IMPLICIT_TTL_MIN_GAP_SEC = 240` 保守阈值，继续归为 `prefix_change`。
+- **同文件跨行段软截断预算扣减**：`recordFileReadSaving`（`src/core/state-db.mjs`）在压缩窗口内按 `session_id + path` 复用首条记录的 `raw_bytes` 并累减 `returned_bytes`（最低钳至 `saved_bytes = 0`），属于防止重复记账虚高的保守设计，非 Bug。
+- **压缩后 0 轮统计分支待自然样本验证**：`src/cli/report.mjs` 的 `isPostCompactZeroTurn` 已有单测覆盖，待日常命中真实刚压缩且未发新轮次的会话后再做实机核对。
+
+## `v1.4.0` 后续小修（2026-12-21）
+
+- [x] **修复 `formatToolCallLabel` 将 `run_command` 命令行按路径切分并输出转义碎片的问题**（`src/core/cache-analyzer.mjs`）：路径缩短仅作用于 `Path` / `path` / `TargetFile`，非路径命令优先展示 `toolSummary` 并清理截断/转义引号与换行。

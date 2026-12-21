@@ -118,14 +118,15 @@ node src/cli/install.mjs uninstall --purge
 | `themeMode` | `"dark"` | 毛玻璃主题：`"dark"`（暗黑）、`"light"`（浅色）、`"auto"`。 |
 | `islandAutoLaunch` | `true` | 是否随侧边栏自动启动桌面灵动岛。 |
 | `islandHostOnly` | `true` | 是否仅在 Google Antigravity 处于前台时显示灵动岛。 |
-| `cacheTtlSec` | `null` | 固定 TTL 秒数（`>=30`），或设为 `null` 按实测命中样本自动估算（默认基线 `900s` / 15 分钟）。 |
+| `cacheTtlSec` | `null` | 固定 TTL 秒数（`>=30`），或设为 `null` 按实测命中样本自动估算（默认基线 `900s` / 15 分钟，并识别空闲 `>= 4 分钟` 且超过已知暖命中上限的 `cr === 0` 提前回收）。 |
 | `diagLog` | `true` | 是否输出脱敏 JSONL 排查日志（`~/.agy-pulse/logs/runtime.jsonl`，单文件 2 MB 自动轮转），记录护栏拦截/改写、CLI 压缩、MCP 工具调用、远程查价及灵动岛会话切换。 |
 | `pricingAutoFetch` | `true` | 遇到项目内未收录的新模型时，是否后台自动查询最新公开价目表并缓存到 `~/.agy-pulse/pricing-cache.json`。 |
 | `modelPricing` | `{}` | 可选的自定义单价覆盖（每百万 Token 美元，如 `{ "model-key": { "in": 3, "out": 15, "cacheRead": 0.15 } }`）。 |
+| `modelWindows` | `{}` | 可选的自定义上下文窗口覆盖（数字简写或 `{ windowTokens, warnTokens, criticalTokens, defaultTtlSec }`）；未收录/旧模型默认按估算 `512k` 窗口计算。 |
 | `sensitiveFileGuard` | `"off"` | 对 `.env`、私钥与凭据路径的保护，覆盖 `read_file`、shell 整文件输出与 MCP 工具（兼容软链与 Windows NTFS ADS）：`"off"`、`"warn"`、`"deny"`。 |
 | `idleWakeupGuard` | `"block"` | 高上下文（`>=120k`）冷缓存状态下的孤立系统空闲提醒保护（不误拦子代理回报与后台任务完成通知）：`"off"`、`"warn"`、`"block"`。 |
 
-标量配置项均支持通过 `AGY_PULSE_*` 环境变量覆盖（`modelPricing`、`exemptExtensions`、`exemptPaths` 等对象/数组配置项通过 `config.json` 设置），详见 [`src/core/config.mjs`](./src/core/config.mjs)。
+标量配置项均支持通过 `AGY_PULSE_*` 环境变量覆盖（`modelPricing`、`modelWindows`、`exemptExtensions`、`exemptPaths` 等对象/数组配置项通过 `config.json` 设置），详见 [`src/core/config.mjs`](./src/core/config.mjs)。
 
 ## 资源占用（实测）
 
@@ -148,13 +149,13 @@ agy-pulse/
 ├── plugin.json / hooks.json / mcp_config.json   # Antigravity 插件清单
 ├── rules/AGENTS.md                              # 精简工具路由与缓存卫生规则
 ├── src/
-│   ├── cli/install.mjs                          # 本地安装、卸载与 doctor 体检命令
+│   ├── cli/                                     # 本地安装、卸载、doctor、stats 与 logs 命令
 │   ├── core/                                    # 配置、SQLite 状态库、缓存分析、混合模型定价、符号大纲、差异读、CLI 压缩、安全脱敏
 │   ├── hooks/                                   # SessionStart、PreToolUse、PostToolUse、PreInvocation、CLI 过滤包装器
 │   └── mcp/                                     # 零依赖 stdio MCP 服务与 4 个批处理工具
 ├── sidecars/dashboard/                          # 侧边栏控制器、英中双语界面、macOS JXA 与 Windows WPF 灵动岛
 ├── docs/images/                                 # README 效果截图（不打进本地插件安装目录）
-└── tests/agy-pulse.test.mjs                     # 隔离沙盒单元与集成测试
+└── tests/*.test.mjs                             # 隔离沙盒单元与集成测试
 ```
 
 ## 开发与验证

@@ -441,29 +441,51 @@ function classifyToolCategory(toolName = "") {
   return "other";
 }
 
+function unquoteTranscriptArg(raw, { decodeWhitespaceEscapes = false } = {}) {
+  let s = String(raw || "").replace(/\r?\n?<truncated\b[^>]*>\s*$/, "").trim();
+  if (!s) return "";
+  if (s.length >= 2 && s.startsWith("\"") && s.endsWith("\"")) {
+    try {
+      const parsed = JSON.parse(s);
+      if (typeof parsed === "string") return parsed.trim();
+    } catch {}
+  }
+  if (s.startsWith("\"")) {
+    s = s.slice(1);
+    if (s.endsWith("\"")) s = s.slice(0, -1);
+    s = s.replace(/\\([nrt"\\])/g, (m, ch) => {
+      if (ch === "\"") return "\"";
+      if (ch === "\\") return "\\";
+      if (decodeWhitespaceEscapes && (ch === "n" || ch === "r" || ch === "t")) return " ";
+      return m;
+    });
+  }
+  return s.trim();
+}
+
 function formatToolCallLabel(tc) {
   if (!tc || !tc.name) return "tool";
   const shortName = String(tc.name).replace(/^mcp_[^_]+_/, "");
   const args = tc.args && typeof tc.args === "object" ? tc.args : {};
-  const rawArg =
-    args.Path ||
-    args.path ||
-    args.TargetFile ||
-    args.CommandLine ||
-    args.command ||
-    args.query ||
-    args.toolSummary ||
-    "";
-  let argText = String(rawArg || "").replace(/^"|"$/g, "").trim();
-  if (argText.includes("/") || argText.includes("\\")) {
-    const parts = argText.split(/[\\/]/).filter(Boolean);
-    const parent = parts.length >= 2 ? parts[parts.length - 2] : "";
-    if (parts.length >= 2 && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(parent)) {
-      argText = parts[parts.length - 1];
-    } else {
-      argText = parts.slice(-2).join("/");
+  const pathRaw = args.Path || args.path || args.TargetFile || "";
+  if (pathRaw) {
+    let argText = unquoteTranscriptArg(pathRaw);
+    if (argText.includes("/") || argText.includes("\\")) {
+      const parts = argText.split(/[\\/]/).filter(Boolean);
+      const parent = parts.length >= 2 ? parts[parts.length - 2] : "";
+      if (parts.length >= 2 && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(parent)) {
+        argText = parts[parts.length - 1];
+      } else {
+        argText = parts.slice(-2).join("/");
+      }
     }
+    if (argText.length > 28) argText = `${argText.slice(0, 27)}…`;
+    return argText ? `${shortName}(${argText})` : shortName;
   }
+  const textRaw = args.toolSummary || args.CommandLine || args.command || args.query || "";
+  let argText = unquoteTranscriptArg(textRaw, { decodeWhitespaceEscapes: true })
+    .replace(/\s+/g, " ")
+    .trim();
   if (argText.length > 28) argText = `${argText.slice(0, 27)}…`;
   return argText ? `${shortName}(${argText})` : shortName;
 }

@@ -118,14 +118,15 @@ Example `~/.agy-pulse/config.json`:
 | `themeMode` | `"dark"` | Frosted glass theme: `"dark"`, `"light"`, or `"auto"`. |
 | `islandAutoLaunch` | `true` | Auto-launch native floating Dynamic Island with the sidecar. |
 | `islandHostOnly` | `true` | Show the floating island only while Google Antigravity is frontmost. |
-| `cacheTtlSec` | `null` | Fixed TTL in seconds (`>=30`), or `null` for automatic estimation (default baseline `900s` / 15 min, auto-calibrated from observed cache hits/misses). |
+| `cacheTtlSec` | `null` | Fixed TTL in seconds (`>=30`), or `null` for automatic estimation (default baseline `900s` / 15 min, auto-calibrated from observed cache hits/misses, including `cr === 0` evictions after `>= 4 min` exceeding observed warm gaps). |
 | `diagLog` | `true` | Write redacted JSONL diagnostic logs (`~/.agy-pulse/logs/runtime.jsonl`, auto-rotated at 2 MB) covering hook guardrails, CLI compaction, MCP calls, pricing fetches, and island session switches. |
 | `pricingAutoFetch` | `true` | Auto-fetch latest official/LiteLLM pricing JSON in the background when encountering an unrecognized model (`~/.agy-pulse/pricing-cache.json`). |
 | `modelPricing` | `{}` | Optional per-model USD/1M token overrides (`{ "model-key": { "in": 3, "out": 15, "cacheRead": 0.15 } }`). |
+| `modelWindows` | `{}` | Optional per-model context window overrides (numeric shorthand or `{ windowTokens, warnTokens, criticalTokens, defaultTtlSec }`); unknown/legacy models default to an estimated `512k` window. |
 | `sensitiveFileGuard` | `"off"` | Protection on `.env` / private keys / credential paths across `read_file`, shell dumps, and MCP tools (symlink & NTFS ADS aware): `"off"`, `"warn"`, or `"deny"`. |
 | `idleWakeupGuard` | `"block"` | Guard against isolated cold-cache system idle notices at `>=120k` tokens (never blocks subagent replies or background task completions): `"off"`, `"warn"`, or `"block"`. |
 
-Scalar keys can also be overridden via `AGY_PULSE_*` environment variables (object/array keys such as `modelPricing`, `exemptExtensions`, and `exemptPaths` are configured via `config.json`; see [`src/core/config.mjs`](./src/core/config.mjs)).
+Scalar keys can also be overridden via `AGY_PULSE_*` environment variables (object/array keys such as `modelPricing`, `modelWindows`, `exemptExtensions`, and `exemptPaths` are configured via `config.json`; see [`src/core/config.mjs`](./src/core/config.mjs)).
 
 ## Resource Footprint
 
@@ -148,13 +149,13 @@ agy-pulse/
 ├── plugin.json / hooks.json / mcp_config.json   # Antigravity plugin manifests
 ├── rules/AGENTS.md                              # Concise tool-routing & cache hygiene rules
 ├── src/
-│   ├── cli/install.mjs                          # Local installer, uninstaller & doctor
+│   ├── cli/                                     # Local installer, uninstaller, doctor, stats & logs
 │   ├── core/                                    # Config, SQLite state, cache analyzer, hybrid pricing, outline, diff, CLI rules, security
 │   ├── hooks/                                   # SessionStart, PreToolUse, PostToolUse, PreInvocation, CLI filter
 │   └── mcp/                                     # Zero-dependency stdio MCP server + 4 batched tools
 ├── sidecars/dashboard/                          # Sidecar HTTP/SDK controller, bilingual UI, macOS JXA & Windows WPF islands
 ├── docs/images/                                 # README screenshots (excluded from local plugin install)
-└── tests/agy-pulse.test.mjs                     # Isolated unit & integration test suite
+└── tests/*.test.mjs                             # Isolated unit & integration test suites
 ```
 
 ## Development & Testing

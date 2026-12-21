@@ -863,3 +863,92 @@ test("resolveModelProfile defaults unknown/legacy models to 512k, supports heliu
     sb.cleanup();
   }
 });
+
+test("formatToolCallLabel handles quoted/truncated commands cleanly without path-splitting while preserving path shortening", () => {
+  const sb = makeSandbox("agy-tool-label-");
+  try {
+    const base = Date.now() - 120_000;
+    const tPath = writeFakeTranscript(sb.agyDir, "conv-labels", [
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: new Date(base).toISOString(),
+        model: "gemini-helium-xhigh",
+        input_tokens: 20000,
+        cache_read_tokens: 0,
+        output_tokens: 100,
+        tool_calls: [
+          {
+            name: "run_command",
+            args: {
+              CommandLine: "\"python3 -c \\\"\\nimport json\\nopen('/repo/a/b')\\n<truncated 120 bytes>",
+              toolSummary: JSON.stringify("Benchmark thinking levels")
+            }
+          }
+        ]
+      },
+      {
+        step_index: 2,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: new Date(base + 5000).toISOString(),
+        model: "gemini-helium-xhigh",
+        input_tokens: 2000,
+        cache_read_tokens: 20000,
+        output_tokens: 100,
+        tool_calls: [
+          {
+            name: "run_command",
+            args: {
+              CommandLine: "\"python3 -c \\\"\\nimport json, os\\nopen('/repo/a/b')\n<truncated 90 bytes>"
+            }
+          }
+        ]
+      },
+      {
+        step_index: 3,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: new Date(base + 10000).toISOString(),
+        model: "gemini-helium-xhigh",
+        input_tokens: 2000,
+        cache_read_tokens: 22000,
+        output_tokens: 100,
+        tool_calls: [
+          {
+            name: "run_command",
+            args: {
+              CommandLine: "\"%h %an <%ae> %s%n%b---/\""
+            }
+          }
+        ]
+      },
+      {
+        step_index: 4,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: new Date(base + 15000).toISOString(),
+        model: "gemini-helium-xhigh",
+        input_tokens: 2000,
+        cache_read_tokens: 24000,
+        output_tokens: 100,
+        tool_calls: [
+          {
+            name: "read_file",
+            args: {
+              Path: "\"C:\\\\work\\\\newdir\\\\file.js\n<truncated 10 bytes>"
+            }
+          }
+        ]
+      }
+    ]);
+    const res = analyzeTranscriptCache(tPath, { conversationId: "conv-labels", dataDir: sb.dataDir, env: sb.env });
+    assert.equal(res.recentTurns[0].toolSummary, "run_command(Benchmark thinking levels)");
+    assert.equal(res.recentTurns[1].toolSummary, "run_command(python3 -c \" import json, o…)");
+    assert.equal(res.recentTurns[2].toolSummary, "run_command(%h %an <%ae> %s%n%b---/)");
+    assert.equal(res.recentTurns[3].toolSummary, "read_file(newdir/file.js)");
+  } finally {
+    sb.cleanup();
+  }
+});
