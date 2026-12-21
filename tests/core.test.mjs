@@ -976,3 +976,33 @@ test("file budgets keep excess reads across promotion, isolate file versions and
     sb.cleanup();
   }
 });
+
+test("unbudgeted read deductions do not request the SQLite writer lock", () => {
+  const sb = makeSandbox("agy-read-lock-");
+  try {
+    withStore(sb.dataDir, (s) => {
+      const Database = getDatabaseSync();
+      const writer = new Database(s.dbPath);
+      const fields = {
+        sessionId: "no-budget", filePath: path.join(sb.workDir, "small.txt"),
+        fileSize: 12000, kind: "read_guard_large", returnedBytes: 12, deductOnly: true
+      };
+      s.db.exec("PRAGMA busy_timeout=1");
+      try {
+        writer.exec("BEGIN IMMEDIATE");
+        assert.equal(s.recordFileReadSaving(fields), 0);
+        assert.equal(s.recordFileReadSaving({ ...fields, sliceRawBytes: 12 }), 0);
+        assert.equal(s.db.prepare("SELECT COUNT(*) AS n FROM file_read_budgets").get().n, 0);
+      } finally {
+        writer.close();
+      }
+      // A first clipped slice can open a budget. Reads after exhaustion still count.
+      s.recordFileReadSaving({ ...fields, sliceRawBytes: 50 });
+      assert.equal(s.recordFileReadSaving({ ...fields, returnedBytes: 60 }), 38);
+      assert.equal(s.recordFileReadSaving(fields), 0);
+      assert.equal(s.db.prepare("SELECT total_returned FROM file_read_budgets").get().total_returned, 84);
+    });
+  } finally {
+    sb.cleanup();
+  }
+});

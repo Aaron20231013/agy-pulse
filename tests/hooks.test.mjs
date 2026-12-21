@@ -4,6 +4,8 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 
+import { getEffectiveConfig } from "../src/core/config.mjs";
+import { handleReadFile } from "../src/hooks/guards/read-guard.mjs";
 import { measureReadRange } from "../src/hooks/guards/read-range.mjs";
 import { isIdleSystemNotice } from "../src/core/transcript-state.mjs";
 import { makeSandbox, readDiagLogs, REPO_ROOT, runHookScript, withStore, writeFakeTranscript } from "./helpers.mjs";
@@ -816,6 +818,58 @@ test("host truncation notices are logged once and separated from transcript and 
     const spills = readDiagLogs(sb.dataDir).filter((r) => r.event === "host_output_truncated");
     assert.deepEqual(spills.map((r) => r.step), [4]);
     assert.equal(spills[0].sourceTsMs, now);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("unmeasurable explicit reads retain size guards without recording unverified coverage", (t) => {
+  const sb = makeSandbox("agy-range-fallback-");
+  try {
+    const cfg = { ...getEffectiveConfig(sb.env), diagLog: false };
+    const large = path.join(sb.workDir, "large.txt");
+    const noise = path.join(sb.workDir, "app.log");
+    const data = ("x".repeat(49) + "\n").repeat(1500);
+    fs.writeFileSync(large, data);
+    fs.writeFileSync(noise, data.slice(0, 30000));
+    for (const file of [large, noise]) {
+      const result = runHookScript("src/hooks/pre-tool-use.mjs", {
+        common: { conversationId: "unsafe-range", cwd: sb.workDir },
+        toolCall: { name: "read_file", args: { Path: file, StartLine: 1, EndLine: 1e20 } }
+      }, sb.env);
+      assert.equal(result.decision, "deny");
+    }
+    withStore(sb.dataDir, (store) => {
+      const original = fs.fstatSync;
+      let appendTo;
+      t.mock.method(fs, "fstatSync", (fd, ...args) => {
+        if (appendTo) {
+          fs.appendFileSync(appendTo, "more\n");
+          appendTo = null;
+        }
+        return original(fd, ...args);
+      });
+      const read = (file, span, readGuard = true) => {
+        appendTo = file;
+        const decision = handleReadFile({
+          sessionId: "writing", cwd: sb.workDir, toolName: "read_file",
+          toolInput: { Path: file, StartLine: 11, EndLine: span + 10 }
+        }, { ...cfg, readGuard }, store, {
+          deny: () => "deny", allowWithUpdate: (change) => change
+        });
+        assert.equal(appendTo, null);
+        assert.equal(store.getFileRead("writing", file), null);
+        assert.equal(store.getSessionSavingEvents("writing").length, 0);
+        return decision;
+      };
+      assert.deepEqual(read(large, 400), {});
+      assert.deepEqual(read(large, 401), { StartLine: 11, EndLine: 410 });
+      assert.deepEqual(read(large, 500), { StartLine: 11, EndLine: 410 });
+      assert.equal(read(large, 501), "deny");
+      assert.equal(read(noise, 450), "deny");
+      assert.equal(read(noise, 800), "deny");
+      assert.deepEqual(read(noise, 800, false), {});
+    });
   } finally {
     sb.cleanup();
   }

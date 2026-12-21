@@ -295,16 +295,35 @@ function tryDiffRead({ ctx, cfg, store, absPath, st, prevRead, isSensitive, isSu
 }
 
 function applyLargeFileGuard({ ctx, cfg, store, absPath, st, isSensitive, hasExplicitRange, reqStart, reqEnd, range, turnSeq, latestContextTokens, deny, allowWithUpdate }) {
-  const rangeSpan = hasExplicitRange ? range?.span : Infinity;
-  if (cfg.readGuard === false || (hasExplicitRange && (!range || rangeSpan <= MAX_EXPLICIT_RANGE_LINES))) return null;
+  const requestedSpan = hasExplicitRange ? reqEnd - reqStart + 1 : Infinity;
+  const rangeSpan = hasExplicitRange ? range?.span ?? requestedSpan : Infinity;
+  if (cfg.readGuard === false || rangeSpan <= MAX_EXPLICIT_RANGE_LINES) return null;
 
   const isNoiseOversized = isNoiseFile(absPath, st.size) && st.size > cfg.noiseMaxReadBytes;
   const isLargeOversized = st.size > cfg.maxReadBytes;
   const rangeFields = hasExplicitRange ? {
-    requestedSpan: reqEnd - reqStart + 1,
-    effectiveSpan: rangeSpan,
-    measurementMode: "numbered_utf8"
+    requestedSpan,
+    effectiveSpan: range?.span,
+    measurementMode: range ? "numbered_utf8" : "requested_span"
   } : {};
+  const softCap = !isNoiseOversized && isLargeOversized && hasExplicitRange &&
+    rangeSpan <= SOFT_CAP_EXPLICIT_RANGE_LINES && Number.isSafeInteger(reqStart) && Number.isSafeInteger(reqEnd);
+
+  // A timeout or concurrent write invalidates coverage, not the requested line limit.
+  // Avoid caching an outline or booking savings against an unverified file version.
+  if (hasExplicitRange && !range && !softCap && (isNoiseOversized || isLargeOversized)) {
+    logAction(cfg, {
+      action: "deny",
+      kind: isNoiseOversized ? "read_guard_noise" : "read_guard_large",
+      tool: ctx.toolName,
+      sessionId: ctx.sessionId,
+      target: path.basename(absPath),
+      ...rangeFields
+    });
+    return deny(
+      `[agy-pulse] Could not verify the requested range of ${path.basename(absPath)} (${requestedSpan} lines requested). Retry with at most ${MAX_EXPLICIT_RANGE_LINES} lines per call.`
+    );
+  }
 
   if (isNoiseOversized) {
     const outline = getOrBuildCachedOutline(store, absPath, st, cfg, { sensitive: isSensitive });
@@ -337,37 +356,39 @@ function applyLargeFileGuard({ ctx, cfg, store, absPath, st, isSensitive, hasExp
   if (isLargeOversized) {
     // When the caller already requested an explicit slice that only slightly exceeds 400 lines
     // (401..500 lines), gently cap EndLine to 400 lines instead of failing the call with a deny.
-    if (hasExplicitRange && rangeSpan > MAX_EXPLICIT_RANGE_LINES && rangeSpan <= SOFT_CAP_EXPLICIT_RANGE_LINES) {
+    if (softCap) {
       const useLower = "startLine" in ctx.toolInput || "endLine" in ctx.toolInput;
       const startKey = useLower ? "startLine" : "StartLine";
       const endKey = useLower ? "endLine" : "EndLine";
       const cappedEnd = reqStart + MAX_EXPLICIT_RANGE_LINES - 1;
-      const slice = range.capped;
-      store.upsertFileRead({
-        sessionId: ctx.sessionId,
-        subagentId: ctx.subagentId,
-        absPath,
-        mtimeMs: st.mtimeMs,
-        fileSize: st.size,
-        startLine: reqStart,
-        endLine: slice.actualEndLine,
-        isFull: false,
-        readBytes: slice.bytes,
-        turnSeq,
-        contextTokens: latestContextTokens
-      });
-      store.recordFileReadSaving({
-        sessionId: ctx.sessionId,
-        worktree: ctx.cwd,
-        kind: "read_guard_large",
-        tool: ctx.toolName,
-        filePath: absPath,
-        fileVersion: fileVersionFromStat(st),
-        fileSize: Math.min(st.size, READ_FILE_MAX_BYTES),
-        returnedBytes: slice.bytes,
-        deductOnly: true,
-        sliceRawBytes: range.bytes
-      });
+      const slice = range?.capped;
+      if (slice) {
+        store.upsertFileRead({
+          sessionId: ctx.sessionId,
+          subagentId: ctx.subagentId,
+          absPath,
+          mtimeMs: st.mtimeMs,
+          fileSize: st.size,
+          startLine: reqStart,
+          endLine: slice.actualEndLine,
+          isFull: false,
+          readBytes: slice.bytes,
+          turnSeq,
+          contextTokens: latestContextTokens
+        });
+        store.recordFileReadSaving({
+          sessionId: ctx.sessionId,
+          worktree: ctx.cwd,
+          kind: "read_guard_large",
+          tool: ctx.toolName,
+          filePath: absPath,
+          fileVersion: fileVersionFromStat(st),
+          fileSize: Math.min(st.size, READ_FILE_MAX_BYTES),
+          returnedBytes: slice.bytes,
+          deductOnly: true,
+          sliceRawBytes: range.bytes
+        });
+      }
       logAction(cfg, {
         action: "rewrite",
         kind: "read_guard_large",
@@ -375,14 +396,19 @@ function applyLargeFileGuard({ ctx, cfg, store, absPath, st, isSensitive, hasExp
         sessionId: ctx.sessionId,
         target: path.basename(absPath),
         ...rangeFields,
-        actualEndLine: slice.actualEndLine,
+        actualEndLine: slice?.actualEndLine,
         cappedEndLine: cappedEnd,
         rawBytes: st.size,
-        returnedBytes: slice.bytes
+        returnedBytes: slice?.bytes
       });
+      const hint = !slice
+        ? "Check the returned range before continuing."
+        : slice.byteTruncated
+          ? `Use the same capped range with ByteOffset=${READ_FILE_MAX_BYTES} to finish it.`
+          : `Continue from L${cappedEnd + 1} if needed.`;
       return allowWithUpdate(
         { [startKey]: reqStart, [endKey]: cappedEnd },
-        `[agy-pulse] Capped read range of ${path.basename(absPath)} from L${reqStart}-L${range.effectiveEnd} to L${reqStart}-L${cappedEnd}. ${slice.byteTruncated ? `Use the same capped range with ByteOffset=${READ_FILE_MAX_BYTES} to finish it.` : `Continue from L${cappedEnd + 1} if needed.`}`
+        `[agy-pulse] Capped read range of ${path.basename(absPath)} from L${reqStart}-L${range?.effectiveEnd ?? reqEnd} to L${reqStart}-L${cappedEnd}. ${hint}`
       );
     }
 

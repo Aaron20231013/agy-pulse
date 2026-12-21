@@ -657,6 +657,12 @@ export class StateStore {
       return 0;
     }
 
+    // A pure deduction cannot open a budget. Exhausted budgets still need every
+    // byte for later baseline promotion, so do not filter on saved_bytes here.
+    if (deductOnly && baseline <= ret && !this._stmt(
+      "SELECT 1 FROM file_read_budgets WHERE session_id = ? AND path = ?"
+    ).get(sid, key)) return 0;
+
     return this._tx(() => {
       const existing = this._stmt(
         `SELECT b.event_id, b.file_version, b.total_returned, e.raw_bytes, e.saved_bytes
