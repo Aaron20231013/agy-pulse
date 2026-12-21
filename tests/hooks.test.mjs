@@ -807,8 +807,15 @@ test("host truncation notices are logged once and separated from transcript and 
     ];
     const now = Date.now();
     rows.push({ ...rows[0], step_index: 4, created_at: new Date(now).toISOString() });
-    rows.push({ type: "GENERIC", step_index: 5, content: "ok" });
-    for (const n of [1, 3, 4, 5]) {
+    const notice = "The tool's output was truncated due to being too long.";
+    const rewrite = "A pre-tool hook changed the arguments of this tool call before it ran. Changed: EndLine, StartLine.";
+    rows.push(
+      { type: "GENERIC", step_index: 5, content: "example output\n" + rewrite + "\n\n" + notice },
+      { type: "GENERIC", step_index: 6, content: "Created At: now\nCompleted At: now\n" + rewrite + "\n\n" + notice },
+      { type: "GENERIC", step_index: 7, content: rewrite + "\r\n" + notice },
+      { type: "GENERIC", step_index: 8, content: rewrite + "\n\nnormal tool output\n" + notice }
+    );
+    for (const n of [1, 3, 4, 7, 8]) {
       writeFakeTranscript(sb.agyDir, "conv-spill", rows.slice(0, n));
       runHookScript("src/hooks/pre-tool-use.mjs", {
         common: { conversationId: "conv-spill", cwd: sb.workDir },
@@ -816,7 +823,7 @@ test("host truncation notices are logged once and separated from transcript and 
       }, sb.env);
     }
     const spills = readDiagLogs(sb.dataDir).filter((r) => r.event === "host_output_truncated");
-    assert.deepEqual(spills.map((r) => r.step), [4]);
+    assert.deepEqual(spills.map((r) => r.step), [4, 6, 7]);
     assert.equal(spills[0].sourceTsMs, now);
   } finally {
     sb.cleanup();

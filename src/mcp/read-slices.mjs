@@ -26,8 +26,11 @@ function clipSliceLines(bodyLines, budget, totalFileLines) {
   const numbers = bodyLines.map((line) => Number(/^(\d+): /.exec(line)?.[1] || 0));
   const codeLines = numbers.filter(Boolean);
   const marker = (shown) => {
-    const last = codeLines[shown - 1] || 0;
     const next = codeLines[shown];
+    if (!shown) {
+      return `[partial L${next}/${totalFileLines}, first requested line exceeds budget. Increase maxChars or page with read_file and ByteOffset.]\n`;
+    }
+    const last = codeLines[shown - 1];
     return `[truncated at L${last}/${totalFileLines}, ${codeLines.length - shown} lines omitted, resume at L${next}]\n`;
   };
   let used = 0;
@@ -36,7 +39,9 @@ function clipSliceLines(bodyLines, budget, totalFileLines) {
   for (const [i, line] of bodyLines.entries()) {
     const next = shown + Number(numbers[i] > 0);
     const size = Buffer.byteLength(line, "utf8") + Number(i > 0);
-    if (used + size + Buffer.byteLength(marker(next)) > budget) break;
+    // Headers alone don't determine whether the first requested line fits.
+    const hintBytes = next && next < codeLines.length ? Buffer.byteLength(marker(next)) : 0;
+    if (used + size + hintBytes > budget) break;
     used += size;
     shown = next;
     count++;

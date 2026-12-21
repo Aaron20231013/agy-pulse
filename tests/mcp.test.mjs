@@ -1140,3 +1140,42 @@ test("PowerShell preserves UTF-8, cmdlet errors, exit codes and successful nativ
     sb.cleanup();
   }
 });
+
+test("read_slices identifies an oversized first line without a fictitious L0", async () => {
+  const sb = makeSandbox("agy-long-first-");
+  try {
+    const lines = Array.from({ length: 10 }, (_, i) => i === 4 ? "汉".repeat(1000) : "short");
+    fs.writeFileSync(path.join(sb.workDir, "wide.txt"), lines.join("\n"));
+    const result = await executeReadSlices({ cwd: sb.workDir, maxChars: 512, lineRanges: ["wide.txt:5-10"] }, { env: sb.env });
+    assert.equal(result.truncated, true);
+    assert.match(result.text, /partial L5\/10, first requested line exceeds budget/);
+    assert.match(result.text, /maxChars.*ByteOffset/);
+    assert.doesNotMatch(result.text, /L0\b|resume at L5|\uFFFD/);
+    assert.ok(Buffer.byteLength(result.text) <= 512);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("apply_edits uses each matching line's EOL and inherits the preceding EOL on a final unterminated line", async () => {
+  const sb = makeSandbox("agy-local-eol-");
+  try {
+    const file = path.join(sb.workDir, "mixed.txt");
+    for (const [original, expected] of [
+      ["first\r\nx\nlast\n", "first\r\na\nb\nlast\n"],
+      ["first\nx\r\nlast\r\n", "first\na\r\nb\r\nlast\r\n"],
+      ["first\nsecond\r\nx", "first\nsecond\r\na\r\nb"],
+      ["x\r\nx\nx\r\nx", "a\r\nb\r\na\nb\na\r\nb\r\na\r\nb"],
+      ["x", "a\nb"]
+    ]) {
+      fs.writeFileSync(file, original);
+      const result = await executeApplyEdits({
+        cwd: sb.workDir, edits: [{ path: file, hunks: [{ target: "x", replacement: "a\nb", replaceAll: true }] }]
+      }, { env: sb.env });
+      assert.equal(result.isError, false);
+      assert.equal(fs.readFileSync(file, "utf8"), expected);
+    }
+  } finally {
+    sb.cleanup();
+  }
+});

@@ -16,6 +16,12 @@ import {
 
 const briefCache = createLruCache(24);
 
+function hasHostTruncationNotice(content) {
+  const body = String(content || "").replace(/^(?:(?:Created|Completed) At:[^\n]*\n){0,2}/, "");
+  const notice = body.replace(/^A pre-tool hook changed the arguments\b[^\r\n]*\r?\n(?:\r?\n)?/, "");
+  return notice.startsWith("The tool's output was truncated due to being too long.");
+}
+
 export function isIdleSystemNotice(content) {
   const text = String(content || "");
   if (!text.trim()) return false;
@@ -76,8 +82,7 @@ export function inspectTranscriptReadState(transcriptPath, { maxBytes = INSPECT_
 
     // Only count the host's explicit spill notice, never the transcript's own
     // <truncated N bytes> serialization marker or an MCP section hint.
-    if (type === "GENERIC" && step >= 0 &&
-        /^(?:(?:Created|Completed) At:[^\n]*\n){0,2}The tool's output was truncated due to being too long\./.test(String(e.content || ""))) {
+    if (type === "GENERIC" && step >= 0 && hasHostTruncationNotice(e.content)) {
       hostTruncations.push({ step, sourceTsMs: ts });
     }
 

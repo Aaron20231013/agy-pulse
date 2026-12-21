@@ -40,11 +40,16 @@ function applyHunksToContent(original, hunks = []) {
     }
     let cursor = 0;
     const parts = [];
-    const fallbackEol = content.match(/\r?\n/)?.[0] || "\n";
+    // The first LF at or after the match is inside the target or ends its
+    // current line. On an unterminated last line, inherit the preceding EOL.
+    let nextLf = content.indexOf("\n");
+    const lastLf = content.lastIndexOf("\n");
     do {
       const start = rawOffset(match);
       const end = rawOffset(match + target.length);
-      const eol = content.slice(start, end).match(/\r?\n/)?.[0] || fallbackEol;
+      if (nextLf !== -1 && nextLf < start) nextLf = content.indexOf("\n", start);
+      const lf = nextLf !== -1 ? nextLf : lastLf;
+      const eol = lf > 0 && content[lf - 1] === "\r" ? "\r\n" : "\n";
       parts.push(content.slice(cursor, start), replacement.replace(/\n/g, eol));
       cursor = end;
       totalReplacements++;
