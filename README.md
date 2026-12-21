@@ -56,9 +56,11 @@
   - **Windows**: non-activating (`WS_EX_NOACTIVATE`) translucent WPF pill bar (`286px`) with single-instance `Mutex` handoff, full dark/light/system-auto themes, idle-pause when hidden, multi-monitor drag persistence, hover detail drawer, and bilingual right-click controls.
 - **4 Eager Batched MCP Tools (`pulse`)**:
   - `batch_search` — batch text/regex/glob/hardened read-only git searches (`rg` accelerated with pure-Node fallback and `sensitiveFileGuard` filtering)
-  - `read_slices` — cached symbol outlines and targeted multi-range line reads with UTF-8 byte-safe truncation
-  - `apply_edits` — atomic multi-file hunk edits / file creation with automatic rollback on write failure, CRLF/LF preservation, `dryRun`, `bestEffort`, and optional `verify`
-  - `run_checks` — concurrent short shell checks with PowerShell pipeline flushing, output compaction, and secret redaction
+  - `read_slices` — cached symbol outlines and targeted multi-range reads. Clipped sections show the next requested line near the top.
+  - `apply_edits` — atomic multi-file edits with `dryRun` and `bestEffort`. Each hunk requires string `target` and `replacement` fields. Use `replacement: ""` to delete text. Untouched line endings stay intact. A write failure triggers rollback. A failed post-write `verify` leaves the edits on disk and reports the file count.
+  - `run_checks` — concurrent shell checks with a summary of passes, failures and timeouts. Windows child processes use UTF-8 and report both PowerShell errors and native exit codes.
+- **Output budgets** — Single searches and checks default to 8,800 bytes and single reads to 9,800 bytes. Automatic batches stop at 10,000 bytes. Explicit `maxChars` accepts 512–16,000 UTF-8 bytes. Larger results may trigger host truncation. Logs distinguish plugin clipping (`tool_call.truncated`), exceeding the automatic cap (`exceedsAutoBudget`) and host notices observed in transcripts across all tools (`host_output_truncated`).
+- **Read coverage and savings** — The 45 KiB page budget includes line numbers. Only complete lines count toward deduplication. For very long lines, reuse the same range with the host-provided `ByteOffset`. Read budgets track cumulative output per session, compaction window and file version, even after a slice exhausts its savings. SQLite schema 3 preserves earlier events as history and starts fresh budgets for new reads.
 - **Hardened Local Security**:
   - Loopback-only HTTP bridge & standalone preview enforcing `Host`/`Origin`/`Sec-Fetch-Site`, constant-time token comparison, and JSON `Content-Type` checks; desktop islands verify loopback bridge URLs and single-instance ownership.
   - Read-only git searches disable `core.fsmonitor`/`core.hooksPath`/`diff.external` and block `--no-index`/`--git-dir`/`--config`; remote pricing fetches block private/metadata IPs and redirects with streaming size caps.

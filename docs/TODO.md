@@ -42,7 +42,6 @@
 - **fork 继承父会话 `file_reads` / `file_snapshots`**：跨分支共享读缓存容易在文件改动或压缩边界下误拦合理重读（`src/hooks/guards/read-guard.mjs:173-203`），当前保持按 `session_id` 隔离，不主动拷贝。
 - **父/子会话同目录并发时的 MCP 归因串话**：`src/mcp/attribution.mjs:403-415` 在同分时按 `mtimeMs` 决胜，根治依赖宿主向 MCP 透传 `conversation_id`；日常并发命中率低，暂不做复杂启发式改造（`read_slices` 对 `lineRanges` / `outlines` 的截断参数匹配已于 `v1.4.0` 补全）。
 - **短空闲（`< 4 min`）`cr=0` 失效归因**：部分新模型在短空闲用户输入后偶发整轮 `cr=0`，需更多样本区分瞬时隐式驱逐与云端副本漂移；当前暂维持 `IMPLICIT_TTL_MIN_GAP_SEC = 240` 保守阈值，继续归为 `prefix_change`。
-- **同文件跨行段软截断预算扣减**：`recordFileReadSaving`（`src/core/state-db.mjs:641-691`）在压缩窗口内按 `session_id + path` 复用最新一条记录（`ORDER BY id DESC LIMIT 1`）并累减 `returned_bytes`（最低钳至 `saved_bytes = 0`）；若前序记录是 `deductOnly` 软截断写入的局部 `cappedSliceRaw` 而非整文件基线，后续同文件软截断会把该局部预算扣减至 `0`（统计查询带 `WHERE saved_bytes > 0`，不会虚增计数，仅保守低估），暂保持不改。
 - **压缩后 0 轮统计分支待自然样本验证**：`src/cli/report.mjs` 的 `isPostCompactZeroTurn` 已有单测覆盖，待日常命中真实刚压缩且未发新轮次的会话后再做实机核对。
 
 ## `v1.4.1`（2026-12-21）
@@ -54,3 +53,10 @@
 - [x] **修复大文件/噪声文件显式范围守卫未按实际总行数钳制 `EndLine` 导致误拦截**（`src/hooks/guards/read-guard.mjs`）：新增流式换行计数 `countFileLinesUpTo`（按 `reqEnd` 提前截止、单次扫描上限 4 MiB），按 `min(reqEnd, totalLines)` 计算真实跨度后再决定放行、`401..500` 软截断或拒绝，消除小行数大字节文件与文件尾段读取误拒及提示行数自相矛盾。
 - [x] **修复放行的后续 `read_file` 分片读取未扣减前序守卫节省量**（`src/hooks/guards/read-guard.mjs`、`src/core/state-db.mjs`）：新增索引查询 `hasActiveFileReadSaving` 与精确字节统计 `measureAllowedReadBytes`（兼容 LF/CRLF 及 `StartLine`/`ByteOffset` 续读），在当前压缩窗口内存在活跃同文件守卫记录时按实际读取字节调用 `recordFileReadSaving(..., { deductOnly: true, sliceRawBytes: 0 })` 扣减，避免读完全文仍虚计节省。
 - [x] **修复同窗口内先局部 `deductOnly` 切片、后整文件基线守卫产生双行记录**（`src/core/state-db.mjs`）：`recordFileReadSaving` 按同窗口最新同文件记录原地合并，非 `deductOnly` 路径按 `max(existing.raw_bytes, raw)` 升级基线并累加 `returned_bytes`，避免单文件 `raw_bytes` 超出基线上限。
+
+## `v1.4.3`（2026-12-21）
+
+- [x] **编辑与验证**　补齐 hunk 参数、重叠匹配、混合换行保护。Windows 子进程以 UTF-8 输出，识别 PowerShell 错误并保留原生命令退出码。区分写入前中止、部分成功和写入后验证失败，验证节省量沿用单命令 64 KiB 基线。
+- [x] **分页与去重**　共用分块扫描器，按真实 EOF 和带行号的 UTF-8 输出计算覆盖范围与 ByteOffset。只缓存完整行，扫描超时或文件变化时放行。续读先同步压缩状态。
+- [x] **读取节省统计**　schema 3 新增 `file_read_budgets`，单独保存累计返回量，同一版本补读后提升基线不会重复计入已返回字节。编辑和压缩时结束活跃预算，保留旧库历史事件。
+- [x] **MCP 输出和诊断**　自动预算上限 10,000 字节，显式上限仍为 16,000 字节。前置检查汇总和续读位置，区分插件截断、超出自动预算和宿主截断提示。
