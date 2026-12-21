@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 
+import { measureReadRange } from "../src/hooks/guards/read-range.mjs";
 import { isIdleSystemNotice } from "../src/core/transcript-state.mjs";
 import { makeSandbox, readDiagLogs, REPO_ROOT, runHookScript, withStore, writeFakeTranscript } from "./helpers.mjs";
 
@@ -198,7 +199,8 @@ test("hooks: session-start, dedup, failed-edit unlock, diff-read redaction, pagi
       assert.ok(rec.read_bytes > 42000, `expected full L1-L400 byte count (>42KB), got ${rec.read_bytes}`);
       const evs = st.getSessionSavingEvents("conv-mid-long").filter((e) => e.kind === "read_guard_large");
       assert.equal(evs.length, 1);
-      assert.ok(evs[0].savedBytes > 1500 && evs[0].savedBytes < 3000, `expected ~2.1KB delta savings, got ${evs[0].savedBytes}`);
+      const numbered = midLongLines.slice(0, 400).map((line, i) => `${i + 1}: ${line}`).join("\n");
+      assert.equal(evs[0].savedBytes, 46080 - Buffer.byteLength(numbered));
     });
     const midLongDedup = runHookScript(
       "src/hooks/pre-tool-use.mjs",
@@ -689,6 +691,72 @@ test("hooks: multi-session anti-hijack, subagent recovery, idle wake-up guard, a
       assert.equal(evs[0].model, "gemini-4-neon-xhigh");
       assert.equal(st.getSessionModel("conv-sub-cli"), "gemini-4-neon-xhigh");
     });
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("numbered read range observes EOF, byte pagination and split CRLF without whole-file reads", () => {
+  const sb = makeSandbox("agy-range-");
+  try {
+    const file = path.join(sb.workDir, "pages.txt");
+    const inspect = (options) => measureReadRange(file, fs.statSync(file), options);
+    const read = (id, input) => runHookScript("src/hooks/pre-tool-use.mjs", {
+      common: { conversationId: id, cwd: sb.workDir }, toolCall: { name: "read_file", args: { Path: file, ...input } }
+    }, sb.env);
+    fs.writeFileSync(file, "x".repeat(65535) + "\r\n中文\r\nlast");
+    const tail = inspect({ start: 2, end: 999 });
+    assert.equal(tail.bytes, Buffer.byteLength("2: 中文\n3: last"));
+    assert.equal(tail.sourceBytes, Buffer.byteLength("中文\r\nlast"));
+    assert.equal(tail.effectiveEnd, 3);
+    assert.equal(inspect({ end: 1 }).actualEndLine, 0);
+    assert.equal(inspect({ end: 1, offset: 46080 }).bytes, 65538 - 46080);
+    assert.equal(inspect({ start: 4, end: 404 }).span, 0);
+    assert.equal(read("wide", { StartLine: 1, EndLine: 1 }).decision, "allow");
+    assert.equal(read("wide", { StartLine: 1, EndLine: 1 }).decision, "allow");
+
+    // The final line fits on disk, but only the first 10 bytes fit after numbering.
+    const lines = [...Array(319).fill("x".repeat(180)), "a", "z".repeat(267)];
+    const numbered = (end) => lines.slice(74, end).map((s, i) => (i + 75) + ": " + s).join("\n");
+    lines[319] += "x".repeat(46069 - Buffer.byteLength(numbered(320)));
+    fs.writeFileSync(file, lines.join("\n") + "\n");
+    const range = { start: 75, end: 600 };
+    assert.equal(inspect(range).actualEndLine, 320);
+    assert.equal(inspect({ ...range, offset: 46080 }).bytes, 262);
+    assert.equal(read("page", { StartLine: 75, EndLine: 600 }).decision, "allow");
+    assert.equal(read("page", { StartLine: 321, EndLine: 321 }).decision, "allow");
+    assert.equal(read("page", { StartLine: 321, EndLine: 600 }).decision, "deny");
+
+    fs.writeFileSync(file, ("b".repeat(511) + "\n").repeat(11000));
+    assert.equal(read("large", {}).decision, "deny");
+    assert.equal(read("large", { StartLine: 10900, EndLine: 11500 }).decision, "allow");
+    assert.equal(withStore(sb.dataDir, (st) => st.getSavingsSummary("large").session.savedBytes), 0);
+    assert.equal(inspect({ start: 1, end: 100 }).bytes, 46080);
+    assert.ok(inspect({ start: 1, end: 100, offset: 46080 }).bytes > 5000);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("StartLine and ByteOffset continuations synchronize CHECKPOINT before charging savings", () => {
+  const sb = makeSandbox("agy-checkpoint-");
+  try {
+    const file = path.join(sb.workDir, "lines.txt");
+    fs.writeFileSync(file, ("x".repeat(79) + "\n").repeat(500));
+    for (const args of [{ StartLine: 251 }, { ByteOffset: 250 }]) {
+      const sid = "checkpoint-" + Object.keys(args)[0];
+      const read = (input) => runHookScript("src/hooks/pre-tool-use.mjs", {
+        common: { conversationId: sid, cwd: sb.workDir }, toolCall: { name: "read_file", args: { Path: file, ...input } }
+      }, sb.env);
+      read({});
+      const saved = () => withStore(sb.dataDir, (st) => st.getSavingsSummary(sid).session.savedBytes);
+      const before = saved();
+      assert.ok(before > 0);
+      writeFakeTranscript(sb.agyDir, sid, [{ type: "CHECKPOINT", step_index: 10, created_at: new Date().toISOString() }]);
+      read(args);
+      assert.equal(saved(), before);
+      assert.equal(withStore(sb.dataDir, (st) => st.hasActiveFileReadSaving(sid, file)), false);
+    }
   } finally {
     sb.cleanup();
   }
