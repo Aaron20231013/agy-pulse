@@ -39,8 +39,12 @@ export function buildShellCommand(cmd, env = process.env) {
   if (process.platform === "win32") {
     const wrapped = [
       "$ErrorActionPreference = 'Continue'",
-      `& { ${cmd} } 2>&1 | Out-Default`,
-      "$code = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } elseif ($?) { 0 } else { 1 }",
+      "[Console]::OutputEncoding = $OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
+      "$script:agyPulseError = $false",
+      // Out-Default flushes formatted tables but masks the upstream success flag.
+      // Native stderr is also wrapped as ErrorRecord in Windows PowerShell 5.
+      `& { ${cmd}\n} 2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord] -and $_.FullyQualifiedErrorId -notlike 'NativeCommandError*') { $script:agyPulseError = $true }; $_ } | Out-Default`,
+      "$code = if ($LASTEXITCODE) { [int]$LASTEXITCODE } elseif ($script:agyPulseError) { 1 } else { 0 }",
       "exit $code"
     ].join("; ");
     return {

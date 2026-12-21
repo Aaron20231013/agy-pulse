@@ -280,7 +280,13 @@ async function handleRequest(msg, emit = writeMessage) {
           isError: isErr,
           rawBytes: Number(res?.rawBytes || 0),
           returnedBytes: Number(res?.returnedBytes || Buffer.byteLength(String(res?.text || ""), "utf8")),
-          ...(res?.truncated ? { truncated: true } : {})
+          failedCount: res?.failedCount,
+          timeoutCount: res?.timeoutCount,
+          failureStage: res?.failureStage || undefined,
+          writtenCount: res?.writtenCount,
+          verifyFailed: res?.verifyFailed,
+          budgetBytes: res?.budgetBytes,
+          ...(typeof res?.truncated === "boolean" ? { truncated: res.truncated } : {})
         },
         { config: cfg }
       );

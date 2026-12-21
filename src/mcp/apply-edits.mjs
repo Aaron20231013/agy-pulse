@@ -6,59 +6,54 @@ import { writeFileAtomicSync } from "../core/fs-utils.mjs";
 import { detectSensitiveFile, normalizeUserPath } from "../core/security.mjs";
 import { executeRunChecks } from "./run-checks.mjs";
 
-function isMajorityCrlf(text) {
-  let crlf = 0;
-  let lfOnly = 0;
-  for (let i = 0; i < text.length; i++) {
-    if (text[i] === "\n") {
-      if (i > 0 && text[i - 1] === "\r") crlf += 1;
-      else lfOnly += 1;
-    }
-  }
-  return crlf > 0 && crlf >= lfOnly;
-}
-
 function applyHunksToContent(original, hunks = []) {
-  const isCrlf = isMajorityCrlf(original);
-  const normalizeLineEndings = isCrlf || !original.includes("\r\n");
-  let content = isCrlf ? original.replace(/\r\n/g, "\n") : original;
+  let content = original;
   let totalReplacements = 0;
 
   for (let i = 0; i < hunks.length; i++) {
     const h = hunks[i];
-    const target = typeof h?.target === "string"
-      ? (normalizeLineEndings ? h.target.replace(/\r\n/g, "\n") : h.target)
-      : "";
-    const replacement = typeof h?.replacement === "string"
-      ? (normalizeLineEndings ? h.replacement.replace(/\r\n/g, "\n") : h.replacement)
-      : "";
-    if (!target) {
+    if (typeof h?.target !== "string" || !h.target) {
       return { ok: false, error: `hunk[${i}] target is empty` };
     }
-
-    if (h.replaceAll) {
-      const parts = content.split(target);
-      if (parts.length <= 1) {
-        return { ok: false, error: `hunk[${i}] target not found` };
-      }
-      totalReplacements += parts.length - 1;
-      content = parts.join(replacement);
-      continue;
+    if (typeof h.replacement !== "string" || (h.replaceAll !== undefined && typeof h.replaceAll !== "boolean")) {
+      return { ok: false, error: `hunk[${i}] expected string replacement and optional boolean replaceAll` };
     }
-
-    const first = content.indexOf(target);
-    if (first === -1) {
-      return { ok: false, error: `hunk[${i}] target not found` };
-    }
-    const second = content.indexOf(target, first + target.length);
-    if (second !== -1) {
+    const target = h.target.replace(/\r\n/g, "\n");
+    const replacement = h.replacement.replace(/\r\n/g, "\n");
+    const normalized = content.replace(/\r\n/g, "\n");
+    let match = normalized.indexOf(target);
+    if (match === -1) return { ok: false, error: `hunk[${i}] target not found` };
+    if (!h.replaceAll && normalized.indexOf(target, match + 1) !== -1) {
       return { ok: false, error: `hunk[${i}] target matched multiple locations; add surrounding context or set replaceAll:true` };
     }
-    content = content.slice(0, first) + replacement + content.slice(first + target.length);
-    totalReplacements += 1;
-  }
 
-  return { ok: true, content: isCrlf ? content.replace(/\n/g, "\r\n") : content, totalReplacements };
+    // Translate monotonically increasing LF offsets back to original string offsets.
+    // Never normalize newlines outside the matching spans.
+    let extra = 0;
+    let cr = content.indexOf("\r\n");
+    function rawOffset(index) {
+      while (cr !== -1 && cr < index + extra) {
+        extra++;
+        cr = content.indexOf("\r\n", cr + 2);
+      }
+      return index + extra;
+    }
+    let cursor = 0;
+    const parts = [];
+    const fallbackEol = content.match(/\r?\n/)?.[0] || "\n";
+    do {
+      const start = rawOffset(match);
+      const end = rawOffset(match + target.length);
+      const eol = content.slice(start, end).match(/\r?\n/)?.[0] || fallbackEol;
+      parts.push(content.slice(cursor, start), replacement.replace(/\n/g, eol));
+      cursor = end;
+      totalReplacements++;
+      match = h.replaceAll ? normalized.indexOf(target, match + target.length) : -1;
+    } while (match !== -1);
+    parts.push(content.slice(cursor));
+    content = parts.join("");
+  }
+  return { ok: true, content, totalReplacements };
 }
 
 function unlockFailedPaths(store, sessionId, failedAbsPaths) {
@@ -76,9 +71,12 @@ export async function executeApplyEdits(args = {}, { store = null, sessionId = "
   const cwd = path.resolve(args.cwd || process.cwd());
   const edits = Array.isArray(args.edits) ? args.edits : [];
   if (edits.length === 0) {
-    return { text: "Error: edits must be a non-empty array.", isError: true };
+    return { text: "Error: edits must be a non-empty array.", isError: true, failureStage: "validation", writtenCount: 0 };
   }
 
+  if (["dryRun", "bestEffort"].some((key) => args[key] !== undefined && typeof args[key] !== "boolean")) {
+    return { text: "Error: expected boolean dryRun and bestEffort.", isError: true, failureStage: "validation", writtenCount: 0 };
+  }
   const dryRun = Boolean(args.dryRun);
   const bestEffort = Boolean(args.bestEffort);
   const cfg = getEffectiveConfig(env);
@@ -90,6 +88,12 @@ export async function executeApplyEdits(args = {}, { store = null, sessionId = "
   for (const edit of edits) {
     if (!edit || typeof edit.path !== "string" || !edit.path.trim()) {
       errors.push("Invalid edit entry: missing path");
+      continue;
+    }
+    if ((edit.overwrite !== undefined && typeof edit.overwrite !== "boolean") ||
+        (edit.create !== undefined && typeof edit.create !== "string") ||
+        (edit.create !== undefined && edit.hunks?.length)) {
+      errors.push(`${edit.path}: invalid overwrite/create or conflicting create and hunks`);
       continue;
     }
     const abs = normalizeUserPath(edit.path, cwd, env);
@@ -182,7 +186,7 @@ export async function executeApplyEdits(args = {}, { store = null, sessionId = "
     if (!dryRun) unlockFailedPaths(store, sessionId, failedAbsPaths);
     return {
       text: `Aborted atomic apply_edits (0 files modified):\n- ${errors.join("\n- ")}`,
-      isError: true
+      isError: true, failureStage: "validation", writtenCount: 0
     };
   }
 
@@ -224,7 +228,7 @@ export async function executeApplyEdits(args = {}, { store = null, sessionId = "
     );
     return {
       text: `Aborted atomic apply_edits during write (rolled back ${writtenBackups.length} file(s)): ${writeErr?.message || String(writeErr)}`,
-      isError: true
+      isError: true, failureStage: "write", writtenCount: 0
     };
   }
 
@@ -259,8 +263,7 @@ export async function executeApplyEdits(args = {}, { store = null, sessionId = "
 
   let verifyText = "";
   let verifyFailed = false;
-  let verifyRawBytes = 0;
-  let verifyReturnedBytes = 0;
+  let verifyMetrics = {};
   if (!dryRun && args.verify && staged.length > 0) {
     const verifyCmd = typeof args.verify === "string" ? args.verify : args.verify.command;
     const rawVerifyCwd =
@@ -282,9 +285,17 @@ export async function executeApplyEdits(args = {}, { store = null, sessionId = "
         { env }
       );
       verifyFailed = Boolean(checkRes.failedCount > 0);
-      verifyRawBytes = Number(checkRes.rawBytes || 0);
-      verifyReturnedBytes = Number(checkRes.returnedBytes || 0);
+      verifyMetrics = {
+        rawBytes: checkRes.rawBytes,
+        savingsRawBytes: checkRes.savingsRawBytes,
+        returnedBytes: checkRes.returnedBytes,
+        truncated: checkRes.truncated,
+        failedCount: checkRes.failedCount,
+        timeoutCount: checkRes.timeoutCount,
+        budgetBytes: checkRes.budgetBytes
+      };
       verifyText = `\n\n--- Verify ---\n${checkRes.text}`;
+      if (verifyFailed) summary.unshift(`Verification failed after writing ${writtenBackups.length} file(s). Changes remain on disk.`);
     }
   }
 
@@ -292,6 +303,9 @@ export async function executeApplyEdits(args = {}, { store = null, sessionId = "
   return {
     text: `${summary.join("\n")}${verifyText}`,
     isError: allEditsFailed || verifyFailed,
-    ...(verifyRawBytes > verifyReturnedBytes ? { rawBytes: verifyRawBytes, returnedBytes: verifyReturnedBytes } : {})
+    failureStage: verifyFailed ? "verify" : allEditsFailed ? "validation" : errors.length ? "partial" : "",
+    writtenCount: writtenBackups.length,
+    verifyFailed,
+    ...verifyMetrics
   };
 }

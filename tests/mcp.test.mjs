@@ -1077,3 +1077,55 @@ test("MCP attribution: truncated apply_edits matches concurrent callers without 
   }
 });
 
+
+test("apply_edits rejects malformed/ambiguous hunks and preserves mixed line endings", async () => {
+  const sb = makeSandbox("agy-edit-safety-");
+  try {
+    const file = path.join(sb.workDir, "mixed.txt");
+    const original = "aaa\r\nb\r\nc\nd\r\n";
+    fs.writeFileSync(file, original);
+    const edit = (hunk) => executeApplyEdits(
+      { cwd: sb.workDir, edits: [{ path: file, hunks: [hunk] }] }, { env: sb.env }
+    );
+    for (const bad of [{ target: "b" }, { target: "b", replacement: null }, { target: "aa", replacement: "X" }]) {
+      const res = await edit(bad);
+      assert.equal(res.isError, true);
+      assert.equal(res.writtenCount, 0);
+      assert.equal(fs.readFileSync(file, "utf8"), original);
+    }
+    assert.equal((await edit({ target: "b\nc", replacement: "B\nC" })).writtenCount, 1);
+    assert.equal(fs.readFileSync(file, "utf8"), "aaa\r\nB\r\nC\nd\r\n");
+    assert.equal((await edit({ target: "a", replacement: "", replaceAll: true })).isError, false);
+    assert.equal(fs.readFileSync(file, "utf8"), "\r\nB\r\nC\nd\r\n");
+    const verified = await executeApplyEdits({
+      cwd: sb.workDir, edits: [{ path: "new.txt", create: "new" }],
+      verify: "node -e \"console.log('x'.repeat(100000))\""
+    }, { env: sb.env });
+    assert.equal(verified.savingsRawBytes, 65536);
+    assert.equal(verified.truncated, true);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("PowerShell preserves UTF-8, cmdlet errors, exit codes and successful native stderr", { skip: process.platform !== "win32" }, async () => {
+  const sb = makeSandbox("agy-powershell-");
+  try {
+    const missing = "Get-Item -LiteralPath .\\no-such-file.txt";
+    const commands = ["Write-Output '中文'", "Write-Error 'probe'", missing, "exit 7", "node -e \"console.error(123)\""];
+    const r = await executeRunChecks({ cwd: sb.workDir, commands: commands.map((command, i) => ({ name: "p" + i, command })) }, { env: sb.env });
+    assert.equal(r.failedCount, 3);
+    assert.equal(r.timeoutCount, 0);
+    assert.match(r.text, /中文/);
+    assert.match(r.text, /FAIL\(7\)\] p3/);
+    assert.match(r.text, /PASS\] p4/);
+    const verify = await executeApplyEdits({ cwd: sb.workDir, edits: [{ path: "ok.txt", create: "ok" }], verify: missing }, { env: sb.env });
+    assert.equal(verify.isError, true);
+    assert.equal(verify.writtenCount, 1);
+    assert.equal(verify.failureStage, "verify");
+    assert.match(verify.text, /remain on disk/);
+    assert.equal(fs.readFileSync(path.join(sb.workDir, "ok.txt"), "utf8"), "ok");
+  } finally {
+    sb.cleanup();
+  }
+});

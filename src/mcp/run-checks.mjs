@@ -229,6 +229,8 @@ export async function executeRunChecks(args = {}, opts = {}) {
     savingsRawBytes: Math.max(savingsRawBytes, returnedBytes),
     returnedBytes,
     failedCount,
+    timeoutCount: results.filter((r) => r.timedOut).length,
+    budgetBytes: maxChars,
     truncated: anyTruncated
   };
 }
