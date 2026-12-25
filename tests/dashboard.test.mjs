@@ -431,6 +431,9 @@ test("dashboard UI bundle & native macOS/Windows islands static integrity checks
   assert.match(paneHtml, /id="btn-lang-en"/);
   assert.match(paneHtml, /id="btn-lang-zh"/);
   assert.match(paneHtml, new RegExp(`id="pop-version"[^>]*>${APP_VERSION_LABEL.replace(/\./g, "\\.")}<`));
+  assert.match(paneHtml, /popovertarget="update-popover"/);
+  assert.match(paneHtml, /id="update-popover"/);
+  assert.match(paneHtml, /\/api\/update/);
   assert.doesNotMatch(paneHtml, /id="btn-lock"/);
   assert.doesNotMatch(paneHtml, /--coral/);
   assert.doesNotMatch(paneHtml, /--amber-soft/);

@@ -9,7 +9,7 @@ import { getDiagLogPath, logDiag } from "../core/diag-log.mjs";
 import { isMainModule, isPathInsideDir, normalizePathKey, resolveHomeDir } from "../core/fs-utils.mjs";
 import { getDatabaseSync } from "../core/state-db.mjs";
 import { resolveAntigravityRoots } from "../core/summary-meta.mjs";
-import { APP_VERSION, APP_VERSION_LABEL } from "../core/version.mjs";
+import { APP_VERSION, APP_VERSION_LABEL, formatVersionLabel } from "../core/version.mjs";
 import { resolveRgBinary } from "../mcp/batch-search.mjs";
 import { buildStatsReport, formatLogLines, formatStatsReport, readDiagEntries } from "./report.mjs";
 
@@ -63,8 +63,9 @@ function checkNodeVersion(verStr = process.versions.node) {
   return (maj === 22 && min >= 16) || maj >= 24;
 }
 
-function assertSafeManagedDir(dirPath, { env = process.env, requirePluginManifest = false, label = "target" } = {}) {
+function assertSafeManagedDir(dirPath, { env = process.env, requirePluginManifest = false, label = "target", sourceDir = REPO_ROOT } = {}) {
   const resolved = path.resolve(dirPath);
+  const resolvedSource = path.resolve(sourceDir || REPO_ROOT);
   const parsed = path.parse(resolved);
   if (resolved === parsed.root) {
     throw new Error(`Refusing to modify filesystem root as ${label}: ${resolved}`);
@@ -73,7 +74,7 @@ function assertSafeManagedDir(dirPath, { env = process.env, requirePluginManifes
   if (home && normalizePathKey(resolved) === normalizePathKey(home)) {
     throw new Error(`Refusing to modify home directory as ${label}: ${resolved}`);
   }
-  if (isPathInsideDir(resolved, REPO_ROOT, { allowSame: true }) || isPathInsideDir(REPO_ROOT, resolved, { allowSame: true })) {
+  if (isPathInsideDir(resolved, resolvedSource, { allowSame: true }) || isPathInsideDir(resolvedSource, resolved, { allowSame: true })) {
     throw new Error(`Refusing to modify source repository path as ${label}: ${resolved}`);
   }
   if (requirePluginManifest && fs.existsSync(resolved)) {
@@ -95,13 +96,24 @@ function assertSafeManagedDir(dirPath, { env = process.env, requirePluginManifes
   }
 }
 
-export function installPlugin({ env = process.env, silent = false, sidecar = undefined, platform = process.platform } = {}) {
+function readSourceVersion(sourceDir) {
+  try {
+    const manifest = JSON.parse(fs.readFileSync(path.join(sourceDir, "plugin.json"), "utf8"));
+    const ver = String(manifest?.version || "").trim();
+    if (ver) return { version: ver, versionLabel: formatVersionLabel(ver) };
+  } catch {}
+  return { version: APP_VERSION, versionLabel: APP_VERSION_LABEL };
+}
+
+export function installPlugin({ env = process.env, silent = false, sidecar = undefined, platform = process.platform, sourceDir = REPO_ROOT } = {}) {
+  const resolvedSource = path.resolve(sourceDir || REPO_ROOT);
+  const { version: installVersion, versionLabel: installVersionLabel } = readSourceVersion(resolvedSource);
   const targetDir = resolvePluginInstallDir(env);
   const dataDir = getDataDir(env);
   const cfgPath = getConfigPath(env);
   const installSidecar = typeof sidecar === "boolean" ? sidecar : shouldInstallSidecarByDefault(platform);
-  assertSafeManagedDir(targetDir, { env, requirePluginManifest: true, label: "plugin install dir" });
-  assertSafeManagedDir(dataDir, { env, label: "data dir" });
+  assertSafeManagedDir(targetDir, { env, requirePluginManifest: true, label: "plugin install dir", sourceDir: resolvedSource });
+  assertSafeManagedDir(dataDir, { env, label: "data dir", sourceDir: resolvedSource });
   if (isPathInsideDir(targetDir, dataDir, { allowSame: true }) || isPathInsideDir(dataDir, targetDir, { allowSame: true })) {
     throw new Error(`Plugin dir (${targetDir}) and data dir (${dataDir}) must not overlap.`);
   }
@@ -118,13 +130,13 @@ export function installPlugin({ env = process.env, silent = false, sidecar = und
   try {
     fs.mkdirSync(stagingDir, { recursive: true });
     for (const rel of CORE_COPY_ITEMS) {
-      const src = path.join(REPO_ROOT, rel);
+      const src = path.join(resolvedSource, rel);
       const dst = path.join(stagingDir, rel);
       if (!fs.existsSync(src)) continue;
       fs.cpSync(src, dst, { recursive: true, force: true });
     }
     if (installSidecar) {
-      const sidecarSrc = path.join(REPO_ROOT, "sidecars");
+      const sidecarSrc = path.join(resolvedSource, "sidecars");
       const sidecarDst = path.join(stagingDir, "sidecars");
       if (fs.existsSync(sidecarSrc)) {
         fs.cpSync(sidecarSrc, sidecarDst, {
@@ -201,13 +213,13 @@ export function installPlugin({ env = process.env, silent = false, sidecar = und
   logDiag(
     "cli",
     "plugin_installed",
-    { version: APP_VERSION, versionLabel: APP_VERSION_LABEL, platform, sidecarInstalled: installSidecar, targetDir, inPlaceFallback, backupDir },
+    { version: installVersion, versionLabel: installVersionLabel, platform, sidecarInstalled: installSidecar, targetDir, inPlaceFallback, backupDir },
     { dataDir, env }
   );
 
   if (!silent) {
     console.log(
-      `[agy-pulse] Installed plugin ${APP_VERSION_LABEL} (${APP_VERSION}) to: ${targetDir}${inPlaceFallback ? " (in-place update)" : ""}${installSidecar ? "" : " (headless: sidecar/island skipped)"}`
+      `[agy-pulse] Installed plugin ${installVersionLabel} (${installVersion}) to: ${targetDir}${inPlaceFallback ? " (in-place update)" : ""}${installSidecar ? "" : " (headless: sidecar/island skipped)"}`
     );
     if (backupDir) console.log(`[agy-pulse] Previous install backed up to: ${backupDir}`);
     console.log(`[agy-pulse] Data & config directory: ${dataDir}`);
@@ -218,7 +230,7 @@ export function installPlugin({ env = process.env, silent = false, sidecar = und
     );
   }
 
-  return { ok: true, version: APP_VERSION, versionLabel: APP_VERSION_LABEL, targetDir, backupDir, dataDir, inPlaceFallback, sidecarInstalled: installSidecar };
+  return { ok: true, version: installVersion, versionLabel: installVersionLabel, targetDir, backupDir, dataDir, inPlaceFallback, sidecarInstalled: installSidecar };
 }
 
 export function uninstallPlugin({ env = process.env, purge = false, silent = false } = {}) {
@@ -435,11 +447,12 @@ function parseFlagValue(args, flagName, fallback = "") {
   return args[idx + 1];
 }
 
-function main() {
+async function main() {
   const args = process.argv.slice(2);
   const cmd = args[0] || "doctor";
   const asJson = args.includes("--json");
   const purge = args.includes("--purge");
+  const checkOnly = args.includes("--check");
   const withSidecar = args.includes("--with-sidecar");
   const noSidecar = args.includes("--no-sidecar");
 
@@ -497,11 +510,39 @@ function main() {
     return;
   }
 
+  if (cmd === "update") {
+    const { applyPluginUpdate, checkForUpdate } = await import("../core/updater.mjs");
+    const res = checkOnly ? await checkForUpdate({ force: true }) : await applyPluginUpdate();
+    if (asJson) {
+      console.log(JSON.stringify(res, null, 2));
+    } else if (!res.ok) {
+      console.error(`[agy-pulse] Update ${checkOnly ? "check " : ""}failed: ${res.error || "unknown_error"}`);
+    } else if (checkOnly) {
+      const u = res.update || {};
+      if (u.hasUpdate) {
+        console.log(`[agy-pulse] Update available: ${u.currentLabel} -> ${u.latestLabel} (${u.releaseUrl})`);
+      } else {
+        console.log(`[agy-pulse] Up to date (${u.installedLabel || u.currentLabel}).`);
+      }
+    } else if (res.alreadyUpToDate) {
+      console.log(`[agy-pulse] Already up to date (${res.version || APP_VERSION}).`);
+    } else {
+      console.log(`[agy-pulse] Updated ${res.fromVersion} -> ${res.toVersion} (${res.toVersionLabel}).`);
+      if (res.backupDir) console.log(`[agy-pulse] Previous install backed up to: ${res.backupDir}`);
+      console.log("[agy-pulse] Restart Google Antigravity to activate the updated plugin.");
+    }
+    if (!res.ok) process.exit(1);
+    return;
+  }
+
   console.log(
-    "Usage: agy-pulse <install|uninstall|doctor|stats|logs> [--with-sidecar|--no-sidecar] [--recent N] [--days N] [--tail N] [--level info|warn|error] [--comp hook|mcp|cli] [--json] [--purge]"
+    "Usage: agy-pulse <install|uninstall|update|doctor|stats|logs> [--with-sidecar|--no-sidecar] [--check] [--recent N] [--days N] [--tail N] [--level info|warn|error] [--comp hook|mcp|cli] [--json] [--purge]"
   );
 }
 
 if (isMainModule(import.meta.url)) {
-  main();
+  main().catch((err) => {
+    console.error(`[agy-pulse] ${err?.message || err}`);
+    process.exit(1);
+  });
 }

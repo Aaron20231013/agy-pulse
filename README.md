@@ -8,11 +8,12 @@
 
 **English** | [简体中文](./README.zh-CN.md)
 
-**agy-pulse aims to help Google Antigravity complete the same task with less context while keeping the plugin's own footprint small.** It has no third-party npm dependencies.
+**agy-pulse is a lightweight, zero-dependency plugin designed to help Google Antigravity finish the same work with less context and minimal local overhead.**
 
-1. **Reduce tool output.** Batch searches, condense command results, and request outlines or code slices as needed. For large files and verbose logs, keep key results and show where to resume.
-2. **Protect the cache.** Keep the session prefix stable, avoid redundant reads, and block isolated background wake-ups when a large session's cache is cold.
-3. **Make monitoring optional.** The side pane and Dynamic Island show cache health and estimated costs. Run `npm run install:plugin -- --no-sidecar` for the core tools and hooks alone, or set `"islandAutoLaunch": false` to keep the side pane without automatically launching the island.
+1. **Lightweight by design.** Zero third-party npm dependencies, pure Node.js built-ins (`node:sqlite`), pure native AppKit/WPF floating island (**0 WebKit XPC processes**), ~440 KB installed on disk, ~0.1% idle CPU, and optional `--no-sidecar` headless mode (~48.5 MB without island).
+2. **Reduce tool output.** Batch searches, condense command results, and request outlines or code slices as needed. For large files and verbose logs, keep key results and show where to resume.
+3. **Protect the cache.** Keep the session prefix stable, avoid redundant reads, and block isolated background wake-ups when a large session's cache is cold.
+4. **Optional monitoring & safe updates.** The side pane and Dynamic Island show cache health, estimated costs, and on-demand GitHub Release updates. Run `npm run install:plugin -- --no-sidecar` for the core tools and hooks alone, or set `"islandAutoLaunch": false` to keep the side pane without auto-launching the island.
 
 The dashboard estimates savings. Assessing net savings also requires counting plugin rules, tool definitions, follow-up reads after truncation, and retries. The [roadmap (Chinese)](./docs/TODO.md) prioritizes reducing these costs and the plugin's memory and CPU use.
 
@@ -52,7 +53,8 @@ The dashboard estimates savings. Assessing net savings also requires counting pl
 
 ## Highlights
 
-- **Zero Third-Party Dependencies**: pure ESM running on Node.js built-in `node:sqlite` (`^22.16.0 || >=24.0.0`).
+- **Lightweight, Zero-Dependency Core**: pure ESM running on Node.js built-in `node:sqlite` (`^22.16.0 || >=24.0.0`) with ~440 KB installed disk footprint, `mtimeMs + size` incremental LRU caches, 256 KB chunked scanning, and 0 resident hook processes.
+- **In-Panel & CLI Safe Updates**: click the version badge in the side pane (or run `npm run update:plugin` / `agy-pulse update --check`) to check official GitHub Releases and explicitly trigger a verified tarball update (URL allowlist, pre-extraction path-traversal & symlink rejection, manifest check, automatic 2-backup retention, and rollback). Never auto-applies updates silently.
 - **Bilingual UI (`EN / 中`)**: instant English / Chinese switching from the side pane toolbar or the floating island context menu, synced across both windows and persisted in `~/.agy-pulse/config.json` (defaults to `"auto"` based on system locale).
 - **Estimated API Spend & Plugin Savings (USD)**: sums per-turn API spend across the full session (including turns before `/compact`, mid-session model switches, and child subagents) and estimates how much `agy-pulse` itself saved vs. running without it (direct first-turn input trimmed + avoided repeated cache reads across remaining turns in the same window, without claiming baseline cloud cache discounts). Known models resolve from the built-in pricing table with zero network delay; unrecognized new models trigger a non-blocking remote pricing lookup cached in `~/.agy-pulse/pricing-cache.json` (or override via `modelPricing` in `config.json`).
 - **Interactive 20-Turn Cache Spectrum**: click any bar in the side pane to inspect step index, model, hit rate, idle gap, cached/uncached split, and exact bust attribution (`ttl_expired`, `model_switch`, `prefix_change`, `upstream_miss`, `context_reset`).
@@ -96,14 +98,21 @@ Restart Google Antigravity after installation. Open the **agy-pulse** side pane 
 
 ### Update
 
-```bash
-cd agy-pulse
-git pull
-npm run install:plugin
-npm run doctor
-```
+- **In the side pane**: click the version badge (e.g. `v1.5`) in the header to check for the latest GitHub Release and click **Update** when available, then restart Google Antigravity.
+- **Via CLI (no git repo required)**:
+  ```bash
+  agy-pulse update --check
+  agy-pulse update
+  ```
+- **From a local git checkout**:
+  ```bash
+  cd agy-pulse
+  git pull
+  npm run install:plugin
+  npm run doctor
+  ```
 
-Re-running `npm run install:plugin` keeps existing `~/.agy-pulse/config.json` and `pulse.db` intact and backs up the previous plugin directory (retaining the latest 2 backups). Restart Google Antigravity after updating.
+Updates keep existing `~/.agy-pulse/config.json` and `pulse.db` intact and back up the previous plugin directory (retaining the latest 2 backups). Restart Google Antigravity after updating.
 
 ### Uninstall
 
@@ -140,6 +149,7 @@ Example `~/.agy-pulse/config.json`:
 | `cacheTtlSec` | `null` | Fixed TTL in seconds (`>=30`), or `null` for automatic estimation (default baseline `900s` / 15 min, auto-calibrated from observed cache hits/misses, including `cr === 0` evictions after `>= 4 min` exceeding observed warm gaps). |
 | `diagLog` | `true` | Write redacted JSONL diagnostic logs (`~/.agy-pulse/logs/runtime.jsonl`, auto-rotated at 2 MB) covering hook guardrails, CLI compaction, MCP calls, pricing fetches, and island session switches. |
 | `pricingAutoFetch` | `true` | Auto-fetch latest official/LiteLLM pricing JSON in the background when encountering an unrecognized model (`~/.agy-pulse/pricing-cache.json`). |
+| `updateAutoCheck` | `true` | Non-blocking daily check (24h cache in `~/.agy-pulse/update-cache.json`) for newer GitHub Releases to light up the side-pane version badge; never auto-installs without explicit click. |
 | `modelPricing` | `{}` | Optional per-model USD/1M token overrides (`{ "model-key": { "in": 3, "out": 15, "cacheRead": 0.15 } }`). |
 | `modelWindows` | `{}` | Optional per-model context window overrides (numeric shorthand or `{ windowTokens, warnTokens, criticalTokens, defaultTtlSec }`); unknown/legacy models default to an estimated `512k` window. |
 | `sensitiveFileGuard` | `"off"` | Protection on `.env` / private keys / credential paths across `read_file`, shell dumps, and MCP tools (symlink & NTFS ADS aware): `"off"`, `"warn"`, or `"deny"`. |

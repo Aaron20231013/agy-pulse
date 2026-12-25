@@ -10,6 +10,7 @@ import { isMainModule, resolveHomeDir } from "../../src/core/fs-utils.mjs";
 import { StateStore } from "../../src/core/state-db.mjs";
 import { listChildConversationIds, listRecentMainConversations } from "../../src/core/summary-meta.mjs";
 import { summarizeConversationBrief } from "../../src/core/transcript-state.mjs";
+import { applyPluginUpdate, checkForUpdate, DEFAULT_RELEASE_API_URL, getUpdateSnapshot } from "../../src/core/updater.mjs";
 import { APP_VERSION, APP_VERSION_LABEL } from "../../src/core/version.mjs";
 import {
   constantTimeEqual,
@@ -46,9 +47,10 @@ async function loadSidecarSdk(env = process.env) {
   return null;
 }
 
-export function createDashboardController({ dataDir = null, env = process.env, islandLauncher = null } = {}) {
+export function createDashboardController({ dataDir = null, env = process.env, islandLauncher = null, releaseApiUrl = DEFAULT_RELEASE_API_URL } = {}) {
   const effectiveDataDir = dataDir ? path.resolve(dataDir) : getDataDir(env);
   const effectiveEnv = { ...env, AGY_PULSE_DATA_DIR: effectiveDataDir };
+  const allowLoopbackUpdate = releaseApiUrl !== DEFAULT_RELEASE_API_URL || effectiveEnv.AGY_PULSE_UPDATE_ALLOW_LOOPBACK === "1";
   const store = new StateStore({ dbPath: path.join(effectiveDataDir, "pulse.db"), env: effectiveEnv });
   store.open();
   const launcher = islandLauncher || new IslandLauncher({ dataDir: effectiveDataDir, env: effectiveEnv });
@@ -128,6 +130,14 @@ export function createDashboardController({ dataDir = null, env = process.env, i
       ? recentMain.slice(0, 4).map((item) => summarizeConversationBrief(item, { env: effectiveEnv, config: cfg }))
       : [];
 
+    const updateState = getUpdateSnapshot({
+      dataDir: effectiveDataDir,
+      env: effectiveEnv,
+      config: cfg,
+      allowAutoCheck: true,
+      releaseApiUrl
+    });
+
     if (!found) {
       const savings = store.getSavingsSummary(null);
       return {
@@ -141,7 +151,8 @@ export function createDashboardController({ dataDir = null, env = process.env, i
         themeMode: cfg.themeMode || "dark",
         locale: resolvedLocale,
         localeMode: cfg.locale || "auto",
-        island: islandState
+        island: islandState,
+        update: updateState
       };
     }
 
@@ -199,8 +210,36 @@ export function createDashboardController({ dataDir = null, env = process.env, i
       themeMode: cfg.themeMode || "dark",
       locale: resolvedLocale,
       localeMode: cfg.locale || "auto",
-      island: islandState
+      island: islandState,
+      update: updateState
     };
+  }
+
+  async function handleUpdateAction(reqData = {}) {
+    const action = String(reqData.action || "").trim();
+    const cfg = getEffectiveConfig(effectiveEnv);
+    if (action === "check") {
+      const res = await checkForUpdate({
+        dataDir: effectiveDataDir,
+        env: effectiveEnv,
+        config: cfg,
+        releaseApiUrl,
+        allowLoopback: allowLoopbackUpdate,
+        force: true
+      });
+      return { ...res, status: getStatus(reqData) };
+    }
+    if (action === "apply") {
+      const res = await applyPluginUpdate({
+        dataDir: effectiveDataDir,
+        env: effectiveEnv,
+        config: cfg,
+        releaseApiUrl,
+        allowLoopback: allowLoopbackUpdate
+      });
+      return { ...res, status: getStatus(reqData) };
+    }
+    return { ok: false, error: `Unknown update action: ${action}` };
   }
 
   function handleIslandAction(reqData = {}) {
@@ -331,6 +370,20 @@ export function createDashboardController({ dataDir = null, env = process.env, i
             return;
           }
 
+          if (url.pathname === "/api/update") {
+            if (req.method !== "POST") {
+              sendJson(res, 405, { error: "method_not_allowed" });
+              return;
+            }
+            if (!isJsonContentType(req)) {
+              sendJson(res, 415, { error: "unsupported_media_type" });
+              return;
+            }
+            const body = await readJsonBody(req);
+            sendJson(res, 200, await handleUpdateAction(body), { noStore: true });
+            return;
+          }
+
           sendJson(res, 404, { error: "not_found" });
         } catch (err) {
           sendJson(res, Number(err?.statusCode || 500), { error: err?.message || "internal_error" });
@@ -369,6 +422,7 @@ export function createDashboardController({ dataDir = null, env = process.env, i
     getBridgeUrl: () => bridgeUrl,
     getStatus,
     handleIslandAction,
+    handleUpdateAction,
     launchIsland,
     startBridgeServer,
     checkpointWalOnce,
@@ -422,6 +476,7 @@ async function main() {
       app.api("/api/status", (data) => ctrl.getStatus(data), "POST");
       app.api("/api/status", (data) => ctrl.getStatus(data), "GET");
       app.api("/api/island", (data) => ctrl.handleIslandAction(data), "POST");
+      app.api("/api/update", (data) => ctrl.handleUpdateAction(data), "POST");
       await app.run();
       return;
     }
@@ -469,6 +524,19 @@ async function main() {
         }
         const body = await readJsonBody(req);
         sendJson(res, 200, ctrl.handleIslandAction(body), { noStore: true });
+        return;
+      }
+      if (url.pathname === "/api/update") {
+        if (req.method !== "POST") {
+          sendJson(res, 405, { error: "method_not_allowed" });
+          return;
+        }
+        if (!isJsonContentType(req)) {
+          sendJson(res, 415, { error: "unsupported_media_type" });
+          return;
+        }
+        const body = await readJsonBody(req);
+        sendJson(res, 200, await ctrl.handleUpdateAction(body), { noStore: true });
         return;
       }
       sendJson(res, 404, { error: "not_found" });

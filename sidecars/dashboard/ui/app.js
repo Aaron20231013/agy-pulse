@@ -61,10 +61,24 @@
     savLifetimeSub: $id("sav-lifetime-sub"),
     savingsList: $id("savings-list"),
     footMeta: $id("foot-meta"),
-    footIslandStatus: $id("foot-island-status")
+    footIslandStatus: $id("foot-island-status"),
+    updPopover: $id("update-popover"),
+    updTitle: $id("upd-title"),
+    btnUpdClose: $id("btn-upd-close"),
+    updMeta: $id("upd-meta"),
+    updStatus: $id("upd-status"),
+    updNotes: $id("upd-notes"),
+    btnUpdCheck: $id("btn-upd-check"),
+    btnUpdApply: $id("btn-upd-apply"),
+    updReleaseLink: $id("upd-release-link"),
+    btnUpdCopy: $id("btn-upd-copy")
   };
 
   let latestStatus = null;
+  let updateBusy = "";
+  let updateMessage = "";
+  let updateMessageTone = "";
+  let copyFeedbackTimer = null;
   let activeTab = "bloat";
   let currentLocale = /^zh/i.test(navigator.language || "") ? "zh" : "en";
   let appliedLocale = "";
@@ -119,6 +133,8 @@
     let controller = null;
     let timeoutId = null;
     const reqOptions = { ...options };
+    const timeoutMs = Number(reqOptions.timeoutMs || API_TIMEOUT_MS);
+    delete reqOptions.timeoutMs;
     if (!reqOptions.signal && typeof AbortController === "function") {
       controller = new AbortController();
       reqOptions.signal = controller.signal;
@@ -126,7 +142,7 @@
         try {
           controller.abort();
         } catch {}
-      }, API_TIMEOUT_MS);
+      }, timeoutMs);
     }
     const clear = () => {
       if (timeoutId) {
@@ -173,6 +189,10 @@
     dom.lblSavSession.textContent = dict.savSessionLabel;
     dom.lblSavLifetime.textContent = dict.savLifetimeLabel;
     dom.btnTheme.title = dict.themeTitle;
+    if (dom.updTitle) dom.updTitle.textContent = dict.updTitle;
+    if (dom.btnUpdClose) dom.btnUpdClose.setAttribute("aria-label", dict.updCloseAria);
+    if (dom.updReleaseLink) dom.updReleaseLink.textContent = dict.updReleaseNotes;
+    if (dom.btnUpdCopy && !copyFeedbackTimer) dom.btnUpdCopy.textContent = dict.updCopyCli;
 
     dom.btnLangEn.setAttribute("aria-pressed", currentLocale === "en" ? "true" : "false");
     dom.btnLangZh.setAttribute("aria-pressed", currentLocale === "zh" ? "true" : "false");
@@ -290,8 +310,16 @@
 
     if (dom.version && st.versionLabel) {
       dom.version.textContent = st.versionLabel;
-      dom.version.title = st.version ? `agy-pulse ${st.versionLabel} (${st.version})` : `agy-pulse ${st.versionLabel}`;
+      const upd = st.update || {};
+      dom.version.classList.toggle("has-update", Boolean(upd.hasUpdate && !upd.pendingRestart));
+      dom.version.classList.toggle("pending-restart", Boolean(upd.pendingRestart));
+      dom.version.title = upd.pendingRestart
+        ? dict.updBtnRestartTitle(upd.installedLabel || upd.latestLabel || st.versionLabel)
+        : upd.hasUpdate
+          ? dict.updBtnAvailTitle(st.versionLabel, upd.latestLabel || upd.latestVersion)
+          : dict.updBtnTitle(st.version ? `${st.versionLabel} (${st.version})` : st.versionLabel);
     }
+    renderUpdatePopover(st);
 
     const modelText = st.model && st.model !== "waiting" && st.model !== "unknown" ? st.model : dict.waitingModel;
     dom.model.textContent = modelText;
@@ -452,6 +480,97 @@
     }
   }
 
+  function renderUpdatePopover(st) {
+    if (!dom.updPopover) return;
+    const dict = t();
+    const upd = st?.update || {};
+    const curLabel = upd.currentLabel || st?.versionLabel || "";
+    const latestLabel = upd.latestLabel || "";
+    if (dom.updMeta) {
+      dom.updMeta.textContent = dict.updMetaPair(curLabel, latestLabel);
+    }
+    if (dom.updReleaseLink && upd.releaseUrl) {
+      dom.updReleaseLink.setAttribute("href", upd.releaseUrl);
+    }
+    if (dom.updNotes) {
+      const notes = String(upd.notes || "").trim();
+      dom.updNotes.textContent = notes;
+      dom.updNotes.classList.toggle("hidden", !notes);
+    }
+    const busy = updateBusy || (upd.updating ? "apply" : upd.checking ? "check" : "");
+    if (dom.btnUpdCheck) {
+      dom.btnUpdCheck.textContent = busy === "check" ? dict.updChecking : dict.updCheck;
+      dom.btnUpdCheck.setAttribute("aria-disabled", busy ? "true" : "false");
+    }
+    if (dom.btnUpdApply) {
+      const canApply = Boolean(upd.hasUpdate && !upd.pendingRestart);
+      dom.btnUpdApply.classList.toggle("hidden", !canApply);
+      dom.btnUpdApply.textContent = busy === "apply" ? dict.updApplying : dict.updApply(latestLabel || upd.latestVersion || "");
+      dom.btnUpdApply.setAttribute("aria-disabled", busy || !canApply ? "true" : "false");
+    }
+    if (dom.updStatus) {
+      let msg = updateMessage;
+      let tone = updateMessageTone;
+      if (!msg) {
+        if (upd.pendingRestart) {
+          msg = dict.updRestart(upd.installedLabel || latestLabel);
+          tone = "amber";
+        } else if (upd.hasUpdate) {
+          msg = dict.updAvailable(latestLabel || upd.latestVersion);
+          tone = "jade";
+        } else if (upd.lastError) {
+          msg = dict.updFailed(upd.lastError);
+          tone = "amber";
+        } else if (upd.checkedAtMs > 0) {
+          msg = dict.updUpToDate;
+          tone = "";
+        } else {
+          msg = dict.updIdle;
+          tone = "";
+        }
+      }
+      dom.updStatus.textContent = msg;
+      setTone(dom.updStatus, tone);
+    }
+  }
+
+  async function postUpdate(action) {
+    if (updateBusy) return;
+    updateBusy = action;
+    updateMessage = "";
+    updateMessageTone = "";
+    if (latestStatus) renderUpdatePopover(latestStatus);
+    try {
+      const res = await apiFetch("/api/update", {
+        method: "POST",
+        timeoutMs: action === "apply" ? 40000 : 12000,
+        body: JSON.stringify({
+          action,
+          conversationId: window.sidecar?.conversationId || "",
+          focused: document.hasFocus(),
+          visible: isPanelLayoutVisible(),
+          signalAtMs: panelSignalAtMs,
+          includeRecent: false
+        })
+      });
+      const data = res.ok ? await res.json() : { ok: false, error: `http_${res.status}` };
+      if (!data.ok) {
+        updateMessage = t().updFailed(data.error || "request_failed");
+        updateMessageTone = "amber";
+      } else if (data.updated) {
+        updateMessage = t().updRestart(data.toVersionLabel || data.toVersion || "");
+        updateMessageTone = "amber";
+      }
+      if (data?.status) renderStatus(data.status);
+    } catch (err) {
+      updateMessage = t().updFailed(err?.message || "request_failed");
+      updateMessageTone = "amber";
+    } finally {
+      updateBusy = "";
+      if (latestStatus) renderUpdatePopover(latestStatus);
+    }
+  }
+
   async function postIsland(payload) {
     try {
       const visible = isPanelLayoutVisible();
@@ -570,6 +689,60 @@
         e.preventDefault();
         items[nextIdx].focus();
       }
+    });
+  })();
+
+  // Lightweight fallback when native Popover API is unavailable + focus restoration on close
+  (function initUpdatePopover() {
+    if (!dom.updPopover || !dom.version) return;
+    const hasNativePopover = typeof HTMLElement === "function" && Object.hasOwn(HTMLElement.prototype, "popover");
+    if (!hasNativePopover) {
+      const closeFallback = (restoreFocus) => {
+        if (!dom.updPopover.classList.contains("is-open")) return;
+        dom.updPopover.classList.remove("is-open");
+        if (restoreFocus) dom.version.focus();
+      };
+      dom.version.addEventListener("click", (e) => {
+        e.stopPropagation();
+        dom.updPopover.classList.toggle("is-open");
+      });
+      dom.btnUpdClose?.addEventListener("click", () => closeFallback(true));
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") closeFallback(true);
+      });
+      document.addEventListener("click", (e) => {
+        if (!dom.updPopover.classList.contains("is-open")) return;
+        if (e.target !== dom.updPopover && !dom.updPopover.contains?.(e.target) && e.target !== dom.version) {
+          closeFallback(false);
+        }
+      });
+    } else {
+      dom.btnUpdClose?.addEventListener("click", () => {
+        setTimeout(() => dom.version.focus(), 0);
+      });
+    }
+
+    dom.btnUpdCheck?.addEventListener("click", () => {
+      if (dom.btnUpdCheck.getAttribute("aria-disabled") === "true") return;
+      postUpdate("check");
+    });
+    dom.btnUpdApply?.addEventListener("click", () => {
+      if (dom.btnUpdApply.getAttribute("aria-disabled") === "true") return;
+      postUpdate("apply");
+    });
+    dom.btnUpdCopy?.addEventListener("click", async () => {
+      const cmd = latestStatus?.update?.updateCommand || "git pull && npm run install:plugin";
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(cmd);
+          if (copyFeedbackTimer) clearTimeout(copyFeedbackTimer);
+          dom.btnUpdCopy.textContent = t().updCopied;
+          copyFeedbackTimer = setTimeout(() => {
+            copyFeedbackTimer = null;
+            if (dom.btnUpdCopy) dom.btnUpdCopy.textContent = t().updCopyCli;
+          }, 1600);
+        }
+      } catch {}
     });
   })();
 

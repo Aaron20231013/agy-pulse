@@ -8,11 +8,12 @@
 
 [English](./README.md) | **简体中文**
 
-**agy-pulse 的目标是让 Google Antigravity 用更少的上下文完成同一项任务，同时尽量降低插件自身的资源占用。** 插件没有第三方 npm 依赖。
+**agy-pulse 是一款轻量化、零依赖的 Google Antigravity 插件：在尽量降低自身常驻开销的前提下，帮 Agent 用更少的上下文完成同样任务。**
 
-1. **减少工具输出。** 批量搜索、精简命令结果，按需返回文件大纲和代码片段。遇到大文件或冗长日志，优先保留关键结果和续读位置。
-2. **保护缓存。** 保持会话前缀稳定，减少重复读取。长会话的缓存过期后，拦截无关的后台唤醒。
-3. **按需监控。** 侧边栏和灵动岛展示缓存状态与费用估算。只需核心工具和守卫时，可运行 `npm run install:plugin -- --no-sidecar`。要保留侧边栏并关闭灵动岛自启动，可设置 `"islandAutoLaunch": false`。
+1. **轻量化优先设计。** 零第三方 npm 依赖，仅用 Node.js 内置能力（`node:sqlite`）与纯原生 AppKit / WPF 灵动岛（**0 个 WebKit XPC 进程**），安装体积约 440 KB、空闲 CPU 约 0.1%，支持 `--no-sidecar` 无头模式（关闭灵动岛约 48.5 MB）。
+2. **减少工具输出。** 批量搜索、精简命令结果，按需返回文件大纲和代码片段。遇到大文件或冗长日志，优先保留关键结果和续读位置。
+3. **保护缓存。** 保持会话前缀稳定，减少重复读取。长会话的缓存过期后，拦截无关的后台唤醒。
+4. **按需监控与安全更新。** 侧边栏和灵动岛展示缓存状态、费用估算，并支持在面板内按需检查和一键更新正式版。只需核心工具和守卫时可运行 `npm run install:plugin -- --no-sidecar`，或设置 `"islandAutoLaunch": false` 关闭灵动岛自启动。
 
 评估节省效果时，要把插件规则、工具定义、截断后的补读和重试都算进去。面板显示的是估算值。后续优先降低这些开销和常驻资源占用，详见[轻量化计划](./docs/TODO.md)。
 
@@ -52,7 +53,8 @@
 
 ## 核心特性
 
-- **零第三方依赖**：纯 ESM + Node.js 内置 `node:sqlite`（支持 `^22.16.0 || >=24.0.0`）。
+- **轻量化零依赖内核**：纯 ESM + Node.js 内置 `node:sqlite`（支持 `^22.16.0 || >=24.0.0`），安装目录约 440 KB，`mtimeMs + size` 增量 LRU 缓存、256 KB 分块流式扫描，生命周期 Hooks 零常驻进程。
+- **面板内与命令行安全更新**：点击侧边栏顶部版本号（或运行 `npm run update:plugin` / `agy-pulse update --check`）可检查最新 GitHub Release 并显式一键更新（官方域名白名单、解压前路径穿越与软链校验、清单核对、保留最近 2 份备份与失败回滚，绝不静默自动更新）。
 - **英中双语实时切换（`EN / 中`）**：可在侧边栏第二行控制栏或灵动岛右键菜单一键切换英文 / 中文，侧边栏与桌面浮窗实时同步并持久化至 `~/.agy-pulse/config.json`（默认 `"auto"` 跟随系统语言）。
 - **全会话 API 费用与插件已省估算（USD）**：跨 `/compact` 与中途模型切换逐轮累计总花费（自动并入子代理消耗），并单独估算**装了 `agy-pulse` 对比没装大概省了多少美元**（拦截首轮新增输入 + 同窗口后续轮次少重传的缓存读复利，不把云端自带的缓存折扣算作插件功劳）。项目内已收录模型零网络延迟直接命中内置价目表；遇到未收录新模型时后台异步查询最新公开价目表并缓存至 `~/.agy-pulse/pricing-cache.json`（亦可在 `config.json` 用 `modelPricing` 自定义覆盖）。
 - **交互式 20 轮缓存检视谱**：点击任意轮次柱条即可固定检视步号、模型、命中率、间隔秒数、命中/新增拆分及精确失效归因（`ttl_expired`、`model_switch`、`prefix_change`、`upstream_miss`、`context_reset`）。
@@ -96,14 +98,21 @@ npm run doctor
 
 ### 更新
 
-```bash
-cd agy-pulse
-git pull
-npm run install:plugin
-npm run doctor
-```
+- **面板内更新**：点击侧边栏顶部的版本号徽标（如 `v1.5`）即可检查最新 GitHub Release，发现新版后点击**更新**完成自动备份与覆盖，重启 Google Antigravity 生效。
+- **命令行更新（无需保留本地 git 仓库）**：
+  ```bash
+  agy-pulse update --check
+  agy-pulse update
+  ```
+- **从本地 git 仓库更新**：
+  ```bash
+  cd agy-pulse
+  git pull
+  npm run install:plugin
+  npm run doctor
+  ```
 
-重新运行 `npm run install:plugin` 会保留现有的 `~/.agy-pulse/config.json` 与 `pulse.db`，并自动备份旧版插件目录（最多保留最近 2 份备份）。更新完成后重启 Google Antigravity 即可生效。
+更新会保留现有的 `~/.agy-pulse/config.json` 与 `pulse.db`，并自动备份旧版插件目录（最多保留最近 2 份备份）。更新完成后重启 Google Antigravity 即可生效。
 
 ### 卸载
 
@@ -140,6 +149,7 @@ node src/cli/install.mjs uninstall --purge
 | `cacheTtlSec` | `null` | 固定 TTL 秒数（`>=30`），或设为 `null` 按实测命中样本自动估算（默认基线 `900s` / 15 分钟，并识别空闲 `>= 4 分钟` 且超过已知暖命中上限的 `cr === 0` 提前回收）。 |
 | `diagLog` | `true` | 是否输出脱敏 JSONL 排查日志（`~/.agy-pulse/logs/runtime.jsonl`，单文件 2 MB 自动轮转），记录护栏拦截/改写、CLI 压缩、MCP 工具调用、远程查价及灵动岛会话切换。 |
 | `pricingAutoFetch` | `true` | 遇到项目内未收录的新模型时，是否后台自动查询最新公开价目表并缓存到 `~/.agy-pulse/pricing-cache.json`。 |
+| `updateAutoCheck` | `true` | 是否每 24 小时后台低开销检查一次最新 GitHub Release（缓存于 `~/.agy-pulse/update-cache.json`）以点亮侧边栏版本号提醒；绝不未经点击自动更新。 |
 | `modelPricing` | `{}` | 可选的自定义单价覆盖（每百万 Token 美元，如 `{ "model-key": { "in": 3, "out": 15, "cacheRead": 0.15 } }`）。 |
 | `modelWindows` | `{}` | 可选的自定义上下文窗口覆盖（数字简写或 `{ windowTokens, warnTokens, criticalTokens, defaultTtlSec }`）；未收录/旧模型默认按估算 `512k` 窗口计算。 |
 | `sensitiveFileGuard` | `"off"` | 对 `.env`、私钥与凭据路径的保护，覆盖 `read_file`、shell 整文件输出与 MCP 工具（兼容软链与 Windows NTFS ADS）：`"off"`、`"warn"`、`"deny"`。 |

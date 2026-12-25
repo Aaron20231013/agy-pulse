@@ -36,6 +36,7 @@ export const CONFIG_DEFAULTS = Object.freeze({
   cacheTtlSec: null,
   pricingAutoFetch: true,
   pricingUrl: "",
+  updateAutoCheck: true,
   modelPricing: Object.freeze({}),
   modelWindows: Object.freeze({}),
   diagLog: true,
@@ -78,6 +79,7 @@ const FIELD_SPECS = Object.freeze({
   cacheTtlSec: { env: "AGY_PULSE_CACHE_TTL_SEC", type: "nullable_int", min: 30, max: 86400 },
   pricingAutoFetch: { env: "AGY_PULSE_PRICING_AUTO_FETCH", type: "bool" },
   pricingUrl: { env: "AGY_PULSE_PRICING_URL", type: "string" },
+  updateAutoCheck: { env: "AGY_PULSE_UPDATE_AUTO_CHECK", type: "bool" },
   diagLog: { env: "AGY_PULSE_DIAG_LOG", type: "bool" },
   diagLogMaxBytes: { env: "AGY_PULSE_DIAG_LOG_MAX_BYTES", type: "int", min: 65536, max: 20971520 }
 });

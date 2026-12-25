@@ -15,7 +15,7 @@
           <div class="pop-brand">
             <span class="brand-title">
               <span class="brand-name">agy-pulse</span>
-              <span class="brand-version mono" id="pop-version" title="agy-pulse v1.4.4">v1.4.4</span>
+              <button type="button" class="brand-version mono" id="pop-version" popovertarget="update-popover" aria-haspopup="dialog" title="agy-pulse v1.5">v1.5</button>
             </span>
             <span class="model-tag mono" id="pop-model">waiting</span>
           </div>
@@ -122,6 +122,24 @@
       <span id="foot-meta">0 turns · 0 compactions</span>
       <span id="foot-island-status">Island stopped</span>
     </footer>
+
+    <div id="update-popover" class="update-popover" popover="auto" role="dialog" aria-labelledby="upd-title">
+      <div class="upd-head">
+        <strong id="upd-title">Plugin Update</strong>
+        <button type="button" class="upd-close" id="btn-upd-close" popovertarget="update-popover" popovertargetaction="hide" aria-label="Close">×</button>
+      </div>
+      <div class="upd-meta mono" id="upd-meta">v1.5</div>
+      <div class="upd-status" id="upd-status">Click Check to query latest GitHub release.</div>
+      <div class="upd-notes hidden" id="upd-notes"></div>
+      <div class="upd-actions">
+        <button type="button" class="pop-btn" id="btn-upd-check">Check</button>
+        <button type="button" class="pop-btn upd-primary hidden" id="btn-upd-apply">Update</button>
+      </div>
+      <div class="upd-links">
+        <a class="upd-link" id="upd-release-link" href="https://github.com/Aaron20231013/agy-pulse/releases" target="_blank" rel="noopener noreferrer">Release notes</a>
+        <button type="button" class="upd-link-btn" id="btn-upd-copy">Copy CLI</button>
+      </div>
+    </div>
   </main>
   <!-- INLINE_SCRIPT -->
 </body>

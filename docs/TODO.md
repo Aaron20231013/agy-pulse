@@ -79,6 +79,11 @@
 - [x] **读取节省统计**　schema 3 新增 `file_read_budgets`，单独保存累计返回量，同一版本补读后提升基线不会重复计入已返回字节。编辑和压缩时结束活跃预算，保留旧库历史事件。
 - [x] **MCP 输出和诊断**　自动预算上限 10,000 字节，显式上限仍为 16,000 字节。前置检查汇总和续读位置，区分插件截断、超出自动预算和宿主截断提示。
 
+## `v1.5.0`（2026-12-25）
+
+- [x] **面板内检查与一键安全更新**（`src/core/updater.mjs`、`src/cli/install.mjs`、`sidecars/dashboard/server.mjs`、`sidecars/dashboard/ui/*`）：点击侧边栏顶部版本号弹出轻量原生 Popover 卡片，支持 24 小时低开销更新检查（`updateAutoCheck`）、手动检查与显式一键下载安装官方 GitHub Release（域名白名单、解压前路径穿越/软链拦截、清单校验、自动备份回滚与重启提示），同步新增 `agy-pulse update [--check]` CLI 命令。
+- [x] **CI 与文档强化**：CI 任务增加 `timeout-minutes: 15` 防止 runner 长时间挂起；双语 README、`package.json`、`plugin.json` 与仓库 Topics 突出轻量化与零依赖定位。
+
 ## `v1.4.4`（2026-12-21）
 
 - [x] **读取守卫**　显式范围无法测量时按请求跨度判断，保留普通大文件 401–500 行软截断和噪声文件限制，跳过未经确认的范围缓存与节省记账。
