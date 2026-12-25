@@ -79,6 +79,10 @@
 - [x] **读取节省统计**　schema 3 新增 `file_read_budgets`，单独保存累计返回量，同一版本补读后提升基线不会重复计入已返回字节。编辑和压缩时结束活跃预算，保留旧库历史事件。
 - [x] **MCP 输出和诊断**　自动预算上限 10,000 字节，显式上限仍为 16,000 字节。前置检查汇总和续读位置，区分插件截断、超出自动预算和宿主截断提示。
 
+## `v1.5.1`（2026-12-25）
+
+- [x] **npm 一键安装与 OIDC 自动发布**（`README.md`、`README.zh-CN.md`、`src/core/updater.mjs`、`sidecars/dashboard/ui/app.js`、`.github/workflows/publish.yml`、`.github/workflows/ci.yml`）：补充 npm 徽章与 `npx -y agy-pulse@latest install` 安装/更新指引，更新面板默认复制命令；新增 GitHub Release 触发的 npm OIDC Trusted Publishing 工作流并精简 macOS CI 矩阵减少排队冲突。
+
 ## `v1.5.0`（2026-12-25）
 
 - [x] **面板内检查与一键安全更新**（`src/core/updater.mjs`、`src/cli/install.mjs`、`sidecars/dashboard/server.mjs`、`sidecars/dashboard/ui/*`）：点击侧边栏顶部版本号弹出轻量原生 Popover 卡片，支持 24 小时低开销更新检查（`updateAutoCheck`）、手动检查与显式一键下载安装官方 GitHub Release（域名白名单、解压前路径穿越/软链拦截、清单校验、自动备份回滚与重启提示），同步新增 `agy-pulse update [--check]` CLI 命令。

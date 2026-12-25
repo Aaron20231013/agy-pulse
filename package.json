@@ -1,6 +1,6 @@
 {
   "name": "agy-pulse",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "type": "module",
   "description": "Lightweight, zero-dependency KV-Cache guard, batched MCP toolkit, and native frosted-glass Dynamic Island context monitor for Google Antigravity.",
   "license": "MIT",
