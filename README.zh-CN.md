@@ -9,7 +9,7 @@
 
 [English](./README.md) | **简体中文**
 
-**agy-pulse 是一款轻量化、零依赖的 Google Antigravity 插件：在尽量降低自身常驻开销的前提下，帮 Agent 用更少的上下文完成同样任务。**
+**agy-pulse 是一款轻量化、零依赖的 Google Antigravity（`agy`）插件，集 KV-Cache 守卫、批处理 MCP Server 与原生灵动岛上下文窗口监控于一体，以极低本地开销帮 Agent 节省上下文与 Token。**
 
 1. **轻量化优先设计。** 零第三方 npm 依赖，仅用 Node.js 内置能力（`node:sqlite`）与纯原生 AppKit / WPF 灵动岛（**0 个 WebKit XPC 进程**），安装体积约 440 KB、空闲 CPU 约 0.1%，支持 `--no-sidecar` 无头模式（关闭灵动岛约 48.5 MB）。
 2. **减少工具输出。** 批量搜索、精简命令结果，按需返回文件大纲和代码片段。遇到大文件或冗长日志，优先保留关键结果和续读位置。
@@ -207,6 +207,6 @@ npm run doctor
 node sidecars/dashboard/server.mjs --standalone --no-island
 ```
 
-## 开源协议
+## 开源协议与安全策略
 
-[MIT](./LICENSE)
+[MIT](./LICENSE) · [Security Policy](./SECURITY.md)

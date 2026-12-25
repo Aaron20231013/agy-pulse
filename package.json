@@ -13,16 +13,25 @@
     "url": "https://github.com/Aaron20231013/agy-pulse/issues"
   },
   "keywords": [
+    "antigravity",
+    "agy",
     "google-antigravity",
     "antigravity-plugin",
+    "antigravity-plugins",
+    "antigravity-ide",
+    "antigravity-cli",
     "lightweight",
     "zero-dependencies",
     "kv-cache",
     "prompt-caching",
+    "context-window",
     "context-monitor",
+    "context-management",
     "dynamic-island",
     "mcp",
+    "mcp-server",
     "token-optimization",
+    "token-saver",
     "ripgrep"
   ],
   "engines": {

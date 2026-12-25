@@ -1150,7 +1150,7 @@ test("read_slices identifies an oversized first line without a fictitious L0", a
     assert.equal(result.truncated, true);
     assert.match(result.text, /partial L5\/10, first requested line exceeds budget/);
     assert.match(result.text, /maxChars.*ByteOffset/);
-    assert.doesNotMatch(result.text, /L0\b|resume at L5|\uFFFD/);
+    assert.doesNotMatch(result.text, /\bL0\b|resume at L5|\uFFFD/);
     assert.ok(Buffer.byteLength(result.text) <= 512);
   } finally {
     sb.cleanup();

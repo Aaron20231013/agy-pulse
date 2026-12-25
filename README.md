@@ -9,7 +9,7 @@
 
 **English** | [简体中文](./README.zh-CN.md)
 
-**agy-pulse is a lightweight, zero-dependency plugin designed to help Google Antigravity finish the same work with less context and minimal local overhead.**
+**agy-pulse is a lightweight, zero-dependency Google Antigravity (`agy`) plugin — combining a KV-Cache guard, batched MCP server, and native Dynamic Island context window monitor to act as a low-overhead token saver.**
 
 1. **Lightweight by design.** Zero third-party npm dependencies, pure Node.js built-ins (`node:sqlite`), pure native AppKit/WPF floating island (**0 WebKit XPC processes**), ~440 KB installed on disk, ~0.1% idle CPU, and optional `--no-sidecar` headless mode (~48.5 MB without island).
 2. **Reduce tool output.** Batch searches, condense command results, and request outlines or code slices as needed. For large files and verbose logs, keep key results and show where to resume.
@@ -207,6 +207,6 @@ Standalone browser preview (without launching Antigravity):
 node sidecars/dashboard/server.mjs --standalone --no-island
 ```
 
-## License
+## License & Security
 
-[MIT](./LICENSE)
+[MIT](./LICENSE) · [Security Policy](./SECURITY.md)
