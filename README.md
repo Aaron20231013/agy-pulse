@@ -1,6 +1,7 @@
 # agy-pulse
 
 [![CI](https://github.com/Aaron20231013/agy-pulse/actions/workflows/ci.yml/badge.svg)](https://github.com/Aaron20231013/agy-pulse/actions/workflows/ci.yml)
+[![npm](https://img.shields.io/npm/v/agy-pulse)](https://www.npmjs.com/package/agy-pulse)
 ![Node.js](https://img.shields.io/badge/node-%5E22.16%20%7C%7C%20%3E%3D24-339933)
 ![Zero Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)
 ![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-blue)
@@ -82,7 +83,14 @@ The dashboard estimates savings. Assessing net savings also requires counting pl
 - Node.js `^22.16.0 || >=24.0.0` (Node `24.x` recommended)
 - Optional: `ripgrep` (`rg`) for faster `batch_search` (falls back to pure Node automatically)
 
-### Install Locally
+### Install via npm (Recommended)
+
+```bash
+npx -y agy-pulse@latest install
+npx -y agy-pulse@latest doctor
+```
+
+Or install from a local git clone:
 
 ```bash
 git clone https://github.com/Aaron20231013/agy-pulse.git
@@ -93,16 +101,15 @@ npm run doctor
 
 Restart Google Antigravity after installation. Open the **agy-pulse** side pane in the auxiliary pane, or monitor context and KV-cache status directly from the floating Dynamic Island.
 
-- **Linux / headless `antigravity-cli`**: `install` automatically skips the UI sidecar and Dynamic Island scripts on Linux (`islandAutoLaunch: false`), and auto-detects `~/.gemini/antigravity-cli` when `~/.gemini/antigravity` is absent. Pass `--with-sidecar` on Linux desktop IDE to include the web side pane, or `--no-sidecar` on macOS/Windows for headless CLI mode.
-- **CLI diagnostics (headless SSH)**: run `npm run stats` (`agy-pulse stats [--recent 30] [--days N] [--json]`) for guardrails/cache/savings summaries, or `npm run logs` (`agy-pulse logs [--tail 40] [--level warn|error] [--comp hook|mcp|cli]`) to inspect `~/.agy-pulse/logs/runtime.jsonl`.
+- **Linux / headless `antigravity-cli`**: `install` automatically skips the UI sidecar and Dynamic Island scripts on Linux (`islandAutoLaunch: false`), and auto-detects `~/.gemini/antigravity-cli` when `~/.gemini/antigravity` is absent. Pass `--with-sidecar` on Linux desktop IDE to include the web side pane, or `--no-sidecar` on macOS/Windows for headless CLI mode (`npx -y agy-pulse@latest install --no-sidecar`).
+- **CLI diagnostics (headless SSH)**: run `npx -y agy-pulse@latest stats [--recent 30] [--days N] [--json]` for guardrails/cache/savings summaries, or `npx -y agy-pulse@latest logs [--tail 40] [--level warn|error] [--comp hook|mcp|cli]` to inspect `~/.agy-pulse/logs/runtime.jsonl`.
 
 ### Update
 
 - **In the side pane**: click the version badge (e.g. `v1.5`) in the header to check for the latest GitHub Release and click **Update** when available, then restart Google Antigravity.
-- **Via CLI (no git repo required)**:
+- **Via npm / CLI (one command, no git repo required)**:
   ```bash
-  agy-pulse update --check
-  agy-pulse update
+  npx -y agy-pulse@latest install
   ```
 - **From a local git checkout**:
   ```bash
@@ -117,9 +124,9 @@ Updates keep existing `~/.agy-pulse/config.json` and `pulse.db` intact and back 
 ### Uninstall
 
 ```bash
-npm run uninstall:plugin
+npx -y agy-pulse@latest uninstall
 # Also remove ~/.agy-pulse config & SQLite database:
-node src/cli/install.mjs uninstall --purge
+npx -y agy-pulse@latest uninstall --purge
 ```
 
 ## Configuration

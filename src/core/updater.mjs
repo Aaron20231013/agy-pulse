@@ -13,7 +13,7 @@ import { installPlugin, resolvePluginInstallDir } from "../cli/install.mjs";
 export const UPDATE_REPO = "Aaron20231013/agy-pulse";
 export const DEFAULT_RELEASE_API_URL = `https://api.github.com/repos/${UPDATE_REPO}/releases/latest`;
 export const DEFAULT_RELEASES_PAGE_URL = `https://github.com/${UPDATE_REPO}/releases`;
-export const DEFAULT_UPDATE_COMMAND = "git pull && npm run install:plugin";
+export const DEFAULT_UPDATE_COMMAND = "npx -y agy-pulse@latest install";
 
 const ALLOWED_REMOTE_HOSTS = new Set([
   "api.github.com",

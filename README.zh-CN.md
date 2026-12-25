@@ -1,6 +1,7 @@
 # agy-pulse
 
 [![CI](https://github.com/Aaron20231013/agy-pulse/actions/workflows/ci.yml/badge.svg)](https://github.com/Aaron20231013/agy-pulse/actions/workflows/ci.yml)
+[![npm](https://img.shields.io/npm/v/agy-pulse)](https://www.npmjs.com/package/agy-pulse)
 ![Node.js](https://img.shields.io/badge/node-%5E22.16%20%7C%7C%20%3E%3D24-339933)
 ![Zero Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)
 ![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-blue)
@@ -82,7 +83,14 @@
 - Node.js `^22.16.0 || >=24.0.0`（推荐 `24.x`）
 - 可选：`ripgrep`（`rg`，未安装时自动回退到纯 Node 搜索）
 
-### 安装到本地插件目录
+### 通过 npm 一键安装（推荐）
+
+```bash
+npx -y agy-pulse@latest install
+npx -y agy-pulse@latest doctor
+```
+
+或从本地 Git 仓库安装：
 
 ```bash
 git clone https://github.com/Aaron20231013/agy-pulse.git
@@ -93,16 +101,15 @@ npm run doctor
 
 安装完成后重启 Google Antigravity，即可在辅助侧边栏打开 **agy-pulse** 面板，桌面同步浮出毛玻璃灵动岛。
 
-- **Linux / 无头 `antigravity-cli` 适配**：在 Linux 下默认跳过侧边栏与桌面灵动岛安装（并写入 `"islandAutoLaunch": false`），同时在不存在 `~/.gemini/antigravity` 时自动识别 `~/.gemini/antigravity-cli` 数据目录。Linux 桌面 IDE 如需网页侧边栏可传 `--with-sidecar`，macOS/Windows 纯 CLI 模式可传 `--no-sidecar`。
-- **SSH 命令行统计与排查日志**：支持 `npm run stats`（`agy-pulse stats [--recent 30] [--days N] [--json]`）查看护栏拦截、缓存命中与省 token 统计，支持 `npm run logs`（`agy-pulse logs [--tail 40] [--level warn|error] [--comp hook|mcp|cli]`）筛选查看 `~/.agy-pulse/logs/runtime.jsonl`。
+- **Linux / 无头 `antigravity-cli` 适配**：在 Linux 下默认跳过侧边栏与桌面灵动岛安装（并写入 `"islandAutoLaunch": false`），同时在不存在 `~/.gemini/antigravity` 时自动识别 `~/.gemini/antigravity-cli` 数据目录。Linux 桌面 IDE 如需网页侧边栏可传 `--with-sidecar`，macOS/Windows 纯 CLI 模式可传 `--no-sidecar`（`npx -y agy-pulse@latest install --no-sidecar`）。
+- **SSH 命令行统计与排查日志**：支持 `npx -y agy-pulse@latest stats [--recent 30] [--days N] [--json]` 查看护栏拦截、缓存命中与省 token 统计，支持 `npx -y agy-pulse@latest logs [--tail 40] [--level warn|error] [--comp hook|mcp|cli]` 筛选查看 `~/.agy-pulse/logs/runtime.jsonl`。
 
 ### 更新
 
 - **面板内更新**：点击侧边栏顶部的版本号徽标（如 `v1.5`）即可检查最新 GitHub Release，发现新版后点击**更新**完成自动备份与覆盖，重启 Google Antigravity 生效。
-- **命令行更新（无需保留本地 git 仓库）**：
+- **通过 npm 一键更新（无需保留本地 git 仓库）**：
   ```bash
-  agy-pulse update --check
-  agy-pulse update
+  npx -y agy-pulse@latest install
   ```
 - **从本地 git 仓库更新**：
   ```bash
@@ -117,9 +124,9 @@ npm run doctor
 ### 卸载
 
 ```bash
-npm run uninstall:plugin
+npx -y agy-pulse@latest uninstall
 # 如需一并清理 ~/.agy-pulse 下的配置与 SQLite 数据库：
-node src/cli/install.mjs uninstall --purge
+npx -y agy-pulse@latest uninstall --purge
 ```
 
 ## 配置说明

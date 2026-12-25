@@ -731,7 +731,7 @@
       postUpdate("apply");
     });
     dom.btnUpdCopy?.addEventListener("click", async () => {
-      const cmd = latestStatus?.update?.updateCommand || "git pull && npm run install:plugin";
+      const cmd = latestStatus?.update?.updateCommand || "npx -y agy-pulse@latest install";
       try {
         if (navigator.clipboard?.writeText) {
           await navigator.clipboard.writeText(cmd);
