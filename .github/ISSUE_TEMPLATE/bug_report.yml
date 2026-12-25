@@ -1,0 +1,42 @@
+name: Bug report / 问题反馈
+description: Report a bug in hooks, MCP tools, sidecar pane, or Dynamic Island / 反馈插件、MCP 工具、侧边栏或灵动岛问题
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened? / 问题描述
+      description: Briefly describe the issue and expected behavior. / 简述遇到的问题和预期表现。
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Operating System / 操作系统
+      options:
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Windows 11 / 10
+        - Linux (Desktop / Headless)
+    validations:
+      required: true
+  - type: input
+    id: node_version
+    attributes:
+      label: Node.js Version / Node.js 版本
+      placeholder: e.g. v24.18.0
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Diagnostics (`npm run doctor` & relevant logs) / 诊断输出
+      description: Paste `npm run doctor` output or redacted lines from `npm run logs` (please remove any personal paths or tokens). / 粘贴 `npm run doctor` 或脱敏后的 `npm run logs` 片段。
+      render: shell
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce / 复现步骤
+      placeholder: |
+        1. ...
+        2. ...

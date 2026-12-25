@@ -8,6 +8,21 @@
     "type": "git",
     "url": "git+https://github.com/Aaron20231013/agy-pulse.git"
   },
+  "homepage": "https://github.com/Aaron20231013/agy-pulse#readme",
+  "bugs": {
+    "url": "https://github.com/Aaron20231013/agy-pulse/issues"
+  },
+  "keywords": [
+    "google-antigravity",
+    "antigravity-plugin",
+    "kv-cache",
+    "prompt-caching",
+    "context-monitor",
+    "dynamic-island",
+    "mcp",
+    "token-optimization",
+    "ripgrep"
+  ],
   "engines": {
     "node": "^22.16.0 || >=24.0.0"
   },

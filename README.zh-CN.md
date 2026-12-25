@@ -1,5 +1,11 @@
 # agy-pulse
 
+[![CI](https://github.com/Aaron20231013/agy-pulse/actions/workflows/ci.yml/badge.svg)](https://github.com/Aaron20231013/agy-pulse/actions/workflows/ci.yml)
+![Node.js](https://img.shields.io/badge/node-%5E22.16%20%7C%7C%20%3E%3D24-339933)
+![Zero Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)
+![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-blue)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
+
 [English](./README.md) | **简体中文**
 
 **agy-pulse 的目标是让 Google Antigravity 用更少的上下文完成同一项任务，同时尽量降低插件自身的资源占用。** 插件没有第三方 npm 依赖。
@@ -87,6 +93,17 @@ npm run doctor
 
 - **Linux / 无头 `antigravity-cli` 适配**：在 Linux 下默认跳过侧边栏与桌面灵动岛安装（并写入 `"islandAutoLaunch": false`），同时在不存在 `~/.gemini/antigravity` 时自动识别 `~/.gemini/antigravity-cli` 数据目录。Linux 桌面 IDE 如需网页侧边栏可传 `--with-sidecar`，macOS/Windows 纯 CLI 模式可传 `--no-sidecar`。
 - **SSH 命令行统计与排查日志**：支持 `npm run stats`（`agy-pulse stats [--recent 30] [--days N] [--json]`）查看护栏拦截、缓存命中与省 token 统计，支持 `npm run logs`（`agy-pulse logs [--tail 40] [--level warn|error] [--comp hook|mcp|cli]`）筛选查看 `~/.agy-pulse/logs/runtime.jsonl`。
+
+### 更新
+
+```bash
+cd agy-pulse
+git pull
+npm run install:plugin
+npm run doctor
+```
+
+重新运行 `npm run install:plugin` 会保留现有的 `~/.agy-pulse/config.json` 与 `pulse.db`，并自动备份旧版插件目录（最多保留最近 2 份备份）。更新完成后重启 Google Antigravity 即可生效。
 
 ### 卸载
 
