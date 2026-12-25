@@ -11,3 +11,11 @@ directions.md
 direction-approved.md
 polish-log.md
 .agy-pulse/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+.npmrc
+*secret*.json
