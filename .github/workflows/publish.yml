@@ -1,0 +1,45 @@
+name: Publish to npm
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    if: ${{ !github.event.release.draft && !github.event.release.prerelease }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+          package-manager-cache: false
+      - name: Verify npm CLI version for Trusted Publishing
+        run: npm --version
+      - name: Verify release tag matches package.json and plugin.json
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const tag = String(process.env.RELEASE_TAG || "").replace(/^v/, "");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
+            const plugin = JSON.parse(fs.readFileSync("plugin.json", "utf8")).version;
+            if (!tag || pkg !== tag || plugin !== tag) {
+              console.error(`Version mismatch: tag=${tag} package.json=${pkg} plugin.json=${plugin}`);
+              process.exit(1);
+            }
+            console.log(`Verified version ${tag}`);
+          '
+      - name: Run unit & integration tests
+        run: npm test
+      - name: Run doctor check
+        run: npm run doctor
+      - name: Publish to npm (OIDC Trusted Publishing)
+        run: npm publish
