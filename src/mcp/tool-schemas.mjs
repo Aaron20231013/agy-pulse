@@ -1,7 +1,7 @@
 export const TOOLS = [
   {
     name: "batch_search",
-    description: "Batch file or read-only git searches (pass cwd; auto <=10000 bytes, explicit maxChars<=16000, max 12 queries).",
+    description: "Batch file or read-only git searches (pass cwd, max 12 queries). Omit maxChars by default to avoid host truncation.",
     inputSchema: {
       type: "object",
       required: ["queries"],
@@ -34,7 +34,7 @@ export const TOOLS = [
   },
   {
     name: "read_slices",
-    description: "Outline files or read lineRanges like 'path:1-5,9-12' (pass cwd; auto <=10000 bytes, explicit maxChars<=16000).",
+    description: "Outline files or read lineRanges like 'path:1-5,9-12' (pass cwd). Omit maxChars by default to avoid host truncation.",
     inputSchema: {
       type: "object",
       properties: {
@@ -101,7 +101,7 @@ export const TOOLS = [
   },
   {
     name: "run_checks",
-    description: "Run independent short shell checks concurrently (pass cwd; auto <=10000 bytes, explicit maxChars<=16000, max 12 commands).",
+    description: "Run independent short shell checks concurrently (pass cwd, max 12 commands). Omit maxChars by default to avoid host truncation.",
     inputSchema: {
       type: "object",
       required: ["commands"],
